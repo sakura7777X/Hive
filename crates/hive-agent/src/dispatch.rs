@@ -35,6 +35,30 @@ pub struct Outcome {
     pub body: Option<Vec<u8>>,
 }
 
+/// The HTTP status for a typed error (peer API and local API answer alike).
+pub fn http_status(code: ErrorCode) -> axum::http::StatusCode {
+    use axum::http::StatusCode as S;
+    match code {
+        ErrorCode::NotFound => S::NOT_FOUND,
+        ErrorCode::Forbidden
+        | ErrorCode::NeedsGrant
+        | ErrorCode::Revoked
+        | ErrorCode::BadChain
+        | ErrorCode::BadSignature
+        | ErrorCode::Banned => S::FORBIDDEN,
+        ErrorCode::TooLarge => S::PAYLOAD_TOO_LARGE,
+        ErrorCode::QuotaExceeded => S::INSUFFICIENT_STORAGE,
+        ErrorCode::Invalid | ErrorCode::Expired | ErrorCode::Replay | ErrorCode::WrongRecipient => {
+            S::UNPROCESSABLE_ENTITY
+        }
+        ErrorCode::Conflict => S::CONFLICT,
+        ErrorCode::RateLimited => S::TOO_MANY_REQUESTS,
+        ErrorCode::Timeout => S::GATEWAY_TIMEOUT,
+        ErrorCode::Unavailable | ErrorCode::Busy => S::SERVICE_UNAVAILABLE,
+        ErrorCode::Internal => S::INTERNAL_SERVER_ERROR,
+    }
+}
+
 pub fn err(code: ErrorCode, message: impl Into<String>) -> ErrorBody {
     ErrorBody {
         code,

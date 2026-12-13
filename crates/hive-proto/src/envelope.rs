@@ -197,6 +197,14 @@ pub struct ErrorBody {
     pub message: String,
 }
 
+impl std::fmt::Display for ErrorBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ErrorBody {}
+
 /// The answer to a letter. Signed by the responder so that a relaying front desk cannot
 /// alter it. Over the direct road the TLS session already authenticates it, but it is
 /// still signed so audit logs on both sides match.

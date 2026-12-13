@@ -33,22 +33,7 @@ use crate::dispatch::{self, Via, err};
 pub struct PeerKey(pub PublicKey);
 
 fn error_response(e: ErrorBody) -> Response {
-    let status = match e.code {
-        ErrorCode::NotFound => StatusCode::NOT_FOUND,
-        ErrorCode::Forbidden
-        | ErrorCode::NeedsGrant
-        | ErrorCode::Revoked
-        | ErrorCode::BadChain
-        | ErrorCode::BadSignature => StatusCode::FORBIDDEN,
-        ErrorCode::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        ErrorCode::QuotaExceeded => StatusCode::INSUFFICIENT_STORAGE,
-        ErrorCode::Invalid | ErrorCode::Expired | ErrorCode::Replay | ErrorCode::WrongRecipient => {
-            StatusCode::UNPROCESSABLE_ENTITY
-        }
-        ErrorCode::Unavailable | ErrorCode::Busy => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (status, axum::Json(e)).into_response()
+    (crate::dispatch::http_status(e.code), axum::Json(e)).into_response()
 }
 
 pub fn router(agent: Arc<Agent>) -> Router {

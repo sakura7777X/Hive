@@ -84,7 +84,7 @@ device relays are sealed end-to-end).
 | GET | `/grants` | → `GrantList` (this device's grants) |
 | POST | `/grants` | `GrantsCreateParams` → `GrantView` |
 | DELETE | `/grants/{id}` (`all` = 全部收回) | → 204 |
-| POST | `/requests` | `{"to": id, "kind": RequestKind, "reason": ""}` → `InboxItem` |
+| POST | `/requests` | `{"to": id, "kind": RequestKind, "reason": ""}` → the submitted `AccessRequest` |
 
 `folder` is `public`, `depot`, `client` (with `c=<c device id>`), `inbox`, `path`.
 

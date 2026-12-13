@@ -14,7 +14,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use hive_proto::envelope::{Action, MetaSetParams};
+use hive_proto::device::DeviceView;
+use hive_proto::envelope::{Action, ErrorBody, ErrorCode, MetaSetParams};
 use hive_proto::exec::ExecParams;
 use hive_proto::files::Folder;
 use hive_proto::grant::{ApprovalDecision, GrantsCreateParams, RequestKind};
@@ -28,21 +29,44 @@ use crate::agent::{AGENT_VERSION, Agent};
 
 type AppState = Arc<Agent>;
 
+/// Errors are `ErrorBody` (`{"code", "message"}`, codes from `ErrorCode`) with the matching
+/// status, the same as everywhere else (review F-27).
 struct ApiError(StatusCode, String);
+
+impl ApiError {
+    fn code(&self) -> ErrorCode {
+        match self.0 {
+            StatusCode::NOT_FOUND => ErrorCode::NotFound,
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => ErrorCode::Forbidden,
+            StatusCode::CONFLICT => ErrorCode::Conflict,
+            StatusCode::PAYLOAD_TOO_LARGE => ErrorCode::TooLarge,
+            StatusCode::UNPROCESSABLE_ENTITY | StatusCode::BAD_REQUEST => ErrorCode::Invalid,
+            StatusCode::TOO_MANY_REQUESTS => ErrorCode::RateLimited,
+            StatusCode::GATEWAY_TIMEOUT => ErrorCode::Timeout,
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY => ErrorCode::Unavailable,
+            _ => ErrorCode::Internal,
+        }
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.0,
-            Json(serde_json::json!({ "code": "error", "message": self.1 })),
-        )
-            .into_response()
+        let body = ErrorBody {
+            code: self.code(),
+            message: self.1,
+        };
+        (self.0, Json(body)).into_response()
     }
 }
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        ApiError(StatusCode::BAD_GATEWAY, e.to_string())
+        // A typed failure (ours or the remote device's) keeps its code; anything else is
+        // most likely "could not reach it".
+        match e.downcast_ref::<ErrorBody>() {
+            Some(b) => ApiError(crate::dispatch::http_status(b.code), b.message.clone()),
+            None => ApiError(StatusCode::BAD_GATEWAY, e.to_string()),
+        }
     }
 }
 
@@ -232,12 +256,82 @@ async fn desk_proxy(State(agent): State<AppState>, req: Request) -> ApiResult<Re
         .into_response())
 }
 
-/// Devices: from the desk when connected, else from our cached roster (unknown status).
+/// Devices: from the desk when connected, else from our cached roster — in the same shape
+/// (`DeviceView[]`), with a gray light and "unknown" (review F-25).
 async fn devices(State(agent): State<AppState>, req: Request) -> ApiResult<Response> {
     if agent.desk.is_connected() {
         return desk_proxy(State(agent), req).await;
     }
-    Ok(Json(agent.directory.all()).into_response())
+    let me = agent.identity();
+    let viewer = me
+        .as_ref()
+        .and_then(|i| Some((i.device_id.clone(), i.role()?)));
+    let views: Vec<DeviceView> = agent
+        .directory
+        .all()
+        .iter()
+        .map(|p| cached_view(viewer.as_ref(), p))
+        .collect();
+    Ok(Json(views).into_response())
+}
+
+/// A roster entry as a device card while the desk cannot be asked: what is known (name,
+/// address, role-derived icon) plus what this device may do there without grants.
+fn cached_view(viewer: Option<&(DeviceId, Role)>, p: &hive_proto::ws::PeerEntry) -> DeviceView {
+    use hive_proto::device::{DeviceKind, DeviceMeta, DeviceStatus, Light};
+    use hive_proto::ids::Platform;
+    use hive_proto::policy::{Decision, PolicyInput, decide};
+    let capabilities = match viewer {
+        Some((id, role)) if !p.revoked => Capability::ALL
+            .into_iter()
+            .filter(|&cap| {
+                decide(&PolicyInput {
+                    caller_role: *role,
+                    caller_id: id,
+                    caller_manager: None,
+                    target_role: p.role,
+                    target_id: &p.device_id,
+                    target_manager: p.manager.as_ref(),
+                    cap,
+                    settings: Default::default(),
+                }) == Decision::Allow
+            })
+            .collect(),
+        _ => vec![],
+    };
+    DeviceView {
+        device_id: p.device_id.clone(),
+        role: p.role,
+        kind: match p.role {
+            Role::S => DeviceKind::Server,
+            Role::D => DeviceKind::Storage,
+            _ => DeviceKind::Computer,
+        },
+        meta: DeviceMeta {
+            name: p.name.clone(),
+            ..Default::default()
+        },
+        status: if p.revoked {
+            DeviceStatus::Revoked
+        } else {
+            DeviceStatus::Active
+        },
+        light: Light::Gray,
+        light_reason: Some("前台暂时连不上，状态未知".into()),
+        platform: Platform::Other,
+        hostname: None,
+        agent_version: None,
+        update_available: None,
+        last_seen: None,
+        online_since: None,
+        metrics: None,
+        busy: None,
+        path: None,
+        ipv4: p.ipv4.clone(),
+        manager: p.manager.clone(),
+        badge_valid_until: None,
+        viewer_capabilities: capabilities,
+    }
 }
 
 #[derive(Deserialize)]
@@ -842,4 +936,45 @@ pub async fn serve(agent: Arc<Agent>) -> anyhow::Result<()> {
     tracing::info!("local API on http://{addr}");
     axum::serve(listener, router(agent)).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn cached_cards_have_the_dashboard_shape() {
+        let p = hive_proto::ws::PeerEntry {
+            device_id: DeviceId::parse("d1-0001").unwrap(),
+            role: Role::D,
+            manager: None,
+            name: "仓库".into(),
+            pubkey: hive_crypto::keys::DeviceKey::generate().public(),
+            enc_pubkey: None,
+            ipv4: Some("10.88.0.7".into()),
+            peer_port: 7443,
+            revoked: false,
+        };
+        let me = (DeviceId::parse("b2-7f3a").unwrap(), Role::B);
+        let v = cached_view(Some(&me), &p);
+        // Round-trips as the same type the desk sends.
+        let json = serde_json::to_value(&v).unwrap();
+        let back: DeviceView = serde_json::from_value(json).unwrap();
+        assert_eq!(back.meta.name, "仓库");
+        assert_eq!(back.light, hive_proto::device::Light::Gray);
+        assert!(back.viewer_capabilities.contains(&Capability::View));
+        assert!(cached_view(None, &p).viewer_capabilities.is_empty());
+    }
+
+    #[test]
+    fn typed_failures_keep_their_code() {
+        let e: ApiError =
+            anyhow::Error::from(crate::dispatch::err(ErrorCode::NotFound, "gone")).into();
+        assert_eq!(e.0, StatusCode::NOT_FOUND);
+        let r = e.into_response();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let e: ApiError = anyhow::anyhow!("connection refused").into();
+        assert_eq!(e.code(), ErrorCode::Unavailable);
+        assert_eq!(bad_request("x").code(), ErrorCode::Invalid);
+    }
 }

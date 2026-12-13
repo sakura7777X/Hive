@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use hive_proto::envelope::{Action, Letter, Reply};
+use hive_proto::envelope::{Action, ErrorCode, Letter, Reply};
 use hive_proto::grant::Grant;
 use hive_proto::ids::{DeviceId, Recipient};
 use hive_proto::keys::PublicKey;
@@ -124,10 +124,9 @@ pub fn into_result(r: Reply) -> anyhow::Result<serde_json::Value> {
     if r.ok {
         Ok(r.result)
     } else {
-        let e = r
+        Err(r
             .error
-            .map(|e| format!("{:?}: {}", e.code, e.message))
-            .unwrap_or_else(|| "failed".into());
-        anyhow::bail!(e)
+            .unwrap_or_else(|| crate::dispatch::err(ErrorCode::Internal, "failed"))
+            .into())
     }
 }
