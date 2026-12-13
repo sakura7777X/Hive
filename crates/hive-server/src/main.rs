@@ -64,6 +64,8 @@ async fn run() -> Result<()> {
 }
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Workspace deliberately uses ring, without the AWS-LC toolchain.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)

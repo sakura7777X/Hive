@@ -1,0 +1,256 @@
+use crate::{
+    enroll, heartbeat,
+    http::Fault,
+    mailbox, now, revocation, rollout,
+    roster::{self, Device},
+    state::{App, Channel, Packet},
+};
+use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    extract::{
+        State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    response::Response,
+};
+use bytes::BytesMut;
+use hive_crypto::{rand::random_secret_b64, verify_raw};
+use hive_proto::{
+    DeviceId, PublicKey, Role,
+    audit::AuditKind,
+    badge::{BadgeBody, HolderKind},
+    envelope::{DeskReply, ErrorCode},
+    limits::RELAY_FILE_MAX,
+    ws::{DeviceFrame as D, ServerFrame as S, ws_auth_message},
+};
+use std::time::Duration;
+use tokio::{
+    sync::mpsc,
+    time::{Instant, interval_at, sleep, timeout},
+};
+
+pub async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
+    ws.max_frame_size(RELAY_FILE_MAX as usize + 8)
+        .max_message_size(RELAY_FILE_MAX as usize + 8)
+        .on_upgrade(move |socket| async move {
+            let _ = run(app, socket).await;
+        })
+}
+async fn write(socket: &mut WebSocket, (frame, body): Packet) -> Result<()> {
+    let text = serde_json::to_string(&frame)?;
+    socket.send(Message::Text(text.into())).await?;
+    if let (Some(data), S::Deliver { relay_id, .. }) = (body, frame) {
+        let mut out = BytesMut::with_capacity(8 + data.len());
+        out.extend_from_slice(&relay_id.to_be_bytes());
+        out.extend_from_slice(&data);
+        socket.send(Message::Binary(out.freeze())).await?;
+    }
+    Ok(())
+}
+async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<BadgeBody> {
+    let nonce = random_secret_b64();
+    let challenge = S::Challenge {
+        nonce: nonce.clone(),
+        server_time: now(),
+        server_version: env!("CARGO_PKG_VERSION").into(),
+    };
+    write(socket, (challenge, None)).await?;
+    let Some(Ok(Message::Text(text))) = socket.recv().await else {
+        bail!("hello required")
+    };
+    ensure!(text.len() < 65536);
+    let D::Hello {
+        chain,
+        sig,
+        agent_version,
+        platform,
+        hostname,
+    } = serde_json::from_str(&text)?
+    else {
+        bail!("hello required")
+    };
+    let proof = chain.clone();
+    app.provision(
+        move |ctx| {
+            let v = ctx.app.verify(&proof)?;
+            ensure!(
+                v.leaf.holder == HolderKind::Agent
+                    && v.role() != Role::C
+                    && matches!(v.pubkey(), PublicKey::Ed25519(_))
+            );
+            verify_raw(v.pubkey(), &ws_auth_message(&nonce, v.device_id()), &sig)?;
+            Ok(v.leaf)
+        },
+        move |ctx, b, card| {
+            let id = &b.device_id;
+            let mut d = Device::register(ctx, b.clone(), chain.clone())?;
+            d.assign(ctx, card)?;
+            d.version = Some(agent_version);
+            d.hostname = Some(hostname);
+            d.platform = platform;
+            d.since = Some(now());
+            d.save(ctx)?;
+            roster::changed(ctx)?;
+            let set = ctx.app.revocations.lock().unwrap();
+            let welcome = S::Welcome {
+                device_id: id.clone(),
+                server_time: now(),
+                assignments: d.assignments(),
+                directory: roster::directory(ctx.db)?,
+                revocations: set.notices().to_vec(),
+                restores: set.restores().to_vec(),
+            };
+            drop(set);
+            let key = id.clone();
+            ctx.after(move |s| {
+                if tx.try_send((welcome, None)).is_ok() {
+                    s.live.lock().unwrap().insert(key, tx);
+                }
+            });
+            if d.chain != chain {
+                ctx.send(id, S::BadgeRenewed { chain: d.chain });
+            }
+            if b.role == Role::A {
+                enroll::push(ctx, id)?;
+            }
+            mailbox::pending(ctx, id)?;
+            rollout::tick(ctx, Some(id))?;
+            ctx.audit(AuditKind::Reconnect, Some(id), None, "Device connected")?;
+            Ok(b)
+        },
+    )
+    .await
+}
+async fn run(app: App, mut socket: WebSocket) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(256);
+    let b = timeout(
+        Duration::from_secs(10),
+        handshake(&app, &mut socket, tx.clone()),
+    )
+    .await??;
+    let id = &b.device_id;
+    let mut ping = interval_at(
+        Instant::now() + Duration::from_secs(25),
+        Duration::from_secs(25),
+    );
+    let silence = sleep(Duration::from_secs(60));
+    tokio::pin!(silence);
+    loop {
+        if app.current(id, &tx).is_err() {
+            break;
+        }
+        tokio::select! {
+            _=&mut silence=>break,
+            _=ping.tick()=>{
+                if tx.try_send((S::Ping{at:now()},None)).is_err(){break}
+            }
+            packet=rx.recv()=>{
+                let Some(packet)=packet else{break};
+                if !matches!(timeout(Duration::from_secs(10),write(&mut socket,packet)).await,Ok(Ok(()))){break}
+            }
+            frame=socket.recv()=>{
+                let Some(Ok(msg))=frame else{break};
+                silence.as_mut().reset(Instant::now()+Duration::from_secs(60));
+                if app.current(id,&tx).is_err(){break}
+                let result=match msg{
+                    Message::Close(_)=>break,
+                    Message::Text(text) if text.len()<=2*1024*1024=>{
+                        let Ok(f)=serde_json::from_str(&text) else{break};
+                        dispatch(&app,&b,&tx,f).await
+                    }
+                    Message::Binary(bytes)=>mailbox::binary(&app,id,bytes),
+                    Message::Ping(_)|Message::Pong(_)=>continue,
+                    _=>break
+                };
+                if let Err(err)=result{
+                    let body=Fault::from(err).body();
+                    if tx.try_send((S::Error{code:body.code,message:body.message},None)).is_err(){break}
+                }
+            }
+        }
+    }
+    let id = id.clone();
+    app.tx(move |ctx| {
+        if ctx.app.current(&id, &tx).is_ok() {
+            ctx.app.live.lock().unwrap().remove(&id);
+            ctx.audit(
+                AuditKind::Disconnect,
+                Some(&id),
+                None,
+                "Device disconnected",
+            )?;
+        }
+        Ok(())
+    })
+    .await
+}
+async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()> {
+    let id = b.device_id.clone();
+    let tx = tx.clone();
+    let err_ref = match &frame {
+        D::Send { client_ref, letter } => letter
+            .envelope
+            .decode_unverified()
+            .ok()
+            .filter(|e| e.to == hive_proto::Recipient::Server)
+            .map(|e| (*client_ref, e.id)),
+        _ => None,
+    };
+    let sender = b.clone();
+    let result = match frame {
+        D::IssueBadge { invite_id, chain } => {
+            enroll::issue(app, sender, tx, invite_id, chain, false).await
+        }
+        D::IssueWebBadge { invite_id, chain } => {
+            enroll::issue(app, sender, tx, invite_id, chain, true).await
+        }
+        _ => {
+            app.tx(move |ctx| {
+                ctx.app.current(&id, &tx)?;
+                let d = Device::load(ctx.db, &id)?;
+                d.matches(&sender)?;
+                ctx.app.verify(&d.chain)?;
+                match frame {
+                    D::Heartbeat { hb } => heartbeat::store(ctx, d, hb),
+                    D::RelayHeartbeat { hb, chain } => heartbeat::relay(ctx, &sender, chain, hb),
+                    D::Send { letter, client_ref } => {
+                        mailbox::send(ctx, &sender, client_ref, letter)
+                    }
+                    D::Reply { relay_id, reply } => {
+                        mailbox::answer(ctx, &sender, relay_id, Some(reply))
+                    }
+                    D::Ack { relay_id } => mailbox::answer(ctx, &sender, relay_id, None),
+                    D::RejectEnrollment { invite_id, .. } => {
+                        enroll::reject(ctx, &sender, invite_id)
+                    }
+                    D::RenewBadge { chain } => enroll::renew(ctx, &sender, chain),
+                    D::PublishRevocation { notice } => revocation::publish(ctx, notice, false),
+                    D::PublishRestore { restore } => revocation::restore(ctx, restore),
+                    D::ReportCLines { lines } => roster::report(ctx, &sender, lines),
+                    D::AssignmentApplied { id: net, revision } => {
+                        roster::applied(ctx, &id, net, revision)
+                    }
+                    D::Pong { .. } => Ok(()),
+                    _ => bail!(Fault(ErrorCode::Invalid)),
+                }
+            })
+            .await
+        }
+    };
+    if let (Some((client_ref, in_reply_to)), Err(err)) = (err_ref, &result) {
+        let error = err
+            .downcast_ref::<Fault>()
+            .copied()
+            .unwrap_or(Fault(ErrorCode::Forbidden))
+            .body();
+        let reply = DeskReply {
+            in_reply_to,
+            ok: false,
+            error: Some(error),
+            result: serde_json::Value::Null,
+        };
+        app.send(&b.device_id, (S::DeskReply { client_ref, reply }, None));
+        return Ok(());
+    }
+    result
+}
