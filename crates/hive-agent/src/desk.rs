@@ -201,9 +201,13 @@ async fn session(
     server: &str,
 ) -> anyhow::Result<()> {
     let url = ws_url(server);
+    // Relayed files ride as base64 inside JSON frames (≤ 50 MB raw ≈ 67 MB encoded).
+    let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(96 << 20))
+        .max_frame_size(Some(96 << 20));
     let (ws, _) = tokio::time::timeout(
         Duration::from_secs(20),
-        tokio_tungstenite::connect_async(url.as_str()),
+        tokio_tungstenite::connect_async_with_config(url.as_str(), Some(ws_config), true),
     )
     .await
     .map_err(|_| anyhow::anyhow!("connect timeout"))??;
@@ -270,6 +274,9 @@ async fn session(
     // --- running session
     let (tx, mut rx) = mpsc::channel::<DeviceFrame>(256);
     agent.desk.set_tx(Some(tx.clone()));
+    if agent.ui_subscribers.load(Ordering::Relaxed) > 0 {
+        let _ = tx.send(DeviceFrame::UiSubscribe { on: true }).await;
+    }
     let mut last_seen = tokio::time::Instant::now();
     let mut watchdog = tokio::time::interval(Duration::from_secs(15));
     loop {

@@ -208,12 +208,18 @@ async fn me(State(agent): State<AppState>) -> ApiResult<Json<Viewer>> {
 }
 
 /// Read-only dashboard data comes from the desk, through our own authenticated line.
+/// (`nest` strips `/ui/v1` from the request path; the desk wants the full path.)
 async fn desk_proxy(State(agent): State<AppState>, req: Request) -> ApiResult<Response> {
-    let path = req
+    let rest = req
         .uri()
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_default();
+    let path = if rest.starts_with("/ui/v1/") {
+        rest
+    } else {
+        format!("/ui/v1{rest}")
+    };
     let (status, body) = agent
         .desk
         .ui_query(&path)
@@ -342,19 +348,43 @@ async fn decide(
     }
 }
 
+/// Ends the desk subscription when the last dashboard stream closes.
+struct UiSubscription(Arc<Agent>);
+
+impl UiSubscription {
+    fn new(agent: Arc<Agent>) -> Self {
+        use std::sync::atomic::Ordering;
+        if agent.ui_subscribers.fetch_add(1, Ordering::Relaxed) == 0 {
+            agent
+                .desk
+                .send(hive_proto::ws::DeviceFrame::UiSubscribe { on: true });
+        }
+        Self(agent)
+    }
+}
+
+impl Drop for UiSubscription {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.0.ui_subscribers.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.0
+                .desk
+                .send(hive_proto::ws::DeviceFrame::UiSubscribe { on: false });
+        }
+    }
+}
+
 async fn events(
     State(agent): State<AppState>,
 ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
-    agent
-        .desk
-        .send(hive_proto::ws::DeviceFrame::UiSubscribe { on: true });
     let rx = agent.ui_events.subscribe();
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
+    let guard = UiSubscription::new(agent.clone());
+    let stream = futures::stream::unfold((rx, guard), |(mut rx, guard)| async move {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
                     let data = serde_json::to_string(&ev).unwrap_or_default();
-                    return Some((Ok(Event::default().data(data)), rx));
+                    return Some((Ok(Event::default().data(data)), (rx, guard)));
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => return None,
@@ -531,24 +561,23 @@ async fn local_status(State(agent): State<AppState>) -> Json<LocalStatus> {
         | Some(crate::identity::Pending::Appoint { since }) => Some(*since),
         None => None,
     });
-    let update =
-        agent
-            .store
-            .kv_get("update_offer")
-            .ok()
-            .flatten()
-            .and_then(|t| {
-                serde_json::from_str::<
+    let update = agent
+        .store
+        .kv_get("update_offer")
+        .ok()
+        .flatten()
+        .and_then(|t| {
+            serde_json::from_str::<
                     hive_proto::signed::Signed<hive_proto::release::ReleaseManifest>,
                 >(&t)
                 .ok()
-            })
-            .and_then(|m| m.decode_unverified().ok())
-            .map(|m| hive_proto::ui::LocalUpdate {
-                version: m.version,
-                notes: m.notes,
-                downloaded: false,
-            });
+        })
+        .and_then(|m| m.decode_unverified().ok())
+        .map(|m| hive_proto::ui::LocalUpdate {
+            version: m.version,
+            notes: m.notes,
+            downloaded: false,
+        });
     let manager_name = id.as_ref().and_then(|i| i.manager_link.as_ref()).map(|l| {
         agent
             .store

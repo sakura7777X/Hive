@@ -1,7 +1,7 @@
 //! Shared state of the running agent and its main loop.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use hive_crypto::{ReplayCache, RevocationSet};
@@ -83,6 +83,8 @@ pub struct Agent {
     pub hb_seq: AtomicU64,
     pub last_metrics: Mutex<Option<Metrics>>,
     pub local_token: String,
+    /// Open dashboard event streams of the desktop app (drives `UiSubscribe`).
+    pub ui_subscribers: AtomicUsize,
     identity: RwLock<Option<Identity>>,
     peers: RwLock<Option<PeerClient>>,
     settings: RwLock<LocalSettings>,
@@ -132,6 +134,7 @@ impl Agent {
             hb_seq: AtomicU64::new(0),
             last_metrics: Mutex::new(None),
             local_token,
+            ui_subscribers: AtomicUsize::new(0),
             identity: RwLock::new(None),
             peers: RwLock::new(None),
             settings: RwLock::new(settings),
