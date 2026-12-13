@@ -64,38 +64,61 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
             text(&v["road"]["mode"]),
             text(&v["agent_version"])
         ),
-        Devices => rows(v, &["/device_id", "/meta/name|/name", "/status|/ipv4"])?,
+        Devices => {
+            println!("设备编号  名称  状态或缓存地址");
+            rows(v, &["/device_id", "/meta/name|/name", "/status|/ipv4"])?;
+        }
         Ps { .. } => {
             println!("PID  进程名  CPU(%)  内存(字节)");
             rows(v, &["/pid", "/name", "/cpu_pct", "/mem_bytes"])?;
         }
-        Ls { .. } => rows(&v["entries"], &["/path", "/size", "/owner/id|/owner/kind"])?,
+        Ls { .. } => {
+            println!("路径  大小(字节)  所有者");
+            rows(&v["entries"], &["/path", "/size", "/owner/id|/owner/kind"])?;
+        }
         Get { .. } | Put { .. } => {
             println!("已传输 {}（{} 字节）", text(&v["path"]), text(&v["size"]))
         }
-        Inbox => rows(
-            v,
-            &[
-                "/id",
-                "/state",
-                "/request/from",
-                "/request/to",
-                "/request/kind",
-                "/request/reason",
-            ],
-        )?,
+        Inbox => {
+            println!("编号  状态  申请方  接收方  文字或权限  时长(秒)  原因");
+            rows(
+                v,
+                &[
+                    "/id",
+                    "/state",
+                    "/request/from",
+                    "/request/to",
+                    "/request/kind/text|/request/kind/scopes",
+                    "/request/kind/ttl_secs",
+                    "/request/reason",
+                ],
+            )?;
+        }
         Request(_) => println!("已提交申请 {}", text(&v["id"])),
         Allow(_) => println!("已授权，编号 {}", text(&v["grant"]["id"])),
-        Grants => rows(
-            &v["grants"],
-            &[
-                "/grant/id",
-                "/grant/grantee",
-                "/grant/scopes",
-                "/grant/expires_at",
-                "/revoked",
-            ],
-        )?,
+        Grants => {
+            println!("编号  授权给  权限  到期时间(UTC，- 表示手动收回)  已收回");
+            let grants = v["grants"].as_array().context("管家没有返回授权列表")?;
+            if grants.is_empty() {
+                println!("暂无授权");
+            }
+            for row in grants {
+                let g = &row["grant"];
+                let expiry = match g["expires_at"].as_i64() {
+                    Some(t) => time::OffsetDateTime::from_unix_timestamp(t)
+                        .context("到期时间不正确")?
+                        .to_string(),
+                    None => "-".to_owned(),
+                };
+                println!(
+                    "{}  {}  {}  {expiry}  {}",
+                    text(&g["id"]),
+                    text(&g["grantee"]),
+                    text(&g["scopes"]),
+                    text(&row["revoked"])
+                );
+            }
+        }
         Web(crate::Web::Invite { .. }) => {
             println!("{}", v["key"].as_str().context("缺少登录密钥")?)
         }

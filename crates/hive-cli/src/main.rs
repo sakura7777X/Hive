@@ -31,6 +31,7 @@ struct Cli {
         long,
         global = true,
         env = "HIVE_API",
+        hide_env_values = true,
         default_value = "http://127.0.0.1:7480"
     )]
     api: String,
