@@ -157,6 +157,16 @@ impl Store {
             .map(|_| ())
         })
     }
+
+    pub fn kv_remove_if(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM kv WHERE key = ?1 AND value = ?2",
+                params![key, value],
+            )
+            .map(|_| ())
+        })
+    }
 }
 
 #[cfg(test)]

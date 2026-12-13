@@ -560,23 +560,11 @@ async fn local_status(State(agent): State<AppState>) -> Json<LocalStatus> {
         | Some(crate::identity::Pending::Appoint { since }) => Some(*since),
         None => None,
     });
-    let update = agent
-        .store
-        .kv_get("update_offer")
-        .ok()
-        .flatten()
-        .and_then(|t| {
-            serde_json::from_str::<
-                    hive_proto::signed::Signed<hive_proto::release::ReleaseManifest>,
-                >(&t)
-                .ok()
-        })
-        .and_then(|m| m.decode_unverified().ok())
-        .map(|m| hive_proto::ui::LocalUpdate {
-            version: m.version,
-            notes: m.notes,
-            downloaded: false,
-        });
+    let update = crate::update::available(&agent).map(|m| hive_proto::ui::LocalUpdate {
+        version: m.version,
+        notes: m.notes,
+        downloaded: false,
+    });
     let manager_name = id.as_ref().and_then(|i| i.manager_link.as_ref()).map(|l| {
         agent
             .store

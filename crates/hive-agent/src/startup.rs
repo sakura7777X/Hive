@@ -129,6 +129,7 @@ pub fn begin() -> Result<Option<Trial>> {
             && fs::remove_file(exe.with_extension("pending")).is_ok()
         {
             agent.confirmed.store(true, Ordering::Release);
+            crate::update::reconcile(&agent);
             agent.notify(
                 hive_proto::ws::NotifyLevel::Info,
                 "update_done",

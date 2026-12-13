@@ -84,6 +84,8 @@ pub struct Agent {
     pub last_metrics: Mutex<Option<Metrics>>,
     pub(crate) local_bound: AtomicBool,
     pub(crate) confirmed: AtomicBool,
+    pub(crate) installing: tokio::sync::Mutex<()>,
+    pub(crate) update_ready: tokio::sync::Notify,
     pub local_token: String,
     /// Open dashboard event streams of the desktop app (drives `UiSubscribe`).
     pub ui_subscribers: AtomicUsize,
@@ -138,6 +140,8 @@ impl Agent {
             last_metrics: Mutex::new(None),
             local_bound: AtomicBool::new(false),
             confirmed: AtomicBool::new(false),
+            installing: tokio::sync::Mutex::new(()),
+            update_ready: tokio::sync::Notify::new(),
             local_token,
             ui_subscribers: AtomicUsize::new(0),
             identity: RwLock::new(None),

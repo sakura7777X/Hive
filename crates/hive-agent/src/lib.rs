@@ -96,6 +96,7 @@ pub async fn run(agent: Arc<agent::Agent>) {
 }
 
 pub async fn run_service(agent: Arc<agent::Agent>, trial: Option<startup::Trial>) {
+    update::reconcile(&agent);
     if let Some(id) = agent.identity() {
         if id.manager_link.is_some() {
             enroll::pin_manager(&agent);
@@ -105,6 +106,7 @@ pub async fn run_service(agent: Arc<agent::Agent>, trial: Option<startup::Trial>
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(local_api_task(agent.clone()));
     tasks.spawn(startup::self_check(agent.clone(), trial));
+    tasks.spawn(update::automatic(agent.clone()));
     tasks.spawn(peer_api::keep_listening(agent.clone()));
     tasks.spawn(enroll::resume(agent.clone()));
     tasks.spawn(role_workers(agent.clone()));

@@ -101,3 +101,6 @@ device relays are sealed end-to-end).
 | GET/PUT | `/local/settings` | `LocalSettings` |
 | POST | `/local/update/apply` | → 202 |
 | POST | `/local/road/stop`, `/local/road/start` | → 204 (owner's own machine only) |
+
+`LocalStatus.update` only advertises a newer compatible release. Stable builds exclude
+prereleases; changes to SemVer build metadata alone are not upgrades. Apply is single-flight.

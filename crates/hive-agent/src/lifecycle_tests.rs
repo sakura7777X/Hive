@@ -6,6 +6,7 @@ use hive_crypto::issue::{IssuerKey, issue_badge};
 use hive_proto::Role;
 use hive_proto::badge::{BadgeBody, HolderKind, Issuer, default_validity_secs};
 use hive_proto::invite::{BADGE_CODE_PREFIX, BadgeCode};
+use hive_proto::release::{Artifact, Package, ReleaseManifest};
 use hive_proto::signed::encode_code;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
@@ -13,7 +14,61 @@ use hyper_util::service::TowerToHyperService;
 use crate::agent::Agent;
 use crate::config::AgentConfig;
 use crate::identity::{Identity, ManagerLink};
-use crate::{cside, enroll, local_api, now};
+use crate::{cside, enroll, local_api, now, update};
+
+fn release(version: &str) -> ReleaseManifest {
+    ReleaseManifest {
+        v: 1,
+        version: version.into(),
+        published_at: now(),
+        easytier_version: "2.6.4".into(),
+        notes: String::new(),
+        artifacts: [Package::Full, Package::Compact]
+            .map(|package| Artifact {
+                target: update::target_triple().into(),
+                package,
+                url: "https://invalid.invalid".into(),
+                size: 0,
+                sha256: hive_crypto::sha256_hex(b""),
+            })
+            .to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn installed_offer_is_hidden_rejected_and_conditionally_removed() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let agent = empty(dir.path());
+    let key = hive_crypto::DeviceKey::generate();
+    let stored = |v| serde_json::to_string(&key.sign(&release(v))).unwrap();
+    let old = stored(crate::agent::AGENT_VERSION);
+    agent.store.kv_set("update_offer", &old).unwrap();
+    assert!(update::available(&agent).is_none());
+    assert_eq!(
+        update::install_offered(&agent)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "not a newer release"
+    );
+    update::reconcile(&agent);
+    assert!(agent.store.kv_get("update_offer").unwrap().is_none());
+    agent
+        .store
+        .kv_set("update_offer", &stored("9.0.0"))
+        .unwrap();
+    agent.store.kv_remove_if("update_offer", &old).unwrap();
+    update::reconcile(&agent);
+    assert_eq!(update::available(&agent).unwrap().version, "9.0.0");
+    let _flight = agent.installing.lock().await;
+    assert_eq!(
+        update::install_offered(&agent)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "update in progress"
+    );
+}
 
 fn empty(dir: &Path) -> Arc<Agent> {
     Agent::open(AgentConfig {
