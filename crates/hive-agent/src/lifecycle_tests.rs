@@ -122,7 +122,7 @@ async fn standalone_enroll_uses_live_service_identity() {
     );
     let (client, server) = tokio::io::duplex(8192);
     let api = TowerToHyperService::new(local_api::router(agent.clone()));
-    tokio::spawn(async move {
+    let service = tokio::spawn(async move {
         hyper::server::conn::http1::Builder::new()
             .serve_connection(TokioIo::new(server), api)
             .await
@@ -136,6 +136,7 @@ async fn standalone_enroll_uses_live_service_identity() {
         enroll::EnrollOutcome::Done
     );
     assert_eq!(agent.me().unwrap().1.role, Role::A);
+    service.await.unwrap();
 }
 
 fn manager(agent: &Agent) -> Identity {
