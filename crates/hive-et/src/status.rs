@@ -118,11 +118,14 @@ fn classify(r: &RouteRow, hints: &PathHints) -> PathKind {
         (None, _) | (_, 0 | 1) => return PathKind::Direct,
         (Some(hop), _) => hop,
     };
+    // The VPS's main node never carries data (`disable_relay_data`): EasyTier still routes
+    // through it when it is the only way, and drops the packets (lab §7). That is no path.
     if hints.vps_hostname.as_deref() == Some(hop.as_str()) {
-        return PathKind::Fallback;
+        return PathKind::Unreachable;
     }
     match kind_of(hop, hints) {
-        NodeKind::Standby | NodeKind::VpsShared => PathKind::Fallback,
+        NodeKind::Standby => PathKind::Fallback,
+        NodeKind::VpsShared => PathKind::Unreachable,
         NodeKind::Public(node) => PathKind::PublicRelay { node },
         NodeKind::Member => PathKind::Member {
             via: DeviceId::parse(hop).ok(),
@@ -201,8 +204,8 @@ mod tests {
         );
         assert_eq!(
             paths[4],
-            PathKind::Fallback,
-            "the VPS main node never relays"
+            PathKind::Unreachable,
+            "the VPS main node never carries data"
         );
         assert_eq!(st.relays, vec!["hive-relay", "node-cn-1"]);
         assert!(st.nodes[0].up);
@@ -216,12 +219,14 @@ mod tests {
         };
         let routes = vec![
             route("c7-ab12", Some("PublicServer_hive-relay"), 2),
+            route("c8-cd34", Some("PublicServer_s1-0001"), 2),
             route("PublicServer_hive-relay", None, 1),
             route("PublicServer_s1-0001", None, 1),
         ];
         let st = net_status("cline:c7-ab12", true, None, &[], &routes, &[], &hints);
-        assert_eq!(st.peers.len(), 1);
+        assert_eq!(st.peers.len(), 2);
         assert_eq!(st.peers[0].path, PathKind::Fallback);
+        assert_eq!(st.peers[1].path, PathKind::Unreachable, "control only");
         // The VPS main node never carries data, so it is not a usable relay.
         assert_eq!(st.relays, vec!["hive-relay"]);
     }

@@ -1,10 +1,13 @@
-//! Runs exactly one `easytier-core` process per device (decision D-19) and keeps it alive.
+//! Runs one `easytier-core` process and keeps it alive. A device has one supervisor for its
+//! networks (decision D-19); the VPS has a second one for its standby relay while the fallback
+//! is on (D-07, revised).
 //!
 //! - One network → `easytier-core -c <file>`; several (a B with private lines) →
 //!   `--config-dir <dir>`. EasyTier cannot add a network at runtime, so any change to the
 //!   rendered set restarts the process (lab §9).
 //! - Secrets travel only in the child's environment; output is scrubbed before logging.
-//! - Crashes are restarted with backoff 1 s → 60 s. `stop()` (一键断开) keeps it down until
+//! - Crashes are restarted with backoff 1 s → 60 s; the delay resets once a child has run
+//!   for `STABLE_AFTER`. `stop()` (一键断开) keeps it down until
 //!   `start()`; the agent's link to the front desk is unaffected.
 
 use std::collections::VecDeque;
@@ -77,6 +80,7 @@ impl Supervisor {
             state: state_tx,
             rendered: Vec::new(),
             child: None,
+            started: None,
             stopped: false,
             backoff: Duration::from_secs(1),
             recent: recent.clone(),
@@ -141,12 +145,18 @@ impl Supervisor {
     }
 }
 
+/// A child that ran this long without exiting counts as healthy again: the restart delay
+/// goes back to one second (review F-20).
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+
 struct Task {
     cfg: Arc<SupervisorConfig>,
     rx: mpsc::Receiver<Cmd>,
     state: watch::Sender<RoadState>,
     rendered: Vec<RenderedNetwork>,
     child: Option<Child>,
+    /// When the current child was started.
+    started: Option<tokio::time::Instant>,
     stopped: bool,
     backoff: Duration,
     recent: Arc<Mutex<VecDeque<String>>>,
@@ -162,7 +172,7 @@ impl Task {
         loop {
             if !self.stopped && !self.rendered.is_empty() && self.child.is_none() {
                 match self.start_child().await {
-                    Ok(()) => self.backoff = Duration::from_secs(1),
+                    Ok(()) => {}
                     Err(e) => {
                         self.set_error(e.to_string());
                         let wait = self.backoff;
@@ -183,10 +193,11 @@ impl Task {
             tokio::select! {
                 status = exited => {
                     self.child = None;
+                    let ran = self.started.take().map(|t| t.elapsed());
+                    let (wait, next) = restart_delay(self.backoff, ran);
+                    self.backoff = next;
                     self.update(|s| { s.running = false; s.pid = None; s.restarts += 1; });
                     self.set_error(format!("easytier-core exited ({status:?}), restarting"));
-                    let wait = self.backoff;
-                    self.backoff = (self.backoff * 2).min(Duration::from_secs(60));
                     if self.wait_or_cmd(wait).await {
                         return;
                     }
@@ -368,6 +379,7 @@ impl Task {
             });
         }
         self.child = Some(child);
+        self.started = Some(tokio::time::Instant::now());
         let instances = self
             .rendered
             .iter()
@@ -381,6 +393,17 @@ impl Task {
         });
         Ok(())
     }
+}
+
+/// How long to wait before restarting a child that exited after running for `ran`, and the
+/// delay to use after that: doubling up to a minute, back to one second after a stable run.
+fn restart_delay(current: Duration, ran: Option<Duration>) -> (Duration, Duration) {
+    let wait = if ran.is_some_and(|r| r >= STABLE_AFTER) {
+        Duration::from_secs(1)
+    } else {
+        current
+    };
+    (wait, (wait * 2).min(Duration::from_secs(60)))
 }
 
 /// A log line with its numbers removed: repeats of the same message (other timestamp,
@@ -481,5 +504,20 @@ mod tests {
         assert!(sup.state().stopped_on_purpose);
         sup.start().await;
         assert!(!sup.state().stopped_on_purpose);
+    }
+
+    #[test]
+    fn crash_loops_back_off_and_stable_runs_reset() {
+        let quick = Some(Duration::from_millis(200));
+        let mut delay = Duration::from_secs(1);
+        let mut waits = vec![];
+        for _ in 0..8 {
+            let (wait, next) = restart_delay(delay, quick);
+            waits.push(wait.as_secs());
+            delay = next;
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        let (wait, next) = restart_delay(delay, Some(STABLE_AFTER));
+        assert_eq!((wait.as_secs(), next.as_secs()), (1, 2));
     }
 }
