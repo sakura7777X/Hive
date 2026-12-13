@@ -5,7 +5,7 @@ use crate::{
     roster::{self, Device},
     state::{App, Channel, Packet},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use axum::{
     extract::{
         State,
@@ -16,7 +16,7 @@ use axum::{
 use bytes::BytesMut;
 use hive_crypto::{rand::random_secret_b64, verify_raw};
 use hive_proto::{
-    DeviceId, PublicKey, Role,
+    PublicKey, Role,
     audit::AuditKind,
     badge::{BadgeBody, HolderKind},
     envelope::{DeskReply, ErrorCode},

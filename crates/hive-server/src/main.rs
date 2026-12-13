@@ -2,6 +2,26 @@ mod audit;
 mod backup;
 mod config;
 mod db;
+mod enroll;
+mod fallback;
+mod heartbeat;
+mod http;
+mod inbox;
+mod lights;
+mod mailbox;
+mod notify;
+mod revocation;
+mod road;
+mod rollout;
+mod roster;
+mod server_letters;
+mod sse;
+mod state;
+mod static_web;
+mod tasks;
+mod ui_api;
+mod web_auth;
+mod ws_device;
 
 use anyhow::Result;
 use clap::Parser;
@@ -19,6 +39,10 @@ fn now() -> i64 {
 #[derive(Parser)]
 #[command(version)]
 enum Command {
+    Serve {
+        #[arg(long)]
+        config: PathBuf,
+    },
     Init {
         #[arg(long)]
         data_dir: PathBuf,
@@ -40,6 +64,14 @@ enum Command {
 }
 async fn run() -> Result<()> {
     match Command::parse() {
+        Command::Serve { config } => {
+            let config = Config::load(&config)?;
+            let listener = tokio::net::TcpListener::bind(config.listen).await?;
+            let road = std::sync::Arc::new(road::EtRoadAdmin::new(&config.road));
+            let app = state::AppState::new(config, road).await?;
+            tasks::start(app.clone());
+            axum::serve(listener, http::router(app)).await?;
+        }
         Command::Init {
             data_dir,
             public_url,
