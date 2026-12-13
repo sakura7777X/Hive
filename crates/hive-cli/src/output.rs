@@ -1,0 +1,143 @@
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::{Command, Line};
+
+fn text(v: &Value) -> String {
+    match v {
+        Value::Null => "-".into(),
+        Value::String(s) => s.chars().filter(|c| !c.is_control()).collect(),
+        Value::Bool(true) => "是".into(),
+        Value::Bool(false) => "否".into(),
+        _ => v.to_string(),
+    }
+}
+
+fn rows(list: &Value, fields: &[&str]) -> Result<()> {
+    let items = list.as_array().context("管家没有返回列表")?;
+    if items.is_empty() {
+        println!("暂无记录");
+    }
+    for item in items {
+        let columns = fields
+            .iter()
+            .map(|field| {
+                let value = field
+                    .split('|')
+                    .filter_map(|p| item.pointer(p))
+                    .find(|v| !v.is_null());
+                text(value.unwrap_or(&Value::Null))
+            })
+            .collect::<Vec<_>>();
+        println!("{}", columns.join("  "));
+    }
+    Ok(())
+}
+
+pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
+    use Command::*;
+    match command {
+        Web(crate::Web::Invite { .. }) => {
+            eprintln!("web invite：64 位登录密钥只显示一次，请私下交给本人，不要发到聊天或日志。")
+        }
+        Invite { .. } | C(Line::Add { .. }) => eprintln!("邀请码只显示一次，请私下交给接收方。"),
+        _ => (),
+    }
+    if json {
+        println!("{v}");
+        return Ok(());
+    }
+    match command {
+        Exec(_) => (),
+        Status { dev: None } | Enroll { .. } => println!(
+            "本机 {}  已入网：{}  前台已连接：{}  道路：{}  版本：{}",
+            text(&v["device_id"]),
+            text(&v["enrolled"]),
+            text(&v["desk_connected"]),
+            text(&v["road"]["mode"]),
+            text(&v["agent_version"])
+        ),
+        Status { dev: Some(_) } => println!(
+            "设备 {}  主机：{}  道路：{}  版本：{}",
+            text(&v["device_id"]),
+            text(&v["hostname"]),
+            text(&v["road"]["mode"]),
+            text(&v["agent_version"])
+        ),
+        Devices => {
+            println!("设备编号  名称  状态或缓存地址");
+            rows(v, &["/device_id", "/meta/name|/name", "/status|/ipv4"])?;
+        }
+        Ps { .. } => {
+            println!("PID  进程名  CPU(%)  内存(字节)");
+            rows(v, &["/pid", "/name", "/cpu_pct", "/mem_bytes"])?;
+        }
+        Ls { .. } => {
+            println!("路径  大小(字节)  所有者");
+            rows(&v["entries"], &["/path", "/size", "/owner/id|/owner/kind"])?;
+        }
+        Get { .. } | Put { .. } => {
+            println!("已传输 {}（{} 字节）", text(&v["path"]), text(&v["size"]))
+        }
+        Inbox => {
+            println!("编号  状态  申请方  接收方  文字或权限  时长(秒)  原因");
+            rows(
+                v,
+                &[
+                    "/id",
+                    "/state",
+                    "/request/from",
+                    "/request/to",
+                    "/request/kind/text|/request/kind/scopes",
+                    "/request/kind/ttl_secs",
+                    "/request/reason",
+                ],
+            )?;
+        }
+        Request(_) => println!("已提交申请 {}", text(&v["id"])),
+        Allow(_) => println!("已授权，编号 {}", text(&v["grant"]["id"])),
+        Grants => {
+            println!("编号  授权给  权限  到期时间(UTC，- 表示手动收回)  已收回");
+            let grants = v["grants"].as_array().context("管家没有返回授权列表")?;
+            if grants.is_empty() {
+                println!("暂无授权");
+            }
+            for row in grants {
+                let g = &row["grant"];
+                let expiry = match g["expires_at"].as_i64() {
+                    Some(t) => time::OffsetDateTime::from_unix_timestamp(t)
+                        .context("到期时间不正确")?
+                        .to_string(),
+                    None => "-".to_owned(),
+                };
+                println!(
+                    "{}  {}  {}  {expiry}  {}",
+                    text(&g["id"]),
+                    text(&g["grantee"]),
+                    text(&g["scopes"]),
+                    text(&row["revoked"])
+                );
+            }
+        }
+        Web(crate::Web::Invite { .. }) => {
+            println!("{}", v["key"].as_str().context("缺少登录密钥")?)
+        }
+        Invite { .. } | C(Line::Add { .. }) | AppointRequest { .. } => {
+            println!("{}", v["code"].as_str().context("缺少返回码")?)
+        }
+        C(Line::List) => rows(v, &["/c", "/name", "/state", "/b_ip", "/c_ip"])?,
+        Audit { .. } => {
+            println!("审计链完整：{}", text(&v["chain_ok"]));
+            rows(&v["events"], &["/seq", "/actor", "/target", "/summary"])?;
+        }
+        Settings { .. } => println!(
+            "开放公共文件夹：{}  更新时段：{}  收件通知：{}",
+            text(&v["public_shelf_open"]),
+            text(&v["update_window"]),
+            text(&v["notify_file_arrived"])
+        ),
+        DisconnectAll | ReconnectAll => println!("已发出通知"),
+        _ => println!("已完成"),
+    }
+    Ok(())
+}

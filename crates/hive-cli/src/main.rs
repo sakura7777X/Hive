@@ -1,1 +1,396 @@
-fn main() {}
+mod access;
+mod api;
+mod exec;
+mod files;
+mod mcp;
+mod output;
+mod root;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use clap::{Parser, Subcommand, ValueEnum};
+use hive_proto::envelope::{Action, FallbackMode};
+use hive_proto::limits::AVATAR_MAX;
+use reqwest::Method;
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+
+use api::{Api, json_response, segment};
+use files::Remote;
+
+#[derive(Parser)]
+#[command(name = "hive", version, about = "通过本机管家管理 Hive 设备")]
+struct Cli {
+    /// 只在标准输出写 JSON
+    #[arg(long, global = true)]
+    json: bool,
+    /// 本机管家地址
+    #[arg(
+        long,
+        global = true,
+        env = "HIVE_API",
+        hide_env_values = true,
+        default_value = "http://127.0.0.1:7480"
+    )]
+    api: String,
+    /// 本机管家口令文件
+    #[arg(long, global = true)]
+    token_file: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Entry,
+}
+
+#[derive(Subcommand)]
+enum Entry {
+    #[command(flatten)]
+    Agent(Command),
+    /// 通过标准输入输出提供 MCP 工具
+    Mcp,
+    /// 仅供本人在离线终端使用的房产证工具
+    #[command(subcommand)]
+    Root(root::Root),
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 查看本机或指定设备状态
+    Status { dev: Option<String> },
+    /// 查看设备列表
+    Devices,
+    /// 查看进程
+    Ps {
+        dev: String,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// 执行一次命令：hive exec b02 -- df -h
+    Exec(exec::Exec),
+    /// 上传文件，例如 hive put a.txt b02:/public/
+    Put { local: PathBuf, remote: Remote },
+    /// 下载文件到本机文件或目录
+    Get { remote: Remote, local: PathBuf },
+    /// 列出文件，例如 hive ls me:/public/
+    Ls { remote: Remote },
+    /// 删除指定文件
+    Rm { remote: Remote },
+    /// 申请权限或提交文字申请
+    Request(access::Request),
+    /// 查看待办
+    Inbox,
+    /// 批准待办
+    Approve(access::Approve),
+    /// 拒绝待办
+    Deny(access::Deny),
+    /// 主动授权，默认一小时
+    Allow(access::Allow),
+    /// 查看本机发出的授权
+    Grants,
+    /// 收回某个授权，all 表示全部收回
+    RevokeGrant { id: String },
+    /// 创建一次性邀请码
+    Invite {
+        #[arg(long, value_parser = ["X", "B", "D", "S"])]
+        role: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "24h", value_parser = invite_hours)]
+        ttl: u64,
+    },
+    /// 管理网页登录
+    #[command(subcommand)]
+    Web(Web),
+    /// 吊销设备工牌
+    Revoke {
+        dev: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// 通知所有设备断开道路
+    DisconnectAll,
+    /// 通知所有设备恢复道路
+    ReconnectAll,
+    /// 切换兜底中继
+    Fallback { mode: Mode },
+    /// 管理专线
+    #[command(subcommand)]
+    C(Line),
+    /// 修改设备名称、备注或头像
+    Meta {
+        dev: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        avatar: Option<PathBuf>,
+    },
+    /// 查看本机审计记录
+    Audit {
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// 凭邀请码或工牌入网
+    Enroll { code: String },
+    /// 生成任命申请码
+    AppointRequest {
+        #[arg(long)]
+        name: String,
+    },
+    /// 停止或启动本机道路
+    Road {
+        #[arg(value_parser = ["stop", "start"])]
+        what: String,
+    },
+    /// 查看设置或开关公共文件夹
+    Settings {
+        #[arg(long, value_parser = ["on", "off"])]
+        public_shelf: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Web {
+    /// 生成一次性网页登录密钥
+    Invite {
+        #[arg(long)]
+        name: String,
+    },
+    /// 解除 IP 或浏览器指纹的封禁
+    Unban {
+        #[arg(long, required_unless_present = "fingerprint")]
+        ip: Option<std::net::IpAddr>,
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Line {
+    /// 创建专线并生成邀请码
+    Add {
+        #[arg(long)]
+        name: String,
+    },
+    /// 查看已有专线
+    List,
+    /// 移除指定专线
+    Remove { c: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Mode {
+    On,
+    Off,
+    Auto,
+}
+
+fn invite_hours(ttl: &str) -> Result<u64> {
+    let seconds = access::seconds(ttl)?;
+    ensure!(
+        seconds.is_multiple_of(3600) && seconds <= 30 * 86400,
+        "invite 只支持整小时，最长 30 天"
+    );
+    Ok(seconds / 3600)
+}
+
+async fn png(path: &Path) -> Result<String> {
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await
+        .context("无法打开头像")?
+        .take(AVATAR_MAX as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    ensure!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "头像需要 PNG 文件");
+    let url = format!("data:image/png;base64,{}", STANDARD.encode(bytes));
+    ensure!(url.len() <= AVATAR_MAX, "头像编码后不能超过 96 KB");
+    Ok(url)
+}
+
+impl Command {
+    async fn run(&self, api: &Api, live: bool) -> Result<Value> {
+        match self {
+            Self::Status { dev: None } => api.get("/ui/v1/local").await,
+            Self::Status { dev: Some(dev) } => {
+                api.get(&format!("/cli/v1/status/{}", segment(dev)?)).await
+            }
+            Self::Devices => api.get("/ui/v1/devices").await,
+            Self::Ps { dev, limit } => {
+                api.post(
+                    &format!("/ui/v1/devices/{}/ps", segment(dev)?),
+                    &json!({"limit":limit}),
+                )
+                .await
+            }
+            Self::Exec(exec) => Ok(serde_json::to_value(exec.run(api, live).await?)?),
+            Self::Put { local, remote } => remote.clone().put(api, local).await,
+            Self::Get { remote, local } => remote.get(api, local).await,
+            Self::Ls { remote } => remote.list(api).await,
+            Self::Rm { remote } => remote.remove(api).await,
+            Self::Request(r) => r.run(api).await,
+            Self::Inbox => api.get("/ui/v1/inbox").await,
+            Self::Approve(a) => a.run(api).await,
+            Self::Deny(d) => d.run(api).await,
+            Self::Allow(a) => a.run(api).await,
+            Self::Grants => api.get("/ui/v1/grants").await,
+            Self::RevokeGrant { id } => {
+                json_response(
+                    api.request(Method::DELETE, &format!("/ui/v1/grants/{}", segment(id)?)),
+                )
+                .await
+            }
+            Self::Invite { role, name, ttl } => {
+                api.post(
+                    "/cli/v1/invite",
+                    &json!({"role":role,"name":name,"ttl_hours":ttl}),
+                )
+                .await
+            }
+            Self::Web(Web::Invite { name }) => {
+                api.post("/cli/v1/web-invite", &json!({"name":name})).await
+            }
+            Self::Web(Web::Unban { ip, fingerprint }) => {
+                api.post(
+                    "/cli/v1/desk",
+                    &json!({
+                        "action":Action::WebUnban, "params":{"ip":ip,"fingerprint":fingerprint}
+                    }),
+                )
+                .await
+            }
+            Self::Revoke { dev, reason } => {
+                ensure!(!reason.trim().is_empty(), "请填写吊销原因");
+                api.post(
+                    "/cli/v1/revoke",
+                    &json!({"device":api.device(dev).await?, "reason":reason}),
+                )
+                .await
+            }
+            Self::DisconnectAll | Self::ReconnectAll => {
+                let action = if matches!(self, Self::DisconnectAll) {
+                    Action::NetDisconnect
+                } else {
+                    Action::NetReconnect
+                };
+                api.post("/cli/v1/broadcast", &json!({"action":action}))
+                    .await
+            }
+            Self::Fallback { mode } => {
+                let mode = match mode {
+                    Mode::On => FallbackMode::ForceOn,
+                    Mode::Off => FallbackMode::ForceOff,
+                    Mode::Auto => FallbackMode::Auto,
+                };
+                api.post(
+                    "/cli/v1/desk",
+                    &json!({"action":Action::RelayFallback,"params":{"mode":mode}}),
+                )
+                .await
+            }
+            Self::C(Line::Add { name }) => api.post("/cli/v1/c/add", &json!({"name":name})).await,
+            Self::C(Line::List) => api.get("/cli/v1/c").await,
+            Self::C(Line::Remove { c }) => api.post("/cli/v1/c/remove", &json!({"c":c})).await,
+            Self::Meta {
+                dev,
+                name,
+                note,
+                avatar,
+            } => {
+                ensure!(
+                    name.is_some() || note.is_some() || avatar.is_some(),
+                    "meta 至少需要修改一项"
+                );
+                let avatar = match avatar {
+                    Some(path) => Some(png(path).await?),
+                    None => None,
+                };
+                let device = api.device(dev).await?;
+                api.post(
+                    &format!("/ui/v1/devices/{dev}/meta"),
+                    &json!({
+                        "device":device,"name":name,"note":note,"avatar":avatar
+                    }),
+                )
+                .await
+            }
+            Self::Audit { limit } => {
+                json_response(
+                    api.request(Method::GET, "/cli/v1/audit")
+                        .query(&[("limit", limit)]),
+                )
+                .await
+            }
+            Self::Enroll { code } => api.post("/ui/v1/local/enroll", &json!({"code":code})).await,
+            Self::AppointRequest { name } => {
+                api.post("/cli/v1/appoint-request", &json!({"name":name}))
+                    .await
+            }
+            Self::Road { what } => {
+                json_response(api.request(Method::POST, &format!("/ui/v1/local/road/{what}"))).await
+            }
+            Self::Settings { public_shelf } => {
+                let path = "/ui/v1/local/settings";
+                let mut settings = api.get(path).await?;
+                if let Some(switch) = public_shelf {
+                    ensure!(
+                        settings["public_shelf_open"].is_boolean(),
+                        "无法确认原有设置"
+                    );
+                    settings["public_shelf_open"] = json!(switch == "on");
+                    settings =
+                        json_response(api.request(Method::PUT, path).json(&settings)).await?;
+                }
+                Ok(settings)
+            }
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<i32> {
+    if let Entry::Root(root) = cli.command {
+        root.run(cli.json)?;
+        return Ok(0);
+    }
+    let api = Api::new(&cli.api, cli.token_file)?;
+    let Entry::Agent(command) = cli.command else {
+        mcp::serve(api).await?;
+        return Ok(0);
+    };
+    let value = command.run(&api, !cli.json).await?;
+    output::show(&command, &value, cli.json)?;
+    if matches!(command, Command::Exec(_)) {
+        return Ok(value["exit_code"].as_i64().unwrap_or(1) as i32);
+    }
+    Ok(0)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let cli = Cli::parse();
+    let code = run(cli).await.unwrap_or_else(|e| {
+        eprintln!("hive：{e}");
+        1
+    });
+    std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn arguments() {
+        Cli::command().debug_assert();
+        assert!(
+            Cli::try_parse_from(["hive", "exec", "b02", "--script", "echo abc", "--", "df"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["hive", "exec", "b02"]).is_err());
+        assert!(Cli::try_parse_from(["hive", "invite", "--role", "A", "--name", "new"]).is_err());
+        assert_eq!(invite_hours("2d").unwrap(), 48);
+        assert!(invite_hours("90m").is_err());
+    }
+}

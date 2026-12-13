@@ -1,0 +1,426 @@
+use std::process::{Output, Stdio};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+const HIVE: &str = env!("CARGO_BIN_EXE_hive");
+
+struct Recorded {
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+}
+
+impl Recorded {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+}
+
+struct Fake {
+    dir: tempfile::TempDir,
+    base: String,
+    calls: mpsc::UnboundedReceiver<Recorded>,
+}
+
+impl Fake {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let dummy = hive_crypto::new_nonce().to_string();
+        std::fs::write(dir.path().join("local-api.token"), format!("{dummy}\r\n")).unwrap();
+        let expected = format!("Bearer {dummy}");
+        let (tx, calls) = mpsc::unbounded_channel();
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
+                let tx = tx.clone();
+                let authorized = headers.get("authorization").is_some_and(|v| v == &expected);
+                async move {
+                    if !authorized {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let rec = Recorded { method, uri, body };
+                    let response = canned(&rec);
+                    tx.send(rec).unwrap();
+                    response
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { dir, base, calls }
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(HIVE);
+        cmd.env("HIVE_STATE_DIR", self.dir.path())
+            .env("HIVE_API", &self.base)
+            .current_dir(self.dir.path())
+            .kill_on_drop(true);
+        cmd
+    }
+
+    async fn run(&self, args: &[&str], exit: i32) -> Output {
+        let out = self.command().args(args).output().await.unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(exit),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    fn take(&mut self, method: Method, path: &str) -> Recorded {
+        let rec = self.calls.try_recv().unwrap();
+        assert_eq!(rec.method, method);
+        assert_eq!(rec.uri.path(), path);
+        rec
+    }
+}
+
+fn canned(r: &Recorded) -> Response {
+    let path = r.uri.path();
+    let value = match path {
+        "/ui/v1/local" => json!({"device_id":"x01","enrolled":true}),
+        "/ui/v1/inbox" => json!([
+            {"id":"abc1full","state":"pending","cc_owner":true,"request":{"to":"b02","from":"b03",
+                "kind":{"kind":"access","scopes":["exec","files.read"],"ttl_secs":7200}}},
+            {"id":"abc2","state":"pending","request":{"kind":{"kind":"application","text":"test"}}}
+        ]),
+        "/ui/v1/local/settings" if r.method == Method::GET => json!({
+            "public_shelf_open":true, "notify_file_arrived":true, "update_window":[1,2]
+        }),
+        "/ui/v1/local/settings" => r.json(),
+        "/ui/v1/local/enroll" => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "message":r.json()["code"]
+                })),
+            )
+                .into_response();
+        }
+        "/cli/v1/exec" => return exec_stream(&r.json()),
+        _ if path.ends_with("/content") && r.method == Method::GET => {
+            return b"abc\0".into_response();
+        }
+        _ if r.method == Method::DELETE => return StatusCode::NO_CONTENT.into_response(),
+        _ => json!({"ok":true}),
+    };
+    Json(value).into_response()
+}
+
+fn exec_stream(request: &Value) -> Response {
+    let result = json!({
+        "exit_code":7, "stdout":"hello\n","stderr":"warning","duration_ms":5,"timed_out":false,
+        "cancelled":false,"truncated":false,"stdout_bytes":6,"stderr_bytes":7,"output_sha256":"hash"
+    });
+    let exit = json!({"t":"exit","result":result});
+    match request["target"].as_str().unwrap() {
+        "error" => return "{\"t\":\"error\",\"message\":\"failed\"}\n".into_response(),
+        "short" => return "{\"t\":\"started\",\"pid\":12}\n".into_response(),
+        "relay" => return exit.to_string().into_response(),
+        _ => (),
+    }
+    let parts = vec![
+        "{\"t\":\"stdout\",\"data\":\"hel".to_owned(),
+        "lo\\n\"}\n{\"t\":\"stderr\",\"data\":\"warning\"}\n".to_owned(),
+        format!("{exit}\n"),
+    ];
+    Body::from_stream(futures::stream::iter(
+        parts.into_iter().map(Ok::<_, std::io::Error>),
+    ))
+    .into_response()
+}
+
+#[tokio::test]
+async fn token_overrides_and_json() {
+    let mut api = Fake::start().await;
+    let out = api
+        .command()
+        .env("HIVE_API", "http://outside.test")
+        .env_remove("HIVE_STATE_DIR")
+        .args([
+            "status",
+            "--json",
+            "--api",
+            &api.base,
+            "--token-file",
+            "local-api.token",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({"device_id":"x01","enrolled":true})
+    );
+    api.take(Method::GET, "/ui/v1/local");
+    let out = api.run(&["enroll", "example-only", "--json"], 1).await;
+    assert!(out.stdout.is_empty());
+    let message = String::from_utf8(out.stderr).unwrap();
+    assert!(message.contains("502") && !message.contains("example-only"));
+}
+
+#[tokio::test]
+async fn both_exec_paths_and_stream_failures() {
+    let mut api = Fake::start().await;
+    let live = api
+        .run(&["exec", "b02", "--timeout", "12", "--", "df", "-h"], 7)
+        .await;
+    assert_eq!(live.stdout, b"hello\n");
+    assert_eq!(live.stderr, b"warning");
+    let request = api.take(Method::POST, "/cli/v1/exec").json();
+    assert_eq!(
+        request,
+        json!({"target":"b02","params":{"argv":["df","-h"],"timeout_secs":12}})
+    );
+    let out = api
+        .run(&["--json", "exec", "b02", "--script", "echo ok"], 7)
+        .await;
+    assert!(out.stderr.is_empty());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["exit_code"], 7);
+    assert_eq!(result["stdout"], "hello\n");
+    assert_eq!(
+        api.take(Method::POST, "/cli/v1/exec").json()["params"],
+        json!({"script":"echo ok"})
+    );
+    let relay = api.run(&["exec", "relay", "--", "df"], 7).await;
+    assert_eq!((relay.stdout, relay.stderr), (live.stdout, live.stderr));
+    for dev in ["error", "short"] {
+        let out = api.run(&["exec", dev, "--", "df"], 1).await;
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn file_bytes_queries_and_no_overwrite() {
+    let mut api = Fake::start().await;
+    std::fs::write(api.dir.path().join("a & b.txt"), b"\0abc").unwrap();
+    api.run(&["--json", "put", "a & b.txt", "b02:/clients/c07/"], 0)
+        .await;
+    let put = api.take(Method::PUT, "/ui/v1/devices/b02/files/content");
+    assert_eq!(
+        put.uri.query(),
+        Some("folder=client&c=c07&path=a+%26+b.txt")
+    );
+    assert_eq!(put.body.as_ref(), b"\0abc");
+    api.run(&["get", "b02:/fs//etc/hosts", "."], 0).await;
+    let get = api.take(Method::GET, "/ui/v1/devices/b02/files/content");
+    assert_eq!(get.uri.query(), Some("folder=path&c=&path=%2Fetc%2Fhosts"));
+    api.run(&["get", "b02:/public/hosts", "."], 1).await;
+    assert_eq!(
+        std::fs::read(api.dir.path().join("hosts")).unwrap(),
+        b"abc\0"
+    );
+    api.run(&["rm", "me:/public/a.txt"], 0).await;
+    api.take(Method::DELETE, "/ui/v1/devices/me/files/content");
+}
+
+#[tokio::test]
+async fn approval_checks_prefix_and_scope_before_posting() {
+    let mut api = Fake::start().await;
+    api.run(
+        &[
+            "request", "b02", "--exec", "--read", "--ttl", "2h", "--reason", "test",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        api.take(Method::POST, "/ui/v1/requests").json(),
+        json!({
+            "to":"b02","kind":{"kind":"access","scopes":["exec","files.read"],"ttl_secs":7200},"reason":"test"
+        })
+    );
+    for args in [
+        &["approve", "abc"][..],
+        &["approve", "abc1", "--scopes", "shell"],
+        &["deny", "absent"],
+    ] {
+        api.run(args, 1).await;
+        api.take(Method::GET, "/ui/v1/inbox");
+        assert!(api.calls.is_empty());
+    }
+    api.run(&["approve", "abc1", "--ttl", "1h"], 0).await;
+    api.take(Method::GET, "/ui/v1/inbox");
+    assert_eq!(
+        api.take(Method::POST, "/ui/v1/inbox/abc1full/decide")
+            .json(),
+        json!({
+            "approve":true,"ttl_secs":3600,"scopes":["exec","files.read"],"target":"b02","requester":"b03"
+        })
+    );
+    api.run(&["deny", "abc2", "--note", "later"], 0).await;
+    api.take(Method::GET, "/ui/v1/inbox");
+    assert_eq!(
+        api.take(Method::POST, "/ui/v1/inbox/abc2/decide").json(),
+        json!({"approve":false,"note":"later"})
+    );
+}
+
+#[tokio::test]
+async fn metadata_resolves_me_and_limits_the_encoded_avatar() {
+    let mut api = Fake::start().await;
+    let file = api.dir.path().join("avatar.png");
+    let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
+    std::fs::write(&file, &image).unwrap();
+    let args = ["meta", "me", "--name", "office", "--avatar", "avatar.png"];
+    api.run(&args, 0).await;
+    api.take(Method::GET, "/ui/v1/local");
+    let body = api.take(Method::POST, "/ui/v1/devices/me/meta").json();
+    assert_eq!(body["device"], "x01");
+    assert_eq!(body["avatar"], "data:image/png;base64,iVBORw0KGgo=");
+    image.resize(74 * 1024, 0);
+    std::fs::write(file, image).unwrap();
+    api.run(&args, 1).await;
+    assert!(api.calls.is_empty());
+}
+
+#[tokio::test]
+async fn management_mapping_and_read_modify_write() {
+    let mut api = Fake::start().await;
+    api.run(&["settings", "--public-shelf", "off"], 0).await;
+    api.take(Method::GET, "/ui/v1/local/settings");
+    assert_eq!(
+        api.take(Method::PUT, "/ui/v1/local/settings").json(),
+        json!({
+            "public_shelf_open":false, "notify_file_arrived":true, "update_window":[1,2]
+        })
+    );
+    api.run(&["fallback", "on"], 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/cli/v1/desk").json(),
+        json!({"action":"relay.fallback","params":{"mode":"force_on"}})
+    );
+    api.run(
+        &[
+            "--json", "invite", "--name", "test", "--role", "B", "--ttl", "1d",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        api.take(Method::POST, "/cli/v1/invite").json(),
+        json!({"role":"B","name":"test","ttl_hours":24})
+    );
+}
+
+#[tokio::test]
+async fn root_refuses_pipes_before_loading_a_token() {
+    let out = Command::new(HIVE)
+        .env("HIVE_API", "invalid")
+        .args(["root", "init", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("终端"));
+}
+
+#[tokio::test]
+async fn mcp_stdio_exposes_only_the_allowlist_and_never_streams_exec_text() {
+    let mut api = Fake::start().await;
+    let mut child = api
+        .command()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let messages = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}
+        }}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hive_exec","arguments":{"dev":"b02","argv":["df"]}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hive_request","arguments":{"dev":"b02","read":true,"ttl":"1h","reason":"test"}}}),
+    ];
+    for req in messages {
+        input
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let Some(id) = req["id"].as_u64() else {
+            continue;
+        };
+        let line = timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], id);
+        assert!(reply.get("error").is_none(), "{reply}");
+        let result = &reply["result"];
+        match id {
+            2 => {
+                let mut names = result["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| {
+                        assert!(t["inputSchema"].is_object());
+                        t["name"].as_str().unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                names.sort_unstable();
+                assert_eq!(
+                    names,
+                    [
+                        "hive_approve",
+                        "hive_deny",
+                        "hive_devices",
+                        "hive_exec",
+                        "hive_get",
+                        "hive_inbox",
+                        "hive_ls",
+                        "hive_ps",
+                        "hive_put",
+                        "hive_request",
+                        "hive_rm",
+                        "hive_status"
+                    ]
+                );
+            }
+            3 | 4 => {
+                assert_ne!(result["isError"], true, "{result}");
+                let payload: Value =
+                    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+                if id == 3 {
+                    assert_eq!(payload["exit_code"], 7);
+                    api.take(Method::POST, "/cli/v1/exec");
+                } else {
+                    assert_eq!(
+                        api.take(Method::POST, "/ui/v1/requests").json()["kind"]["scopes"],
+                        json!(["files.read"])
+                    );
+                }
+            }
+            _ => (),
+        }
+    }
+    drop(input);
+    assert!(
+        timeout(Duration::from_secs(10), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
