@@ -10,6 +10,7 @@ use hive_proto::files::{
     DeleteParams, FileOp, Folder, GetParams, ListParams, PutParams, PutResult, SealedFile,
 };
 use hive_proto::ids::{DeviceId, Recipient};
+use hive_proto::limits::{RELAY_FILE_MAX, RELAY_SEALED_MAX};
 use hive_proto::policy::{Capability, files_capability};
 use hive_proto::ui::FileListing;
 use sha2::{Digest, Sha256};
@@ -190,7 +191,7 @@ pub async fn put(
         }
     }
     anyhow::ensure!(
-        data.len() as u64 <= hive_proto::limits::RELAY_FILE_MAX,
+        data.len() as u64 <= RELAY_FILE_MAX,
         "file too large for the front desk while the road is down"
     );
     let enc = agent
@@ -263,15 +264,14 @@ pub async fn get(
         DeskAnswer::Reply { reply, body } => {
             into_result(hive_crypto::verify_reply(&reply, &t.pubkey, &letter_id)?)?;
             let raw = body.ok_or_else(|| anyhow::anyhow!("no file in the answer"))?;
+            anyhow::ensure!(raw.len() <= RELAY_SEALED_MAX, "oversized relay payload");
             let sealed: SealedFile = serde_json::from_slice(&raw)?;
             let id = agent
                 .identity()
                 .ok_or_else(|| anyhow::anyhow!("not set up"))?;
-            Ok(hive_crypto::seal::open(
-                &id.enc,
-                &sealed,
-                letter_id.as_str().as_bytes(),
-            )?)
+            let data = hive_crypto::seal::open(&id.enc, &sealed, letter_id.as_str().as_bytes())?;
+            anyhow::ensure!(data.len() as u64 <= RELAY_FILE_MAX, "oversized relay file");
+            Ok(data)
         }
         DeskAnswer::Desk(d) => anyhow::bail!(
             "front desk: {}",

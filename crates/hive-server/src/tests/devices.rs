@@ -1,14 +1,71 @@
 use super::*;
 use crate::lights::capabilities;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use hive_crypto::{proofs::enroll_proof, rand::random_secret_b64};
 use hive_proto::{
     envelope::FallbackMode,
+    files::{Folder, PutParams},
     invite::{EnrollRequest, EnrollState, Invite},
+    limits::{DESK_FRAME_MAX, RELAY_BODY_MAX, RELAY_FILE_MAX, RELAY_SEALED_MAX},
     net::{NetKind, RelayData, RoadAuth},
     policy::Capability,
     revocation::Restore,
     ws::CLineReport,
 };
+
+#[test]
+fn sealed_file_at_plaintext_limit_fits_both_directions() {
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let a = Agent::admin(&root);
+    let b = a.child("worker", Role::B);
+    let data = vec![0; RELAY_FILE_MAX as usize];
+    let p = PutParams {
+        folder: Folder::Public,
+        path: "daily".into(),
+        size: RELAY_FILE_MAX,
+        sha256: hive_crypto::sha256_hex(&data),
+        upload_id: None,
+        offset: 0,
+    };
+    let letter = a.writer().letter(
+        Recipient::Device(b.id().clone()),
+        Action::FilesPut,
+        &p,
+        now(),
+        600,
+        None,
+        Some(p.sha256.clone()),
+    );
+    let nonce = letter.envelope.decode_unverified().unwrap().id;
+    let sealed =
+        hive_crypto::seal::seal(&b.b.enc_pubkey.unwrap(), &data, nonce.as_str().as_bytes());
+    drop(data);
+    let raw = serde_json::to_vec(&sealed).unwrap();
+    assert_eq!(raw.len(), RELAY_SEALED_MAX);
+    drop(sealed);
+    let body = STANDARD.encode(&raw);
+    drop(raw);
+    assert_eq!(body.len(), RELAY_BODY_MAX);
+    let limit = DESK_FRAME_MAX;
+    let send = D::Send {
+        client_ref: u64::MAX,
+        letter,
+        body_b64: Some(body),
+    };
+    assert!(serde_json::to_vec(&send).unwrap().len() <= limit);
+    let D::Send { body_b64, .. } = send else {
+        unreachable!()
+    };
+    let reply = a
+        .writer()
+        .reply(b.id(), &nonce, Ok(json!({"size":p.size})), now());
+    let reply = D::Reply {
+        relay_id: u64::MAX,
+        reply,
+        body_b64,
+    };
+    assert!(serde_json::to_vec(&reply).unwrap().len() <= limit);
+}
 
 #[tokio::test]
 async fn first_hello_registers_root_appointed_admin() {

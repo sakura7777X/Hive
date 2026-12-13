@@ -47,6 +47,13 @@ struct Agent {
     chain: BadgeChain,
 }
 impl Agent {
+    fn admin(root: &RootKey) -> Self {
+        let key = DeviceKey::generate();
+        let b = badge("admin", Role::A, key.public(), Issuer::Root);
+        let chain = issue_badge(IssuerKey::Root(root), b.clone()).unwrap();
+        Self { key, b, chain }
+    }
+
     fn issue(&self, b: BadgeBody) -> BadgeChain {
         issue_badge(
             IssuerKey::Device {
@@ -134,10 +141,7 @@ impl Lab {
     async fn new() -> Self {
         let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
-        let key = DeviceKey::generate();
-        let b = badge("admin", Role::A, key.public(), Issuer::Root);
-        let chain = issue_badge(IssuerKey::Root(&root), b.clone()).unwrap();
-        let a = Agent { key, b, chain };
+        let a = Agent::admin(&root);
         Config::init(
             tmp.path().into(),
             "https://hive.example.com".parse().unwrap(),

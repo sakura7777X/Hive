@@ -12,6 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use futures::{SinkExt, StreamExt};
 use hive_proto::envelope::{DeskReply, Letter, Reply};
 use hive_proto::ids::Platform;
+use hive_proto::limits::DESK_FRAME_MAX;
 use hive_proto::signed::Signed;
 use hive_proto::ws::{DeviceFrame, ServerFrame, ws_auth_message};
 use tokio::sync::{mpsc, oneshot};
@@ -201,10 +202,9 @@ async fn session(
     server: &str,
 ) -> anyhow::Result<()> {
     let url = ws_url(server);
-    // Relayed files ride as base64 inside JSON frames (≤ 50 MB raw ≈ 67 MB encoded).
     let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(96 << 20))
-        .max_frame_size(Some(96 << 20));
+        .max_message_size(Some(DESK_FRAME_MAX))
+        .max_frame_size(Some(DESK_FRAME_MAX));
     let (ws, _) = tokio::time::timeout(
         Duration::from_secs(20),
         tokio_tungstenite::connect_async_with_config(url.as_str(), Some(ws_config), true),

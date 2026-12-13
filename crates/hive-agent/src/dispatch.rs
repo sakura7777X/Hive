@@ -13,6 +13,7 @@ use hive_proto::files::{
     DeleteParams, FileOp, Folder, GetParams, ListParams, PutParams, SealedFile,
 };
 use hive_proto::keys::PublicKey;
+use hive_proto::limits::{RELAY_FILE_MAX, RELAY_SEALED_MAX};
 use hive_proto::policy::{Capability, files_capability, may_delete_entry};
 use hive_proto::signed::Signed;
 use serde::de::DeserializeOwned;
@@ -287,16 +288,20 @@ async fn handle_inner(
                 .open(&spec, &p.path, p.offset)
                 .await
                 .map_err(|e| err(e.code(), e.to_string()))?;
-            if size > hive_proto::limits::RELAY_FILE_MAX {
+            if size > RELAY_FILE_MAX {
                 return Err(err(
                     ErrorCode::TooLarge,
                     "too large for the front desk; use the road",
                 ));
             }
             let mut data = Vec::with_capacity(size as usize);
-            tokio::io::AsyncReadExt::read_to_end(&mut f, &mut data)
+            let mut limited = tokio::io::AsyncReadExt::take(&mut f, RELAY_FILE_MAX + 1);
+            tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut data)
                 .await
                 .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+            if data.len() as u64 > RELAY_FILE_MAX {
+                return Err(err(ErrorCode::TooLarge, "file grew beyond relay limit"));
+            }
             agent.audit.record(
                 AuditKind::FileGet,
                 Some(&caller),
@@ -319,6 +324,9 @@ async fn handle_inner(
             let cap = files_cap(agent, &me, &p.folder, FileOp::Put, &caller, &p.path)?;
             let c = check(agent, opened, id, me, cap)?;
             let raw = body.ok_or_else(|| err(ErrorCode::Invalid, "missing file bytes"))?;
+            if p.size > RELAY_FILE_MAX || raw.len() > RELAY_SEALED_MAX {
+                return Err(err(ErrorCode::TooLarge, "file exceeds relay limit"));
+            }
             let data = if c.opened.sender.leaf.holder == HolderKind::Agent {
                 let sealed: SealedFile = serde_json::from_slice(&raw)
                     .map_err(|_| err(ErrorCode::Invalid, "expected a sealed file"))?;
@@ -327,6 +335,9 @@ async fn handle_inner(
             } else {
                 raw
             };
+            if data.len() as u64 != p.size {
+                return Err(err(ErrorCode::Invalid, "relay file size mismatch"));
+            }
             let r = put_bytes(agent, &c, &p, &data).await?;
             Ok((serde_json::to_value(r).unwrap_or_default(), None))
         }

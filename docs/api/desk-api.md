@@ -64,7 +64,9 @@ Desk → device additionally: `assignments` (changed road config), `directory` (
 changes), `rollout`, `badge_renewed`, `notify`, `ping` every 25 s.
 
 Relayed file bytes ride in the optional `body_b64` field of `send` / `deliver` / `reply` /
-`deliver_reply` (≤ 50 MB). Device ↔ device bytes are sealed with `hive_crypto::seal`
+`deliver_reply` (up to 50 MiB plaintext). The device frame budget includes the serialized
+seal and a second base64 encoding; browser multipart uploads remain capped at 50 MiB raw.
+Device ↔ device bytes are sealed with `hive_crypto::seal`
 (the `files.put` letter's `body_sha256` is the hash of the plaintext).
 
 Desktop app reads: a device may send `ui_query { query_ref, path }` (read-only `/ui/v1/...`

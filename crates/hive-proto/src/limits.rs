@@ -34,8 +34,16 @@ pub const CREDENTIAL_RENEW_BEFORE_SECS: i64 = 15 * 86_400;
 /// Default road credential lifetime.
 pub const CREDENTIAL_TTL_SECS: i64 = 30 * 86_400;
 
-/// Files relayed by the front desk when the road is down (sealed end-to-end).
+/// Plaintext file bytes. Browser multipart transfers use this raw limit directly.
 pub const RELAY_FILE_MAX: u64 = 50 * 1024 * 1024;
+/// Compact SealedFile JSON: field syntax, canonical X25519 key, nonce, hex hash,
+/// then unpadded base64url of ciphertext including the 16-byte authentication tag.
+pub const RELAY_SEALED_MAX: usize =
+    55 + 50 + 32 + 64 + ((RELAY_FILE_MAX as usize + 16) * 4).div_ceil(3);
+/// Standard padded base64 on the device WebSocket, plus room for signed metadata.
+pub const RELAY_BODY_MAX: usize = RELAY_SEALED_MAX.div_ceil(3) * 4;
+pub const DESK_JSON_MAX: usize = 2 * 1024 * 1024;
+pub const DESK_FRAME_MAX: usize = DESK_JSON_MAX + RELAY_BODY_MAX;
 /// Chunk size for transfers over the road.
 pub const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 /// Avatar size limit (bytes of the data URL).
