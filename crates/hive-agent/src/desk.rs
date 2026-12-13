@@ -236,6 +236,7 @@ async fn session(
         agent_version: AGENT_VERSION.into(),
         platform: Platform::current(),
         hostname: crate::heartbeat::hostname(),
+        peer_port: Some(agent.cfg.peer_port),
     };
     sink.send(Message::text(serde_json::to_string(&hello)?))
         .await?;
@@ -279,6 +280,8 @@ async fn session(
     if id.role() == Some(hive_proto::ids::Role::B) {
         crate::lines::refresh(agent);
     }
+    let (road_tx, road_rx) = mpsc::channel::<Vec<hive_proto::net::NetworkAssignment>>(8);
+    tokio::spawn(apply_assignments(agent.clone(), tx.clone(), road_rx));
     let mut last_seen = tokio::time::Instant::now();
     let mut watchdog = tokio::time::interval(Duration::from_secs(15));
     loop {
@@ -298,6 +301,13 @@ async fn session(
                     _ => continue,
                 };
                 match serde_json::from_str::<ServerFrame>(&text) {
+                    // Road configs go through one worker, in the order they were sent
+                    // (review F-29): a late, older snapshot must never win.
+                    Ok(ServerFrame::Assignments { assignments }) => {
+                        if road_tx.send(assignments).await.is_err() {
+                            break;
+                        }
+                    }
                     Ok(frame) => {
                         let agent = agent.clone();
                         let tx = tx.clone();
@@ -356,27 +366,44 @@ fn apply_revocations(
     }
 }
 
+/// How long EasyTier may take to come up with a new config before we stop waiting to
+/// confirm it (the desk then retires the old credential on its own, an hour later).
+const ROAD_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Apply road configs one after another, and confirm each to the desk only once EasyTier
+/// runs with it and it is saved (review F-07): the desk retires the old credential when we
+/// confirm, so confirming too early could leave us with nothing that works.
+async fn apply_assignments(
+    agent: Arc<Agent>,
+    tx: mpsc::Sender<DeviceFrame>,
+    mut rx: mpsc::Receiver<Vec<hive_proto::net::NetworkAssignment>>,
+) {
+    while let Some(assignments) = rx.recv().await {
+        let Some(id) = agent.identity() else { continue };
+        let revs: Vec<(String, u64)> = assignments
+            .iter()
+            .map(|a| (a.id.clone(), a.revision))
+            .collect();
+        let all = crate::merged_assignments(&agent, assignments);
+        if let Err(e) = agent.road.apply(id.device_id.as_str(), all).await {
+            tracing::warn!("road config refused: {e}");
+            continue;
+        }
+        if let Err(e) = agent.road.wait_ready(ROAD_READY_TIMEOUT).await {
+            tracing::warn!("new road config not confirmed: {e}");
+            continue;
+        }
+        for (id, revision) in revs {
+            let _ = tx
+                .send(DeviceFrame::AssignmentApplied { id, revision })
+                .await;
+        }
+    }
+}
+
 async fn handle_frame(agent: Arc<Agent>, tx: mpsc::Sender<DeviceFrame>, frame: ServerFrame) {
     match frame {
-        ServerFrame::Assignments { assignments } => {
-            if let Some(id) = agent.identity() {
-                let revs: Vec<(String, u64)> = assignments
-                    .iter()
-                    .map(|a| (a.id.clone(), a.revision))
-                    .collect();
-                let all = crate::merged_assignments(&agent, assignments);
-                match agent.road.apply(id.device_id.as_str(), all).await {
-                    Ok(_) => {
-                        for (id, revision) in revs {
-                            let _ = tx
-                                .send(DeviceFrame::AssignmentApplied { id, revision })
-                                .await;
-                        }
-                    }
-                    Err(e) => tracing::warn!("road config refused: {e}"),
-                }
-            }
-        }
+        ServerFrame::Assignments { .. } => {} // ordered: see `apply_assignments`
         ServerFrame::Directory { peers } => {
             agent.directory.set_desk(peers);
             agent.save_directory();

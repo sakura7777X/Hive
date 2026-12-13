@@ -24,6 +24,8 @@ pub struct Road {
     relay_sup: RwLock<Option<Supervisor>>,
     assignments: RwLock<Vec<NetworkAssignment>>,
     hostname: RwLock<String>,
+    /// One config change at a time (review F-29).
+    apply_lock: tokio::sync::Mutex<()>,
 }
 
 /// Can this machine create a virtual adapter?
@@ -59,6 +61,7 @@ impl Road {
             relay_sup: RwLock::new(None),
             assignments: RwLock::new(assignments),
             hostname: RwLock::new(String::new()),
+            apply_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -128,28 +131,65 @@ impl Road {
     }
 
     /// Start (or update) the road with these networks. `hostname` = our device id.
+    ///
+    /// Everything is checked before anything is touched, and the new set is saved (for a
+    /// road-first restart) before it is handed to EasyTier. EasyTier itself keeps retrying
+    /// in the background; [`Road::wait_ready`] says when it actually runs.
     pub async fn apply(
         &self,
         hostname: &str,
         list: Vec<NetworkAssignment>,
     ) -> anyhow::Result<bool> {
+        let _one_at_a_time = self.apply_lock.lock().await;
         let (relay, list): (Vec<_>, Vec<_>) =
             list.into_iter().partition(|a| a.kind == NetKind::Relay);
-        let changed = self.apply_networks(hostname, list.clone()).await;
         let relay = relay.into_iter().next();
-        if let Ok(mut a) = self.assignments.write() {
-            a.extend(relay.clone());
+        hive_et::config::render_all(&list, &self.options(hostname))?;
+        if let Some(r) = &relay {
+            hive_et::config::render(r, &NodeOptions::relay())?;
         }
-        self.save();
+        let mut all = list.clone();
+        all.extend(relay.clone());
+        self.save(&all)?;
+        if let Ok(mut a) = self.assignments.write() {
+            *a = all;
+        }
+        let changed = self.apply_networks(hostname, list).await?;
         self.apply_relay(relay).await?;
-        changed
+        Ok(changed)
     }
 
-    fn save(&self) {
-        if let Ok(json) = serde_json::to_vec_pretty(&self.assignments()) {
-            // assignments contain road secrets/credentials: private file
-            let _ = write_private(&self.paths.assignments(), &json);
+    fn save(&self, list: &[NetworkAssignment]) -> anyhow::Result<()> {
+        // assignments contain road secrets/credentials: private file
+        write_private(&self.paths.assignments(), &serde_json::to_vec_pretty(list)?)?;
+        Ok(())
+    }
+
+    /// Wait until EasyTier answers for every network we were told to run.
+    pub async fn wait_ready(&self, timeout: std::time::Duration) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        for a in self.assignments() {
+            let sup = if a.kind == NetKind::Relay {
+                self.relay_supervisor()
+            } else {
+                self.supervisor()
+            };
+            let sup = sup.ok_or_else(|| anyhow::anyhow!("road not started"))?;
+            anyhow::ensure!(!sup.state().stopped_on_purpose, "road stopped on purpose");
+            let cli = sup.cli(&hive_et::config::instance_name_for(&a.id));
+            loop {
+                if sup.state().running && cli.node_info().await.is_ok() {
+                    break;
+                }
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "EasyTier did not come up for {}",
+                    a.id
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
         }
+        Ok(())
     }
 
     async fn apply_networks(
@@ -157,9 +197,6 @@ impl Road {
         hostname: &str,
         list: Vec<NetworkAssignment>,
     ) -> anyhow::Result<bool> {
-        if let Ok(mut a) = self.assignments.write() {
-            *a = list.clone();
-        }
         let existing = self.supervisor();
         let same_host = self
             .hostname
@@ -310,5 +347,63 @@ impl Road {
             et_version: version,
             networks: nets,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hive_proto::net::{AssignmentPhase, RelayData, RoadAuth};
+
+    fn road(dir: &std::path::Path) -> Road {
+        let empty = dir.join("no-easytier");
+        std::fs::create_dir_all(&empty).unwrap();
+        let cfg = AgentConfig {
+            state_dir: Some(dir.join("state")),
+            easytier_dir: Some(empty),
+            no_tun: NoTun::Always,
+            ..Default::default()
+        };
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        Road::new(Paths::resolve(&cfg), cfg)
+    }
+
+    fn main(revision: u64, name: &str) -> NetworkAssignment {
+        NetworkAssignment {
+            id: "main".into(),
+            kind: NetKind::Main,
+            network_name: name.into(),
+            auth: RoadAuth::Credential {
+                credential: "Q1JFRA==".into(),
+            },
+            ipv4: "10.88.0.5/24".into(),
+            peers: vec![],
+            listeners: vec![],
+            relay_data: RelayData::Normal,
+            private_mode: true,
+            secure_mode: true,
+            relay_network_whitelist: None,
+            revision,
+            phase: AssignmentPhase::Active,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_config_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = road(dir.path());
+        r.apply("b2-7f3a", vec![main(1, "hv-good")]).await.unwrap();
+        let saved = std::fs::read(r.paths.assignments()).unwrap();
+        // EasyTier would refuse this network name: nothing is saved or replaced.
+        assert!(r.apply("b2-7f3a", vec![main(2, "bad name")]).await.is_err());
+        assert_eq!(std::fs::read(r.paths.assignments()).unwrap(), saved);
+        assert_eq!(r.assignments()[0].network_name, "hv-good");
+        // Without a running EasyTier there is nothing to confirm to the desk.
+        assert!(
+            r.wait_ready(std::time::Duration::from_millis(600))
+                .await
+                .is_err()
+        );
+        r.stop().await;
     }
 }
