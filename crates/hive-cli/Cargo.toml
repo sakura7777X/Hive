@@ -13,3 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 hive-proto.workspace = true
+
+[lints]
+workspace = true

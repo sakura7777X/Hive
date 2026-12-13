@@ -83,6 +83,9 @@ windows-service = "0.8"
 # --- tooling ---
 rmcp = { version = "3", features = ["server", "transport-io", "macros"] }
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
 [profile.release]
 lto = "thin"
 codegen-units = 4
