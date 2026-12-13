@@ -156,7 +156,10 @@ mod tests {
         // knowing only the token (what the desk sees) does not help
         assert!(!check_web_proof(&token, &id, &pk, &proof));
         // the invite id is derivable from the key alone, and stable
-        assert_eq!(web_invite_id(&key), web_invite_id(&format!(" {} ", key.as_str())));
+        assert_eq!(
+            web_invite_id(&key),
+            web_invite_id(&format!(" {} ", key.as_str()))
+        );
         assert_ne!(web_invite_id(&key), web_invite_id(&new_web_key64()));
     }
 }
