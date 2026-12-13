@@ -18,7 +18,7 @@ use axum::{
 use futures::{StreamExt, stream};
 use hive_crypto::{rand::random_secret_b64, verify_raw};
 use hive_proto::{
-    PublicKey, Role,
+    PublicKey, Recipient, Role,
     audit::AuditKind,
     badge::{BadgeBody, HolderKind},
     envelope::{DeskReply, ErrorCode},
@@ -212,7 +212,7 @@ async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()
             .envelope
             .decode_unverified()
             .ok()
-            .filter(|e| e.to == hive_proto::Recipient::Server)
+            .filter(|e| matches!(e.to, Recipient::Server | Recipient::Broadcast))
             .map(|e| (*client_ref, e.id)),
         _ => None,
     };

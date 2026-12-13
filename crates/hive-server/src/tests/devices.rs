@@ -335,6 +335,128 @@ async fn relayed_files_survive_reconnect_and_only_live_until_ack_or_expiry() {
 }
 
 #[tokio::test]
+async fn broadcasts_have_one_receipt_and_reach_only_active_main_members() {
+    let l = Lab::new().await;
+    let a = &l.a;
+    let b = a.child("worker", Role::B);
+    let x = a.child("owner", Role::X);
+    let revoked = a.child("revoked", Role::D);
+    let mut admin = l.connect(a).await;
+    let mut owner = l.connect(&x).await;
+    let mut worker = l.connect(&b).await;
+    let _revoked = l.connect(&revoked).await;
+    send(&mut admin, a.notice(&revoked)).await;
+    until(&mut owner, |f| matches!(f, S::Revocations { .. })).await;
+
+    for (ws, agent, action) in [
+        (&mut worker, &b, Action::NetDisconnect),
+        (&mut admin, a, Action::StatusGet),
+    ] {
+        send(
+            ws,
+            D::Send {
+                client_ref: 7,
+                letter: agent.letter(Recipient::Broadcast, action, &()),
+                body_b64: None,
+            },
+        )
+        .await;
+        until(ws, |f| matches!(f, S::DeskReply { reply, .. } if !reply.ok)).await;
+    }
+    worker.close(None).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while l.app.live.lock().unwrap().contains_key(b.id()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    for action in [Action::NetDisconnect, Action::NetReconnect] {
+        let letter = a.letter(Recipient::Broadcast, action, &());
+        let nonce = letter.envelope.decode_unverified().unwrap().id;
+        send(
+            &mut admin,
+            D::Send {
+                client_ref: 8,
+                letter: letter.clone(),
+                body_b64: None,
+            },
+        )
+        .await;
+        let S::DeskReply {
+            client_ref: 8,
+            reply,
+        } = until(&mut admin, |f| {
+            assert!(!matches!(
+                f,
+                S::SendAck { .. } | S::DeliverReply { .. } | S::Deliver { .. }
+            ));
+            matches!(f, S::DeskReply { .. })
+        })
+        .await
+        else {
+            panic!()
+        };
+        assert!(reply.ok && reply.in_reply_to == nonce);
+        let expected = if action == Action::NetDisconnect {
+            until(
+                &mut owner,
+                |f| matches!(f, S::Notify { notification } if notification.title == "一键断开"),
+            )
+            .await;
+            worker = l.connect(&b).await;
+            json!({"delivered":1, "queued":1})
+        } else {
+            json!({"delivered":2, "queued":0})
+        };
+        assert_eq!(reply.result, expected);
+        for (agent, ws) in [(&x, &mut owner), (&b, &mut worker)] {
+            let S::Deliver {
+                relay_id,
+                letter: received,
+                ..
+            } = until(ws, |f| matches!(f, S::Deliver { .. })).await
+            else {
+                panic!()
+            };
+            assert_eq!(received, letter);
+            let reply = agent.writer().reply(a.id(), &nonce, Ok(Value::Null), now());
+            send(
+                ws,
+                D::Reply {
+                    relay_id,
+                    reply,
+                    body_b64: None,
+                },
+            )
+            .await;
+            send(
+                ws,
+                D::UiQuery {
+                    query_ref: 1,
+                    path: "/ui/v1/summary".into(),
+                },
+            )
+            .await;
+            until(ws, |f| matches!(f, S::UiAnswer { status: 200, .. })).await;
+        }
+    }
+    l.app
+        .tx(|ctx| {
+            let remaining: i64 = ctx
+                .db
+                .query_row("SELECT count(*) FROM mail", [], |r| r.get(0))?;
+            assert_eq!(remaining, 0);
+            let page = crate::audit::page(ctx.db, Default::default())?;
+            assert!(page.events.iter().any(|e| e.summary == "一键断开"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn revoke_hold_release_restore() {
     let l = Lab::new().await;
     let a = &l.a;

@@ -6,7 +6,7 @@ use hive_crypto::{
 };
 use hive_proto::{
     SignatureBytes, Signed, SignedType,
-    envelope::{Envelope, Reply},
+    envelope::{Envelope, Reply, WebUnbanParams},
     invite::WebInvite,
     signed::signing_input,
     ui::{BrowserInfo, Viewer, WebChallenge, WebEnrollBody, WebLoginBody, web_login_message},
@@ -207,7 +207,11 @@ async fn browser_approval_bans_and_unban() {
             &mut ws,
             a,
             Action::WebUnban,
-            json!({"pubkey":key,"ip":"127.0.0.1","fingerprint":"test"})
+            json!(WebUnbanParams {
+                pubkey: Some(key.clone()),
+                ip: Some("127.0.0.1".into()),
+                fingerprint: Some("test".into()),
+            })
         )
         .await
     );

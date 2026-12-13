@@ -19,7 +19,7 @@ use hive_proto::{
     files::PutParams,
     limits::{ENVELOPE_MAX_TTL_SECS, MAX_CLOCK_SKEW_SECS, RELAY_FILE_MAX},
     ui::LetterSubmit,
-    ws::ServerFrame,
+    ws::{NotifyLevel, ServerFrame},
 };
 use rusqlite::params;
 use std::{sync::Arc, time::Duration};
@@ -146,7 +146,7 @@ pub fn send(
     b: &BadgeBody,
     client_ref: u64,
     letter: Letter,
-    mut body_b64: Option<String>,
+    body_b64: Option<String>,
 ) -> Result<()> {
     let o = open(ctx, b, &letter)?;
     let e = &o.envelope;
@@ -157,56 +157,112 @@ pub fn send(
     if let Some(body) = &body_b64 {
         decode(body)?;
     }
-    let targets = match &e.to {
+    match &e.to {
         Recipient::Server => {
             let reply = server_letters::execute(ctx, o)?;
             ctx.send(&b.device_id, ServerFrame::DeskReply { client_ref, reply });
-            return Ok(());
+            Ok(())
         }
-        Recipient::Device(id) => vec![Device::load(ctx.db, id)?],
-        Recipient::Broadcast => Device::all(ctx.db)?
-            .into_iter()
-            .filter(|d| d.main() && !d.revoked && d.id() != &b.device_id)
-            .collect(),
-    };
-    for target in targets {
-        let backlog: u32 = ctx.db.query_row(
-            "SELECT count(*) FROM mail WHERE recipient=? AND expires>=?",
-            params![target.id().as_str(), now()],
-            |r| r.get(0),
-        )?;
-        ensure!(backlog < 200, Fault(ErrorCode::Busy));
-        record(ctx, &o, &target)?;
-        ctx.db.execute(
-            "INSERT INTO mail(sender,recipient,expires,letter,client) VALUES(?,?,?,?,?)",
-            params![
-                e.from.as_str(),
-                target.id().as_str(),
-                e.expires_at,
-                json(&letter)?,
-                client_ref.to_string()
-            ],
-        )?;
-        let relay_id = ctx.db.last_insert_rowid() as u64;
-        if let Some(body) = body_b64.take() {
-            remember(ctx, relay_id, body, e.expires_at);
+        Recipient::Device(id) => {
+            let target = Device::load(ctx.db, id)?;
+            record(ctx, &o, &target)?;
+            let relay_id = enqueue(ctx, &o, id, client_ref, &letter)?;
+            if let Some(body) = body_b64 {
+                remember(ctx, relay_id, body, e.expires_at);
+            }
+            ctx.send(
+                &b.device_id,
+                ServerFrame::SendAck {
+                    client_ref,
+                    relay_id,
+                },
+            );
+            ctx.send(
+                id,
+                ServerFrame::Deliver {
+                    relay_id,
+                    letter,
+                    body_b64: None,
+                },
+            );
+            Ok(())
         }
-        ctx.send(
-            &b.device_id,
-            ServerFrame::SendAck {
-                client_ref,
-                relay_id,
-            },
-        );
-        ctx.send(
-            target.id(),
-            ServerFrame::Deliver {
-                relay_id,
-                letter: letter.clone(),
-                body_b64: None,
-            },
-        );
+        // open_letter already checked action.broadcast_allowed against the signed badge.
+        Recipient::Broadcast => broadcast(ctx, o, client_ref, letter),
     }
+}
+
+fn enqueue(
+    ctx: &Ctx,
+    o: &OpenedLetter,
+    id: &DeviceId,
+    client_ref: u64,
+    letter: &Letter,
+) -> Result<u64> {
+    let e = &o.envelope;
+    let backlog: u32 = ctx.db.query_row(
+        "SELECT count(*) FROM mail WHERE recipient=? AND expires>=?",
+        params![id.as_str(), now()],
+        |r| r.get(0),
+    )?;
+    ensure!(backlog < 200, Fault(ErrorCode::Busy));
+    ctx.db.execute(
+        "INSERT INTO mail(sender,recipient,expires,letter,client) VALUES(?,?,?,?,?)",
+        params![
+            e.from.as_str(),
+            id.as_str(),
+            e.expires_at,
+            json(&letter)?,
+            client_ref.to_string()
+        ],
+    )?;
+    Ok(ctx.db.last_insert_rowid() as u64)
+}
+
+fn broadcast(ctx: &mut Ctx, o: OpenedLetter, client_ref: u64, letter: Letter) -> Result<()> {
+    let e = &o.envelope;
+    let (kind, title) = match e.action {
+        Action::NetDisconnect => (AuditKind::Disconnect, "一键断开"),
+        Action::NetReconnect => (AuditKind::Reconnect, "一键恢复"),
+        _ => bail!(Fault(ErrorCode::Forbidden)),
+    };
+    let mut deliveries = vec![];
+    for d in Device::all(ctx.db)? {
+        if d.main() && !d.revoked && d.id() != &e.from {
+            let id = d.badge.device_id;
+            let relay_id = enqueue(ctx, &o, &id, client_ref, &letter)?;
+            deliveries.push((id, relay_id));
+        }
+    }
+    ctx.audit(kind, Some(&e.from), None, title)?;
+    ctx.notify("high_risk", title, Some(&e.from), NotifyLevel::Critical)?;
+    // Count actual channel submissions after commit; a full channel is also queued.
+    ctx.after(move |s| {
+        let total = deliveries.len();
+        let mut delivered = 0;
+        for (id, relay_id) in deliveries {
+            if s.send(
+                &id,
+                ServerFrame::Deliver {
+                    relay_id,
+                    letter: letter.clone(),
+                    body_b64: None,
+                },
+            ) {
+                delivered += 1;
+            }
+        }
+        let reply = DeskReply {
+            in_reply_to: o.envelope.id,
+            ok: true,
+            error: None,
+            result: serde_json::json!({"delivered": delivered, "queued": total - delivered}),
+        };
+        s.send(
+            &o.envelope.from,
+            ServerFrame::DeskReply { client_ref, reply },
+        );
+    });
     Ok(())
 }
 pub fn pending(ctx: &mut Ctx, id: &DeviceId) -> Result<()> {
@@ -312,14 +368,16 @@ pub fn answer(
             if let Some(body) = &body_b64 {
                 decode(body)?;
             }
-            ctx.send(
-                &e.from,
-                ServerFrame::DeliverReply {
-                    client_ref: client.parse()?,
-                    reply,
-                    body_b64,
-                },
-            );
+            if e.to != Recipient::Broadcast {
+                ctx.send(
+                    &e.from,
+                    ServerFrame::DeliverReply {
+                        client_ref: client.parse()?,
+                        reply,
+                        body_b64,
+                    },
+                );
+            }
         }
         ctx.after(move |s| {
             s.uploads.lock().unwrap().remove(&id);
