@@ -160,6 +160,9 @@ pub mod win {
     }
 
     fn service_main(_args: Vec<OsString>) {
+        let Ok(trial) = crate::startup::begin() else {
+            std::process::exit(1);
+        };
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let stop_tx = std::sync::Mutex::new(Some(stop_tx));
         let handler = move |event| match event {
@@ -203,13 +206,18 @@ pub mod win {
                 {
                     Ok(agent) => {
                         tokio::select! {
-                            _ = crate::run(agent) => {}
+                            _ = crate::run_service(agent, trial) => {}
                             _ = stop_rx => {}
                         }
                     }
-                    Err(e) => tracing::error!("agent failed to start: {e}"),
+                    Err(_) => {
+                        tracing::error!("agent failed to start");
+                        std::process::exit(1);
+                    }
                 }
             });
+        } else {
+            std::process::exit(1);
         }
         set(ServiceState::Stopped, ServiceControlAccept::empty());
     }

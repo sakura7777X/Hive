@@ -39,6 +39,7 @@ pub mod peer_client;
 pub mod requests;
 pub mod road;
 pub mod service;
+pub mod startup;
 pub mod store;
 pub mod tls;
 pub mod update;
@@ -89,7 +90,10 @@ pub fn lines_known(agent: &agent::Agent, c: &DeviceId) -> bool {
 
 /// Run every background task until one of them stops (they don't, normally).
 pub async fn run(agent: Arc<agent::Agent>) {
-    update::startup_check(&agent);
+    run_service(agent, None).await;
+}
+
+pub async fn run_service(agent: Arc<agent::Agent>, trial: Option<startup::Trial>) {
     let role = agent.identity().and_then(|i| i.role());
     if let Some(id) = agent.identity() {
         if role == Some(Role::C) {
@@ -104,6 +108,7 @@ pub async fn run(agent: Arc<agent::Agent>) {
 
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(local_api_task(agent.clone()));
+    tasks.spawn(startup::self_check(agent.clone(), trial));
     tasks.spawn(peer_api::keep_listening(agent.clone()));
     tasks.spawn(enroll::resume(agent.clone()));
     if role == Some(Role::C) {
@@ -125,12 +130,9 @@ async fn local_api_task(agent: Arc<agent::Agent>) {
     }
 }
 
-/// Hourly chores; also confirms a fresh update after the self-check window.
+/// Hourly chores.
 async fn maintenance(agent: Arc<agent::Agent>) {
     tokio::time::sleep(Duration::from_secs(90)).await;
-    if agent.identity().is_some() {
-        update::mark_healthy(&agent);
-    }
     let mut tick = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tick.tick().await;

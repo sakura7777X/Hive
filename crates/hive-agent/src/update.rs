@@ -8,33 +8,18 @@
 //!   The new process must mark itself healthy within 2 minutes (local self-check only —
 //!   not dependent on the desk); after 3 failed starts it puts the old binary back.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hive_proto::ids::Role;
 use hive_proto::release::{Artifact, Package, ReleaseManifest, RolloutOrder, UpdateApplyParams};
 use hive_proto::signed::Signed;
 use semver::Version;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::agent::{AGENT_VERSION, Agent};
 
 /// Built-in update key (`ed25519:…`), set by CI when building releases.
 pub const BUILTIN_UPDATE_KEY: Option<&str> = option_env!("HIVE_UPDATE_PUBKEY");
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct UpdateState {
-    from: String,
-    to: String,
-    started_at: i64,
-    attempts: u32,
-    healthy: bool,
-}
-
-fn state_path(agent: &Agent) -> PathBuf {
-    agent.paths.updates().join("state.json")
-}
 
 fn target_triple() -> &'static str {
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -210,15 +195,7 @@ pub async fn install(agent: &Arc<Agent>, manifest: &Signed<ReleaseManifest>) -> 
     );
     std::fs::write(&download, &bytes)?;
     let exe = std::env::current_exe()?;
-    swap_binary(&exe, &download)?;
-    let st = UpdateState {
-        from: AGENT_VERSION.into(),
-        to: m.version.clone(),
-        started_at: crate::now(),
-        attempts: 0,
-        healthy: false,
-    };
-    std::fs::write(state_path(agent), serde_json::to_vec(&st)?)?;
+    crate::startup::activate(&exe, &download, &m.version, crate::now())?;
     agent.audit.record(
         hive_proto::audit::AuditKind::Update,
         None,
@@ -229,81 +206,6 @@ pub async fn install(agent: &Arc<Agent>, manifest: &Signed<ReleaseManifest>) -> 
     tracing::info!("update installed; restarting into {}", m.version);
     // The service manager restarts us with the new binary.
     std::process::exit(0);
-}
-
-fn swap_binary(exe: &Path, new: &Path) -> anyhow::Result<()> {
-    let old = exe.with_extension("old");
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(exe, &old)?; // allowed on Windows even while running
-    if let Err(e) = std::fs::rename(new, exe) {
-        let _ = std::fs::rename(&old, exe);
-        return Err(e.into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
-}
-
-/// Call at startup: count the attempt, roll back after repeated failures.
-pub fn startup_check(agent: &Agent) {
-    let p = state_path(agent);
-    let Ok(text) = std::fs::read_to_string(&p) else {
-        return;
-    };
-    let Ok(mut st) = serde_json::from_str::<UpdateState>(&text) else {
-        return;
-    };
-    if st.healthy {
-        return;
-    }
-    st.attempts += 1;
-    if st.attempts > 3 {
-        tracing::error!(
-            "update to {} keeps failing; rolling back to {}",
-            st.to,
-            st.from
-        );
-        if let Ok(exe) = std::env::current_exe() {
-            let old = exe.with_extension("old");
-            if old.exists() {
-                let failed = exe.with_extension("failed");
-                let _ = std::fs::rename(&exe, &failed);
-                let _ = std::fs::rename(&old, &exe);
-            }
-        }
-        let _ = std::fs::remove_file(&p);
-        agent.audit.record(
-            hive_proto::audit::AuditKind::Rollback,
-            None,
-            None,
-            format!("rolled back from {}", st.to),
-            serde_json::Value::Null,
-        );
-        std::process::exit(1);
-    }
-    let _ = std::fs::write(&p, serde_json::to_vec(&st).unwrap_or_default());
-}
-
-/// Self-check passed (identity loaded, road started, local API up): keep this version.
-pub fn mark_healthy(agent: &Agent) {
-    let p = state_path(agent);
-    if let Ok(text) = std::fs::read_to_string(&p)
-        && let Ok(mut st) = serde_json::from_str::<UpdateState>(&text)
-        && !st.healthy
-    {
-        st.healthy = true;
-        let _ = std::fs::write(&p, serde_json::to_vec(&st).unwrap_or_default());
-        tracing::info!("update to {} is healthy", st.to);
-        agent.notify(
-            hive_proto::ws::NotifyLevel::Info,
-            "update_done",
-            "已更新",
-            format!("{} → {}", st.from, st.to),
-        );
-    }
 }
 
 #[cfg(test)]

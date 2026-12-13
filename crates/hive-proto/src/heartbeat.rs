@@ -81,6 +81,15 @@ pub struct RoadStatus {
     pub networks: Vec<NetStatus>,
 }
 
+impl RoadStatus {
+    pub fn ready(&self, main: bool) -> bool {
+        self.mode != RoadMode::Stopped
+            && !self.networks.is_empty()
+            && self.networks.iter().all(|n| n.running)
+            && (!main || self.networks.iter().any(|n| n.id == "main"))
+    }
+}
+
 /// Work in progress, used to decide whether a silent update may run now (plan §13.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Busy {

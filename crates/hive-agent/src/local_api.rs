@@ -4,6 +4,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -353,7 +354,6 @@ struct UiSubscription(Arc<Agent>);
 
 impl UiSubscription {
     fn new(agent: Arc<Agent>) -> Self {
-        use std::sync::atomic::Ordering;
         if agent.ui_subscribers.fetch_add(1, Ordering::Relaxed) == 0 {
             agent
                 .desk
@@ -365,7 +365,6 @@ impl UiSubscription {
 
 impl Drop for UiSubscription {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering;
         if self.0.ui_subscribers.fetch_sub(1, Ordering::Relaxed) == 1 {
             self.0
                 .desk
@@ -840,6 +839,10 @@ pub async fn serve(agent: Arc<Agent>) -> anyhow::Result<()> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], agent.cfg.local_port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("local API on http://{addr}");
-    axum::serve(listener, router(agent)).await?;
+    let app = router(agent.clone());
+    agent.local_bound.store(true, Ordering::Release);
+    let result = axum::serve(listener, app).await;
+    agent.local_bound.store(false, Ordering::Release);
+    result?;
     Ok(())
 }

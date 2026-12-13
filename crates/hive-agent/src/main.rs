@@ -57,12 +57,10 @@ fn init_logging(level: &str) {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let config_path = cli.config.clone().unwrap_or_else(AgentConfig::default_path);
-    let cfg = AgentConfig::load(&config_path)?;
-    init_logging(&cfg.log_level);
-
     if let Cmd::ServiceRun = cli.cmd {
         #[cfg(windows)]
         {
+            init_logging("info");
             return hive_agent::service::win::start(config_path);
         }
         #[cfg(not(windows))]
@@ -70,6 +68,14 @@ fn main() -> anyhow::Result<()> {
             anyhow::bail!("service-run is only for Windows; use `run`");
         }
     }
+
+    let trial = if matches!(cli.cmd, Cmd::Run) {
+        hive_agent::startup::begin()?
+    } else {
+        None
+    };
+    let cfg = AgentConfig::load(&config_path)?;
+    init_logging(&cfg.log_level);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -79,7 +85,7 @@ fn main() -> anyhow::Result<()> {
             Cmd::Run => {
                 let agent = Agent::open(cfg)?;
                 tokio::select! {
-                    _ = hive_agent::run(agent) => {}
+                    _ = hive_agent::run_service(agent, trial) => {}
                     _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
                 }
                 Ok(())
