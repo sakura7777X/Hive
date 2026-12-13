@@ -19,6 +19,8 @@ mod sse;
 mod state;
 mod static_web;
 mod tasks;
+#[cfg(test)]
+mod tests;
 mod ui_api;
 mod web_auth;
 mod ws_device;

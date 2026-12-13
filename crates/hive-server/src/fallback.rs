@@ -94,6 +94,34 @@ impl Controller {
 pub fn load(db: &Connection) -> Result<Controller> {
     Ok(get(db, "system", "fallback")?.unwrap_or_default())
 }
+
+#[test]
+fn probe_backoff_and_overrides() {
+    use FallbackMode::*;
+    let mut c = Controller::default();
+    let pair = || BTreeSet::from(["a:b".into()]);
+    c.step(0, pair(), Auto);
+    c.step(59, pair(), Auto);
+    assert!(!c.state.enabled);
+    c.step(60, pair(), Auto);
+    assert!(c.state.enabled);
+    c.step(660, BTreeSet::new(), Auto);
+    assert!(!c.state.enabled);
+    c.step(690, pair(), Auto);
+    assert!(c.state.enabled);
+    c.step(1290, pair(), Auto);
+    assert!(c.state.enabled);
+    c.step(1890, BTreeSet::new(), Auto);
+    assert!(!c.state.enabled);
+    c.step(1951, BTreeSet::new(), Auto);
+    assert_eq!(c.wait, 600);
+    c.step(2000, BTreeSet::new(), ForceOn);
+    assert!(c.state.enabled);
+    c.step(2001, pair(), ForceOff);
+    assert!(!c.state.enabled);
+    c.step(3000, pair(), Auto);
+    assert!(!c.state.enabled);
+}
 fn reaches(a: &Device, b: &Device) -> bool {
     a.hb.iter()
         .flat_map(|h| &h.road.networks)

@@ -95,7 +95,7 @@ pub fn view(d: &Device) -> DeviceView {
         last_seen: d.seen,
         online_since: d.since,
         metrics,
-        busy: h.map(|h| h.busy.clone()),
+        busy: h.map(|h| h.busy),
         path,
         ipv4: d.ip(),
         manager: b.manager.clone(),
