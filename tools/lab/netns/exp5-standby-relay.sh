@@ -5,6 +5,11 @@
 #      listeners 11010), S2 = standby relay (same network + secret, no address, no TUN,
 #      listener 11020, peer 127.0.0.1:11010, hostname hive-relay) — started later.
 # p1, p2: public nodes (secure mode). b1, b2: credential members listing p1, p2, S1 and S2.
+#
+# RELAY_WL_MODE=hive (default): S2's relay_network_whitelist is what Hive renders today (the
+#   private-line names only, here none) → S2's own network is not in its whitelist, so it
+#   advertises avoid_relay_data and the black hole stays.
+# RELAY_WL_MODE=fixed: the whitelist also names the main network → S2 carries the data.
 set -euo pipefail
 cd "$(dirname "$0")"
 source ./common.sh
@@ -30,6 +35,8 @@ C=$(card vps b1); start_member b1 main "$C" "private_mode = true" "${PEERS[@]}"
 C=$(card vps b2); start_member b2 main "$C" "private_mode = true" "${PEERS[@]}"
 unset C
 
+if [[ ${RELAY_WL_MODE:-hive} == fixed ]]; then RELAY_WL=$LAB_NET_NAME; else RELAY_WL=""; fi
+log "S2 relay_network_whitelist = '${RELAY_WL:+<main network name>}' (mode ${RELAY_WL_MODE:-hive})"
 start_relay() {
   ET_PASS_ENV="LAB_NET_SECRET" et_start vps relay "$RPC_RELAY" "$(cat <<EOF
 instance_name = "relay"
@@ -46,7 +53,7 @@ uri = "tcp://127.0.0.1:11010"
 no_tun = true
 bind_device = false
 private_mode = false
-relay_network_whitelist = "${RELAY_WL:-}"
+relay_network_whitelist = "$RELAY_WL"
 relay_all_peer_rpc = true
 $(et_flags_common)
 EOF
@@ -101,6 +108,23 @@ et_stop vps relay
 tD=$(now_ms); log "D: S2 stopped"
 sleep 40
 kill "$PING_PID" 2>/dev/null || true
-gap=$(grep -o '^\[[0-9.]*\]' "$RUN/pingD.log" | tr -d '[]' | awk 'NR>1{d=$1-p; if(d>m)m=d} {p=$1} END{printf "%.1f", m}')
+gap=$(grep -ao '^\[[0-9.]*\]' "$RUN/pingD.log" | tr -d '[]' | awk 'NR>1{d=$1-p; if(d>m)m=d} {p=$1} END{printf "%.1f", m}')
 log "D: longest gap between ping replies around stopping S2: ${gap} s (0.2 s = no interruption)"
 echo "### D: b1 routes 40 s after S2 stopped"; routes_brief b1 "$RPC"
+
+# --- step E: "b1 reaches p1 only, b2 reaches p2 only" (both still reach the VPS)
+linkcut b1 p2; linkcut b2 p1
+sleep 20
+ping_ok b1 "$(vip b2)" && log "E1: b1(p1 only) -> b2(p2 only) works (!)" || log "E1: b1(p1 only) -> b2(p2 only) unreachable"
+routes_brief b1 "$RPC" | grep -E '^b2 '
+# a third member with an --allow-relay card, on both public nodes
+C=$(card vps m3 --allow-relay)
+start_member m3 main "$C" "private_mode = true" "tcp://${IP[p1]}:11010" "tcp://${IP[p2]}:11010"; unset C
+ms=$(wait_ping b1 "$(vip b2)" 60) && log "E2: with m3 (allow_relay) on p1+p2: b1->b2 works after $ms ms" || log "E2: with m3 on p1+p2: still unreachable"
+routes_brief b1 "$RPC" | grep -E '^b2 '
+et_stop m3 main
+ms=$(wait_noping b1 "$(vip b2)" 120) && log "E3: m3 gone: b1->b2 stops after $ms ms" || log "E3: m3 gone, still works after 120 s"
+t0=$(now_ms); start_relay
+ms=$(wait_ping b1 "$(vip b2)" 60) && log "E4: S2 on: b1->b2 works after $(( $(now_ms) - t0 )) ms" || log "E4: S2 on: still unreachable"
+routes_brief b1 "$RPC" | grep -E '^b2 '
+et_stop vps relay
