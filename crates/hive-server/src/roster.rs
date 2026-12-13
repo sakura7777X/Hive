@@ -73,7 +73,7 @@ impl Device {
     pub fn register(ctx: &Ctx, badge: BadgeBody, chain: BadgeChain) -> Result<Self> {
         if let Some(mut d) = Self::find(ctx.db, &badge.device_id)? {
             d.matches(&badge)?;
-            if badge.valid_until >= d.badge.valid_until {
+            if badge.valid_until > d.badge.valid_until {
                 d.badge = badge;
                 d.chain = chain;
             }

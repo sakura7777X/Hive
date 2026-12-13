@@ -103,10 +103,10 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
             drop(set);
             let key = id.clone();
             ctx.after(move |s| {
-                if tx.try_send((welcome, None)).is_ok() {
-                    if s.live.lock().unwrap().insert(key.clone(), tx).is_some() {
-                        mailbox::cancel(s, &key);
-                    }
+                if tx.try_send((welcome, None)).is_ok()
+                    && s.live.lock().unwrap().insert(key.clone(), tx).is_some()
+                {
+                    mailbox::cancel(s, &key);
                 }
             });
             if d.chain != chain {
