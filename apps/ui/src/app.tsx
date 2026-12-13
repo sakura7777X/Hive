@@ -3,7 +3,7 @@
  * - `<HiveApp backend={new AgentBackend(...)} />` in the desktop app,
  * - `<HiveApp backend={new DeskBackend(...)} />` behind the web entry.
  */
-import { Loader2 } from "lucide-react";
+import { Loader2, RefreshCw, ServerOff } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Toaster } from "sonner";
 import { Route, Router, Switch } from "wouter";
@@ -80,24 +80,52 @@ function DeskGate({ backend }: { backend: DeskBackend }) {
   );
 }
 
-/** Agent (desktop) gate: enroll first. */
+/** Agent (desktop) gate: the local agent must answer, then enroll first. */
 function AgentGate({ backend }: { backend: Backend }) {
-  const [ready, setReady] = useState<boolean | null>(null);
-  useEffect(() => {
-    void backend.local!.status().then((s) => setReady(s.enrolled)).catch(() => setReady(false));
-  }, [backend]);
+  const [ready, setReady] = useState<boolean | "down" | null>(null);
+  const check = () => {
+    setReady(null);
+    void backend.local!.status().then((s) => setReady(s.enrolled)).catch(() => setReady("down"));
+  };
+  useEffect(check, [backend]);
   return (
     <BackendProvider backend={backend}>
       {ready === null ? (
         <div className="grid min-h-dvh place-items-center bg-surface-0">
           <Loader2 className="size-5 animate-spin-fast text-fg-3" />
         </div>
+      ) : ready === "down" ? (
+        <AgentDown onRetry={check} />
       ) : ready ? (
         <Routes />
       ) : (
         <EnrollPage local={backend.local!} onReady={() => setReady(true)} />
       )}
     </BackendProvider>
+  );
+}
+
+/** The local agent did not answer (service stopped, starting up, or not installed). */
+function AgentDown({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div className="grid min-h-dvh place-items-center bg-surface-0 px-6">
+      <div className="w-full max-w-sm animate-fade-up rounded-[16px] bg-surface-1 p-6 hairline">
+        <span className="grid size-10 place-items-center rounded-[12px] bg-surface-3 text-fg-3">
+          <ServerOff className="size-5" />
+        </span>
+        <h1 className="mt-4 text-[17px] font-semibold text-fg-1">本机的 Hive 服务没有回应</h1>
+        <p className="mt-2 text-[13px] leading-relaxed text-fg-2">
+          它可能还在启动，或者被停掉了。等几秒再试；一直不行的话，在“服务”里把 Hive 重新启动。
+        </p>
+        <button
+          onClick={onRetry}
+          className="pressable mt-5 inline-flex h-9 w-full items-center justify-center gap-2 rounded-[10px] bg-accent text-[13px] font-medium text-accent-fg"
+        >
+          <RefreshCw className="size-4" />
+          重试
+        </button>
+      </div>
+    </div>
   );
 }
 
