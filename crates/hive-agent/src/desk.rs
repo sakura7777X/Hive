@@ -259,10 +259,6 @@ async fn session(
                     tracing::warn!("road config from the desk was refused: {e}");
                 }
             }
-            #[cfg(feature = "manage")]
-            if id.role() == Some(hive_proto::ids::Role::B) {
-                crate::lines::refresh(agent);
-            }
         }
         ServerFrame::Error { code, message } => {
             anyhow::bail!("desk refused us: {code:?} {message}")
@@ -276,6 +272,12 @@ async fn session(
     agent.desk.set_tx(Some(tx.clone()));
     if agent.ui_subscribers.load(Ordering::Relaxed) > 0 {
         let _ = tx.send(DeviceFrame::UiSubscribe { on: true }).await;
+    }
+    // Only now can frames be queued: report a B's private lines on every (re)connect, so
+    // the standby relay's whitelist catches up with lines added while we were away.
+    #[cfg(feature = "manage")]
+    if id.role() == Some(hive_proto::ids::Role::B) {
+        crate::lines::refresh(agent);
     }
     let mut last_seen = tokio::time::Instant::now();
     let mut watchdog = tokio::time::interval(Duration::from_secs(15));
