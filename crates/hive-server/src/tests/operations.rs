@@ -132,9 +132,23 @@ async fn signed_request_cc_and_live_grant() {
 #[tokio::test]
 async fn rollout_requires_release_key_and_canary_heartbeat() {
     let l = Lab::new().await;
-    let b = l.a.child("canary", Role::D);
+    let b = l.a.child("manager", Role::B);
+    let c = b.child("canary", Role::C);
     let mut ws = l.connect(&b).await;
     let mut admin = l.connect(&l.a).await;
+    let line = hive_proto::ws::CLineReport {
+        c: c.id().clone(),
+        network_name: "hv-canary".into(),
+        c_chain: c.chain.clone(),
+        c_line_ip: "10.89.1.2".into(),
+        b_line_ip: "10.89.1.1".into(),
+    };
+    let mut changes = l.app.events.subscribe();
+    send(&mut ws, D::ReportCLines { lines: vec![line] }).await;
+    timeout(Duration::from_secs(3), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let m = ReleaseManifest {
         v: 1,
         version: "2".into(),
@@ -153,7 +167,7 @@ async fn rollout_requires_release_key_and_canary_heartbeat() {
         manifest_sha256: hive_crypto::sha256_hex(&manifest.payload_bytes().unwrap()),
         stages: vec![
             RolloutStage {
-                devices: vec![b.id().clone()],
+                devices: vec![c.id().clone()],
                 percent: 0,
                 wait_secs: 0,
             },
@@ -186,7 +200,14 @@ async fn rollout_requires_release_key_and_canary_heartbeat() {
     l.app.tx(|ctx| rollout::tick(ctx, None)).await.unwrap();
     assert!(l.device(l.a.id()).await.update.is_none());
     let mut events = l.app.events.subscribe();
-    send(&mut ws, D::Heartbeat { hb: hb(&b) }).await;
+    send(
+        &mut ws,
+        D::RelayHeartbeat {
+            hb: c.key.sign(&hb(&c)),
+            chain: c.chain.clone(),
+        },
+    )
+    .await;
     timeout(Duration::from_secs(3), events.recv())
         .await
         .unwrap()

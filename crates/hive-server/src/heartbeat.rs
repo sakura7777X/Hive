@@ -142,5 +142,19 @@ pub fn rollup(db: &Connection, t: i64) -> Result<()> {
 }
 pub fn history(db: &Connection, id: &str, long: bool) -> Result<Vec<MetricsPoint>> {
     let (width, days) = if long { (300, 30) } else { (30, 1) };
-    Ok(db.prepare("SELECT at,cpu,mem,disk,rx,tx FROM metrics WHERE device=? AND width=? AND at>=? ORDER BY at")?.query_map(params![id,width,now()-days*86400],|r|Ok(MetricsPoint{at:r.get(0)?,cpu_pct:r.get(1)?,mem_pct:r.get(2)?,disk_pct:r.get(3)?,rx_bps:r.get::<_,f64>(4)? as u64,tx_bps:r.get::<_,f64>(5)? as u64}))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut stmt = db.prepare(
+        "SELECT at,cpu,mem,disk,rx,tx FROM metrics
+         WHERE device=? AND width=? AND at>=? ORDER BY at",
+    )?;
+    let points = stmt.query_map(params![id, width, now() - days * 86400], |r| {
+        Ok(MetricsPoint {
+            at: r.get(0)?,
+            cpu_pct: r.get(1)?,
+            mem_pct: r.get(2)?,
+            disk_pct: r.get(3)?,
+            rx_bps: r.get::<_, f64>(4)? as u64,
+            tx_bps: r.get::<_, f64>(5)? as u64,
+        })
+    })?;
+    Ok(points.collect::<rusqlite::Result<Vec<_>>>()?)
 }

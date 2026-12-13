@@ -9,7 +9,7 @@ use hive_crypto::{sha256_hex, verify_by};
 use hive_proto::{
     DeviceId, Role,
     audit::AuditKind,
-    badge::BadgeBody,
+    badge::{BadgeBody, HolderKind},
     envelope::RolloutStartParams,
     limits::GREEN_WITHIN_SECS,
     release::RolloutOrder,
@@ -53,6 +53,14 @@ fn verify(ctx: &Ctx, a: &BadgeBody, p: &RolloutStartParams) -> Result<RolloutOrd
 }
 pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result<()> {
     let order = verify(ctx, a, &params)?;
+    for id in order.stages.iter().flat_map(|s| &s.devices) {
+        let d = Device::load(ctx.db, id)?;
+        ensure!(!d.revoked && d.badge.holder == HolderKind::Agent);
+        if let Some(manager) = &d.badge.manager {
+            let b = Device::load(ctx.db, manager)?;
+            ensure!(!b.revoked && b.badge.role == Role::B && d.line.is_some());
+        }
+    }
     ensure!(get::<bool>(ctx.db, "order", order.id.as_str())?.is_none());
     put(ctx.db, "order", order.id.as_str(), &true)?;
     put(
@@ -99,8 +107,13 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
         order: p.params.order.clone(),
     };
     if let Some(id) = reconnect {
-        if p.sent.contains(id) && Device::load(ctx.db, id)?.version.as_ref() != Some(&order.version)
-        {
+        let outstanding = Device::all(ctx.db)?.iter().any(|d| {
+            p.sent.contains(d.id())
+                && !d.revoked
+                && d.version.as_ref() != Some(&order.version)
+                && d.badge.manager.as_ref().unwrap_or(d.id()) == id
+        });
+        if outstanding {
             ctx.send(id, frame);
         }
         return Ok(());
@@ -119,17 +132,24 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
     if !healthy {
         p.healthy_since = None;
     } else if now() - *p.healthy_since.get_or_insert_with(now) >= stage.wait_secs as i64 {
+        // Only explicit C ids can be resolved by B from the frozen signed order.
+        // Percentage stages count main-network agents, in stable device-id order.
         let remaining: Vec<_> = devices
             .into_iter()
-            .filter(|d| !d.revoked && d.main() && !p.sent.contains(d.id()))
+            .filter(|d| {
+                !d.revoked
+                    && (d.main() || stage.devices.contains(d.id()))
+                    && !p.sent.contains(d.id())
+            })
             .collect();
         let count = (remaining.len() * stage.percent as usize).div_ceil(100);
+        let mut routes = BTreeSet::new();
         for (i, mut d) in remaining.into_iter().enumerate() {
             if i < count || stage.devices.contains(d.id()) {
                 p.sent.insert(d.id().clone());
                 d.update = Some(order.version.clone());
                 d.save(ctx)?;
-                ctx.send(d.id(), frame.clone());
+                routes.insert(d.badge.manager.as_ref().unwrap_or(d.id()).clone());
                 ctx.audit(
                     AuditKind::Update,
                     Some(&issuer),
@@ -137,6 +157,9 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
                     "Rollout stage dispatched",
                 )?;
             }
+        }
+        for route in routes {
+            ctx.send(&route, frame.clone());
         }
         p.stage += 1;
         p.healthy_since = None;
