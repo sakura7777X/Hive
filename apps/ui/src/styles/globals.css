@@ -11,6 +11,10 @@
 @import "tailwindcss";
 @import "@fontsource-variable/inter";
 
+/* Apps import this package through node_modules, which Tailwind does not scan on its own:
+   point it at the package's sources explicitly. */
+@source "../";
+
 @font-face {
   font-family: "HivePingFang";
   font-weight: 400;

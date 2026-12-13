@@ -3,7 +3,7 @@
  * a quiet top status strip. Navigation items come from the viewer's features only.
  */
 import { Activity, Bell, FolderOpen, Inbox, LayoutGrid, Link2, type LucideIcon, Moon, Send, Settings, ShieldAlert, Sun } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useId } from "react";
 import { Link, useLocation } from "wouter";
 import { useSummary, useViewer } from "../api/hooks";
 import type { Feature } from "../api/types";
@@ -29,17 +29,20 @@ const NAV: NavItem[] = [
 ];
 
 function Logo({ compact }: { compact?: boolean }) {
+  // One id per copy: the logo is drawn in the sidebar and in the phone header, and a
+  // gradient referenced from a hidden copy would paint nothing.
+  const gradient = `hive-mark-${useId().replace(/:/g, "")}`;
   return (
     <div className="flex items-center gap-2.5 px-1">
       <svg viewBox="0 0 32 32" className="size-7 shrink-0" aria-hidden>
         <defs>
-          <linearGradient id="hive-mark" x1="0" y1="0" x2="1" y2="1">
+          <linearGradient id={gradient} x1="0" y1="0" x2="1" y2="1">
             <stop offset="0" stopColor="var(--accent)" />
             <stop offset="1" stopColor="color-mix(in oklab, var(--accent) 55%, #6366f1)" />
           </linearGradient>
         </defs>
-        <path d="M16 2.8 27.4 9.4v13.2L16 29.2 4.6 22.6V9.4z" fill="none" stroke="url(#hive-mark)" strokeWidth="2" strokeLinejoin="round" />
-        <path d="M16 10.2 21 13.1v5.8L16 21.8l-5-2.9v-5.8z" fill="url(#hive-mark)" opacity="0.9" />
+        <path d="M16 2.8 27.4 9.4v13.2L16 29.2 4.6 22.6V9.4z" fill="none" stroke={`url(#${gradient})`} strokeWidth="2" strokeLinejoin="round" />
+        <path d="M16 10.2 21 13.1v5.8L16 21.8l-5-2.9v-5.8z" fill={`url(#${gradient})`} opacity="0.9" />
       </svg>
       {compact ? null : <span className="text-[15px] font-semibold tracking-[0.02em] text-fg-1">Hive</span>}
     </div>
@@ -97,6 +100,8 @@ function Sidebar() {
 function MobileTabBar() {
   const [location] = useLocation();
   const items = useNav().slice(0, 5);
+  const { data: summary } = useSummary();
+  const pending = summary?.pending_inbox ?? 0;
   return (
     <nav className="safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-line bg-surface-1/92 backdrop-blur-xl lg:hidden">
       <div className="mx-auto flex max-w-md justify-around px-2 pt-1.5">
@@ -104,7 +109,14 @@ function MobileTabBar() {
           const active = isActive(location, it.href);
           return (
             <Link key={it.href} href={it.href} className={cn("pressable flex min-w-14 flex-col items-center gap-0.5 rounded-[10px] px-2 py-1 text-[10px] font-medium", active ? "text-accent-text" : "text-fg-3")}>
-              <it.icon className="size-5" />
+              <span className="relative">
+                <it.icon className="size-5" />
+                {it.feature === "inbox" && pending > 0 ? (
+                  <span className="absolute -right-1.5 -top-1 grid h-3.5 min-w-3.5 place-items-center rounded-full bg-accent px-1 text-[9px] font-semibold leading-none text-accent-fg">
+                    {pending > 9 ? "9+" : pending}
+                  </span>
+                ) : null}
+              </span>
               {it.label}
             </Link>
           );

@@ -6,7 +6,6 @@
 import { type Backend, type Decision, type GrantInput, type MetaPatch, ApiError, readError } from "./backend";
 import {
   type BrowserKey,
-  b64std,
   browserFingerprint,
   decodeSigned,
   generateBrowserKey,
@@ -38,6 +37,9 @@ import type {
   UiEvent,
   Viewer,
 } from "./types";
+
+/** The desk relays at most this much per upload (hive-proto `RELAY_FILE_MAX`). */
+const WEB_UPLOAD_MAX = 50 * 1024 * 1024;
 
 interface ReplyBody {
   ok: boolean;
@@ -203,7 +205,9 @@ export class DeskBackend implements Backend {
     return r.blob();
   }
 
+  /** Multipart, as the desk expects (ui-api.md): part `letter` = `LetterSubmit`, part `file` = the bytes. */
   async upload(device: string, folder: FolderRef, path: string, file: File): Promise<PutResult> {
+    if (file.size > WEB_UPLOAD_MAX) throw new ApiError(413, "too_large", "网页端一次最多传 50 MB，大文件请用电脑上的 App");
     const bytes = new Uint8Array(await file.arrayBuffer());
     const sha = await sha256Hex(bytes);
     const letter = await this.letter(
@@ -212,11 +216,12 @@ export class DeskBackend implements Backend {
       { folder: folderParam(folder), path, size: bytes.length, sha256: sha, offset: 0 },
       { ttl: 600, bodySha256: sha },
     );
-    const res = await this.post<{ payload?: string } & Partial<ReplyBody>>("/upload", {
-      letter,
-      wait_ms: 30000,
-      body_b64: b64std(bytes),
-    });
+    const form = new FormData();
+    form.append("letter", new Blob([JSON.stringify({ letter, wait_ms: 30000 })], { type: "application/json" }));
+    form.append("file", new Blob([bytes], { type: "application/octet-stream" }), "file");
+    const r = await fetch(this.url("/upload"), { method: "POST", credentials: "same-origin", body: form });
+    if (!r.ok) throw await readError(r);
+    const res = (await r.json()) as { payload?: string } & Partial<ReplyBody>;
     const body: ReplyBody = res.payload ? decodeSigned<ReplyBody>(res as never) : (res as ReplyBody);
     if (!body.ok) throw new ApiError(422, body.error?.code ?? "error", body.error?.message ?? "上传失败");
     return body.result as PutResult;

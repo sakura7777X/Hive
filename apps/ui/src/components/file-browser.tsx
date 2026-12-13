@@ -109,7 +109,7 @@ export function FileBrowser({ device, folder, nameOf, title }: { device: Pick<De
       ) : (data?.entries.length ?? 0) === 0 ? (
         <Empty icon={<FolderOpen />} title="这里还是空的" hint="把文件拖到这里，或点右上角上传。只能删除你自己放的文件。" />
       ) : (
-        <ul className="divide-y divide-line">
+        <ul className="@container divide-y divide-line">
           {data!.entries.map((e) => {
             const name = e.path.split("/").pop() ?? e.path;
             return (
@@ -122,12 +122,12 @@ export function FileBrowser({ device, folder, nameOf, title }: { device: Pick<De
                 ) : (
                   <span className="min-w-0 flex-1 truncate text-[13px] text-fg-1" title={e.path}>{name}</span>
                 )}
-                <span className="hidden w-20 shrink-0 truncate text-[11px] text-fg-3 sm:block">{owner(e)}</span>
-                <span className="tnum hidden w-20 shrink-0 text-right text-[11px] text-fg-3 sm:block">{e.is_dir ? "" : formatBytes(e.size)}</span>
-                <span className="tnum hidden w-24 shrink-0 text-right text-[11px] text-fg-4 md:block">
+                <span className="hidden w-20 shrink-0 truncate text-[11px] text-fg-3 @lg:block">{owner(e)}</span>
+                <span className="tnum hidden w-20 shrink-0 text-right text-[11px] text-fg-3 @sm:block">{e.is_dir ? "" : formatBytes(e.size)}</span>
+                <span className="tnum hidden w-24 shrink-0 text-right text-[11px] text-fg-4 @xl:block">
                   {e.expires_at ? `${Math.max(0, Math.ceil((e.expires_at - Date.now() / 1000) / 86400))} 天后清理` : timeAgo(e.modified)}
                 </span>
-                <div className="flex shrink-0 gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+                <div className="flex shrink-0 gap-0.5 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:group-hover:opacity-100">
                   {!e.is_dir ? (
                     <Tip content="下载">
                       <Button variant="ghost" size="icon-sm" aria-label="下载" onClick={() => void download(e)}>

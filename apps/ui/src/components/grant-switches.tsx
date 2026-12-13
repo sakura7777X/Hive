@@ -9,7 +9,7 @@ import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useBackend, useDevices } from "../api/hooks";
 import type { Capability, GrantView } from "../api/types";
-import { countdown } from "../lib/utils";
+import { countdown, humanDuration } from "../lib/utils";
 import { DeviceAvatar } from "./status";
 import { Button, Empty, Popover, PopoverContent, PopoverTrigger, Skeleton, Switch } from "./ui/primitives";
 
@@ -53,7 +53,7 @@ export function GrantSwitches({ device }: { device: string }) {
   const open = async (grantee: string, scopes: Capability[], ttl: number | null) => {
     try {
       await backend.createGrant(device, { grantee, scopes, ttlSecs: ttl });
-      toast.success("已授权", { description: ttl == null ? "直到你关掉" : `有效 ${countdown(ttl)}` });
+      toast.success("已授权", { description: ttl == null ? "直到你关掉" : `有效 ${humanDuration(ttl)}` });
     } catch (e) {
       toast.error("授权失败", { description: e instanceof Error ? e.message : String(e) });
     }
