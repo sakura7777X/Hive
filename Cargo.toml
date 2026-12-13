@@ -34,6 +34,7 @@ base64 = "0.23"
 hex = "0.4"
 bytes = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
+ipnet = { version = "2", features = ["serde"] }
 time = { version = "0.3", features = ["formatting", "parsing", "serde", "macros"] }
 url = { version = "2", features = ["serde"] }
 tracing = "0.1"
@@ -81,6 +82,9 @@ windows-service = "0.8"
 
 # --- tooling ---
 rmcp = { version = "3", features = ["server", "transport-io", "macros"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
 
 [profile.release]
 lto = "thin"

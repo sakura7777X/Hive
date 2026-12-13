@@ -1,0 +1,125 @@
+use crate::db::{Db, private_file};
+use anyhow::{Result, ensure};
+use hive_crypto::rand::random_base62;
+use hive_proto::{PublicKey, net::BootstrapPeer};
+use ipnet::Ipv4Net;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
+use url::Url;
+
+#[derive(Deserialize, Serialize)]
+pub struct Config {
+    #[serde(default = "listen")]
+    pub listen: SocketAddr,
+    pub public_url: Url,
+    pub root_pubkey: PublicKey,
+    pub data_dir: PathBuf,
+    pub web: Web,
+    #[serde(default)]
+    pub road: Road,
+    pub telegram: Option<Telegram>,
+    pub update_pubkey: Option<PublicKey>,
+}
+fn listen() -> SocketAddr {
+    ([127, 0, 0, 1], 8080).into()
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Web {
+    pub entry_token: String,
+    pub web_root: PathBuf,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+pub struct Telegram {
+    pub bot_token_env: String,
+    pub chat_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default)]
+pub struct Road {
+    pub cli_bin: PathBuf,
+    pub rpc_portal: SocketAddr,
+    pub instance: String,
+    pub main_subnet: Ipv4Net,
+    pub member_listeners: Vec<String>,
+    pub vps_listeners: Vec<String>,
+    pub peers: Vec<BootstrapPeer>,
+}
+impl Default for Road {
+    fn default() -> Self {
+        let member_listeners = vec!["tcp://0.0.0.0:11010".into(), "udp://0.0.0.0:11010".into()];
+        let mut vps_listeners = member_listeners.clone();
+        vps_listeners.push("wss://0.0.0.0:11012".into());
+        Self {
+            cli_bin: "/usr/local/bin/easytier-cli".into(),
+            rpc_portal: ([127, 0, 0, 1], 15888).into(),
+            instance: "main".into(),
+            main_subnet: "10.88.0.0/24".parse().unwrap(),
+            member_listeners,
+            vps_listeners,
+            peers: vec![],
+        }
+    }
+}
+impl Config {
+    pub fn path(&self) -> PathBuf {
+        self.data_dir.join("hive.db")
+    }
+    fn validate(&self) -> Result<()> {
+        ensure!(self.listen.ip().is_loopback() && self.road.rpc_portal.ip().is_loopback());
+        ensure!(self.public_url.scheme() == "https" && self.public_url.host().is_some());
+        ensure!(
+            matches!(self.root_pubkey, PublicKey::Ed25519(_))
+                && !matches!(self.update_pubkey, Some(PublicKey::P256(_)))
+        );
+        ensure!(
+            self.web.entry_token.len() == 32
+                && self
+                    .web
+                    .entry_token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric())
+        );
+        ensure!(self.road.main_subnet.prefix_len() <= 30);
+        Ok(())
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        let c: Self = toml::from_str(&fs::read_to_string(path)?)?;
+        c.validate()?;
+        Ok(c)
+    }
+    pub async fn init(dir: PathBuf, public_url: Url, root_pubkey: PublicKey) -> Result<Self> {
+        let data_dir = std::path::absolute(dir)?;
+        let web = Web {
+            entry_token: random_base62(32),
+            web_root: data_dir.join("web"),
+        };
+        let c = Self {
+            listen: listen(),
+            public_url,
+            root_pubkey,
+            data_dir,
+            web,
+            road: Road::default(),
+            telegram: None,
+            update_pubkey: None,
+        };
+        c.validate()?;
+        let text = toml::to_string_pretty(&c)?;
+        fs::create_dir_all(&c.data_dir)?;
+        let config = c.data_dir.join("hive-server.toml");
+        ensure!(!config.try_exists()? && !c.path().try_exists()?);
+        let mut file = private_file(&config)?;
+        Db::open(c.path(), true).await?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(c)
+    }
+}

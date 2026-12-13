@@ -1,0 +1,36 @@
+[Unit]
+Description=Hive front desk
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hive-server
+Group=hive-server
+StateDirectory=hive-server
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/hive-server
+EnvironmentFile=-/etc/hive-server.env
+ExecStart=/usr/local/bin/hive-server serve --config /var/lib/hive-server/hive-server.toml
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/hive-server
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
