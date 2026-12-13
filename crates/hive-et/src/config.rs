@@ -19,6 +19,26 @@ use crate::EtError;
 /// next hop is this node are "through the fallback".
 pub const RELAY_HOSTNAME: &str = "hive-relay";
 
+/// The secure-mode key pair of a node that holds the network secret (standard base64).
+///
+/// EasyTier v2.6.4 completes `[secure_mode]` with a random key pair only for command-line
+/// options (`--secure-mode`, `--credential`); a TOML file with just `enabled = true` keeps
+/// both keys empty and every connection fails with "local private key is not set"
+/// (`docs/findings/easytier-netns-lab.md` §2.1). So we write both keys ourselves.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecureKey {
+    pub private_b64: Zeroizing<String>,
+    pub public_b64: String,
+}
+
+impl std::fmt::Debug for SecureKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecureKey")
+            .field("public_b64", &self.public_b64)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Per-device options that are not part of the assignment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeOptions {
@@ -43,6 +63,8 @@ pub struct NodeOptions {
     pub disable_p2p: bool,
     /// `None` = EasyTier's default STUN servers; `Some(vec![])` = none.
     pub stun_servers: Option<Vec<String>>,
+    /// Key pair for networks this node joins with the secret in secure mode (required there).
+    pub secure_key: Option<SecureKey>,
 }
 
 impl NodeOptions {
@@ -61,6 +83,7 @@ impl NodeOptions {
             credential_file: None,
             disable_p2p: false,
             stun_servers: None,
+            secure_key: None,
         }
     }
 
@@ -78,6 +101,7 @@ impl NodeOptions {
             credential_file: None,
             disable_p2p: false,
             stun_servers: None,
+            secure_key: None,
         }
     }
 }
@@ -295,8 +319,17 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
 
     // ---- secure mode (credential members get it from ET_CREDENTIAL instead)
     if a.secure_mode && admin {
+        let Some(k) = &o.secure_key else {
+            return Err(EtError::InvalidAssignment(
+                "secure mode with the network secret needs a key pair (EasyTier v2.6.4 does not generate one from TOML)".into(),
+            ));
+        };
+        let key = env_key("HIVE_ET_KEY", &instance);
         let _ = writeln!(t, "\n[secure_mode]");
         let _ = writeln!(t, "enabled = true");
+        let _ = writeln!(t, "local_private_key = {}", q(&format!("${{{key}}}")));
+        let _ = writeln!(t, "local_public_key = {}", q(&k.public_b64));
+        env.push((key, k.private_b64.clone()));
     }
 
     // ---- flags
@@ -370,6 +403,14 @@ mod tests {
     use super::*;
     use hive_proto::net::{AssignmentPhase, BootstrapPeer, NetKind};
 
+    fn keyed(mut o: NodeOptions) -> NodeOptions {
+        o.secure_key = Some(SecureKey {
+            private_b64: Zeroizing::new("UFJJVktFWQ==".into()),
+            public_b64: "UFVCS0VZ".into(),
+        });
+        o
+    }
+
     fn main_member() -> NetworkAssignment {
         NetworkAssignment {
             id: "main".into(),
@@ -435,7 +476,7 @@ mod tests {
         };
         a.relay_data = RelayData::ControlOnly;
         a.relay_network_whitelist = Some(vec!["hv-c1aaaa".into(), "hv-c2bbbb".into()]);
-        let mut o = NodeOptions::new("s1-0001", true, 7443);
+        let mut o = keyed(NodeOptions::new("s1-0001", true, 7443));
         o.credential_file = Some(PathBuf::from("/var/lib/hive/et/credentials.json"));
         let r = render(&a, &o).unwrap();
         assert!(!r.uses_credential);
@@ -445,6 +486,19 @@ mod tests {
         );
         assert!(!r.toml.contains("AbC123xyz"));
         assert!(r.toml.contains("[secure_mode]\nenabled = true"));
+        // Both keys: EasyTier v2.6.4 does not generate them from TOML. Private one by env.
+        assert!(r.toml.contains(
+            "local_private_key = \"${HIVE_ET_KEY_MAIN}\"\nlocal_public_key = \"UFVCS0VZ\""
+        ));
+        assert!(!r.toml.contains("UFJJVktFWQ"));
+        assert!(
+            r.env
+                .iter()
+                .any(|(k, v)| k == "HIVE_ET_KEY_MAIN" && v.as_str() == "UFJJVktFWQ==")
+        );
+        assert!(!format!("{o:?}").contains("UFJJVktFWQ"));
+        // Without a key pair the secret holder would never connect: refuse.
+        assert!(render(&a, &NodeOptions::new("s1-0001", true, 7443)).is_err());
         assert!(r.toml.contains("disable_relay_data = true"));
         assert!(
             r.toml
@@ -497,7 +551,7 @@ mod tests {
         line.listeners = vec![];
         let all = render_all(
             &[main_member(), line],
-            &NodeOptions::new("b2-7f3a", false, 7443),
+            &keyed(NodeOptions::new("b2-7f3a", false, 7443)),
         )
         .unwrap();
         assert_eq!(all.len(), 2);
@@ -527,7 +581,7 @@ mod tests {
             public_key: None,
         }];
         a.relay_network_whitelist = Some(vec!["hv-c1aaaa".into()]);
-        let r = render(&a, &NodeOptions::relay()).unwrap();
+        let r = render(&a, &keyed(NodeOptions::relay())).unwrap();
         assert!(!r.toml.contains("ipv4 ="));
         assert!(r.toml.contains("hostname = \"hive-relay\""));
         assert!(r.toml.contains("no_tun = true"));
@@ -541,7 +595,7 @@ mod tests {
         // An address or a credential is a mistake for the relay.
         let mut bad = a.clone();
         bad.ipv4 = "10.88.0.9/24".into();
-        assert!(render(&bad, &NodeOptions::relay()).is_err());
+        assert!(render(&bad, &keyed(NodeOptions::relay())).is_err());
     }
 
     #[test]
@@ -572,7 +626,11 @@ mod tests {
         line.auth = RoadAuth::Secret {
             network_secret: "LineSecret1".into(),
         };
-        let all = render_all(&[main_member(), line], &NodeOptions::new("b2", true, 7443)).unwrap();
+        let all = render_all(
+            &[main_member(), line],
+            &keyed(NodeOptions::new("b2", true, 7443)),
+        )
+        .unwrap();
         assert!(all[0].toml.contains("socks5://127.0.0.1:7446"));
         assert!(all[1].toml.contains("socks5://127.0.0.1:7546"));
     }

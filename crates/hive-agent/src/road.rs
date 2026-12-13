@@ -5,11 +5,13 @@
 use std::net::IpAddr;
 use std::sync::RwLock;
 
-use hive_et::config::NodeOptions;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use hive_et::config::{NodeOptions, SecureKey};
 use hive_et::status::{PathHints, net_status};
 use hive_et::supervisor::{Supervisor, SupervisorConfig};
 use hive_proto::heartbeat::{NetStatus, RoadMode, RoadStatus};
 use hive_proto::net::{NetKind, NetworkAssignment};
+use zeroize::Zeroizing;
 
 use crate::config::{AgentConfig, NoTun};
 use crate::paths::{Paths, write_private};
@@ -26,6 +28,21 @@ pub struct Road {
     hostname: RwLock<String>,
     /// One config change at a time (review F-29).
     apply_lock: tokio::sync::Mutex<()>,
+    /// Secure-mode key pairs for the networks we join with the secret (A, S, a B's private
+    /// lines) and for the standby relay. Fresh per process start, like EasyTier's own
+    /// `--secure-mode`; nobody pins them yet.
+    key: SecureKey,
+    relay_key: SecureKey,
+}
+
+/// A random X25519 key pair in EasyTier's format (standard base64).
+fn secure_key() -> SecureKey {
+    let secret =
+        x25519_dalek::StaticSecret::from(*Zeroizing::new(hive_crypto::random_bytes::<32>()));
+    SecureKey {
+        private_b64: Zeroizing::new(STANDARD.encode(Zeroizing::new(secret.to_bytes()).as_slice())),
+        public_b64: STANDARD.encode(x25519_dalek::PublicKey::from(&secret).as_bytes()),
+    }
 }
 
 /// Can this machine create a virtual adapter?
@@ -62,6 +79,8 @@ impl Road {
             assignments: RwLock::new(assignments),
             hostname: RwLock::new(String::new()),
             apply_lock: tokio::sync::Mutex::new(()),
+            key: secure_key(),
+            relay_key: secure_key(),
         }
     }
 
@@ -87,7 +106,15 @@ impl Road {
     fn options(&self, hostname: &str) -> NodeOptions {
         let mut o = NodeOptions::new(hostname, self.no_tun, self.cfg.peer_port);
         o.credential_file = Some(self.paths.et_work().join("credentials.json"));
+        o.secure_key = Some(self.key.clone());
         o
+    }
+
+    fn relay_options(&self) -> NodeOptions {
+        NodeOptions {
+            secure_key: Some(self.relay_key.clone()),
+            ..NodeOptions::relay()
+        }
     }
 
     fn supervisor(&self) -> Option<Supervisor> {
@@ -111,7 +138,7 @@ impl Road {
                         cli_bin: self.paths.easytier_cli(),
                         work_dir: self.paths.et_work().join("relay"),
                         rpc_port: self.cfg.rpc_port.wrapping_add(1),
-                        options: NodeOptions::relay(),
+                        options: self.relay_options(),
                     },
                     vec![a],
                 );
@@ -146,7 +173,7 @@ impl Road {
         let relay = relay.into_iter().next();
         hive_et::config::render_all(&list, &self.options(hostname))?;
         if let Some(r) = &relay {
-            hive_et::config::render(r, &NodeOptions::relay())?;
+            hive_et::config::render(r, &self.relay_options())?;
         }
         let mut all = list.clone();
         all.extend(relay.clone());
