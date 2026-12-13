@@ -86,6 +86,7 @@ pub struct Agent {
     pub(crate) confirmed: AtomicBool,
     pub(crate) installing: tokio::sync::Mutex<()>,
     pub(crate) update_ready: tokio::sync::Notify,
+    pub(crate) rollback_order: Option<hive_proto::Nonce>,
     pub local_token: String,
     /// Open dashboard event streams of the desktop app (drives `UiSubscribe`).
     pub ui_subscribers: AtomicUsize,
@@ -142,6 +143,7 @@ impl Agent {
             confirmed: AtomicBool::new(false),
             installing: tokio::sync::Mutex::new(()),
             update_ready: tokio::sync::Notify::new(),
+            rollback_order: crate::startup::rollback_order(),
             local_token,
             ui_subscribers: AtomicUsize::new(0),
             identity: RwLock::new(None),
@@ -326,6 +328,7 @@ impl Agent {
             at: crate::now(),
             agent_version: AGENT_VERSION.into(),
             update_confirmed: self.confirmed.load(Ordering::Acquire),
+            rollback_order: self.rollback_order.clone(),
             platform: Platform::current(),
             hostname: crate::heartbeat::hostname(),
             metrics,

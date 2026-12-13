@@ -93,6 +93,46 @@ fn ready(d: &Device, h: &Heartbeat, version: &str) -> bool {
     h.agent_version == version && h.update_confirmed && h.road.ready(d.main())
 }
 
+/// Process hello before reconnect dispatch. d.hb is the last actual beat, not the hello.
+pub fn report_version(
+    ctx: &mut Ctx,
+    d: &mut Device,
+    version: &str,
+    failed: Option<&hive_proto::Nonce>,
+) -> Result<()> {
+    if let Some(target) = &d.update
+        && target != version
+    {
+        let observed = d.hb.as_ref().is_some_and(|h| &h.agent_version == target);
+        let reported = if let Some(id) = failed
+            && let Some(p) = get::<Progress>(ctx.db, "system", "rollout")?
+        {
+            p.sent.contains(d.id()) && &p.params.order.decode_unverified()?.id == id
+        } else {
+            false
+        };
+        if observed || reported {
+            // Keep the device in `sent` to block promotion, but do not reoffer it.
+            // A fresh signed plan explicitly sets `update` again.
+            d.update = None;
+            ctx.notify(
+                "rollback",
+                "Version changed after update",
+                Some(d.id()),
+                NotifyLevel::Warning,
+            )?;
+            ctx.audit(
+                AuditKind::Rollback,
+                Some(d.id()),
+                None,
+                "Version changed after update",
+            )?;
+        }
+    }
+    d.version = Some(version.into());
+    Ok(())
+}
+
 // A failing beat followed by a good one between maintenance ticks still breaks the window.
 pub fn observe(ctx: &Ctx, d: &Device, h: &Heartbeat, t: i64) -> Result<()> {
     if let Some(version) = d.update.as_deref()
@@ -128,6 +168,7 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
         let outstanding = Device::all(ctx.db)?.iter().any(|d| {
             p.sent.contains(d.id())
                 && !d.revoked
+                && d.update.as_ref() == Some(&order.version)
                 && d.version.as_ref() != Some(&order.version)
                 && d.badge.manager.as_ref().unwrap_or(d.id()) == id
         });
@@ -142,6 +183,8 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
     let devices = Device::all(ctx.db)?;
     let healthy = devices.iter().filter(|d| p.sent.contains(d.id())).all(|d| {
         !d.revoked
+            && d.update.as_ref() == Some(&order.version)
+            && d.version.as_ref() == Some(&order.version)
             && d.seen.is_some_and(|t| now() - t <= GREEN_WITHIN_SECS)
             && d.hb.as_ref().is_some_and(|h| ready(d, h, &order.version))
     });

@@ -20,6 +20,14 @@ struct Pending {
     old_hash: String,
     started_at: i64,
     attempts: u32,
+    #[serde(default)]
+    order_id: Option<hive_proto::Nonce>,
+}
+
+pub(crate) fn rollback_order() -> Option<hive_proto::Nonce> {
+    let path = std::env::current_exe().ok()?.with_extension("rollback");
+    let p: Pending = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    (p.from == AGENT_VERSION).then_some(p.order_id).flatten()
 }
 
 impl Pending {
@@ -59,7 +67,13 @@ fn replace(exe: &Path, next: &Path, backup: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn activate(exe: &Path, next: &Path, version: &str, now: i64) -> Result<()> {
+pub(crate) fn activate(
+    exe: &Path,
+    next: &Path,
+    version: &str,
+    now: i64,
+    order_id: Option<hive_proto::Nonce>,
+) -> Result<()> {
     ensure!(
         !exe.with_extension("pending").try_exists()?,
         "update pending"
@@ -75,6 +89,7 @@ pub(crate) fn activate(exe: &Path, next: &Path, version: &str, now: i64) -> Resu
         old_hash: hash(exe)?,
         started_at: now,
         attempts: 0,
+        order_id,
     };
     pending.save(exe)?;
     if let Err(e) = replace(exe, next, "old") {
@@ -197,7 +212,7 @@ mod tests {
             let next = tmp.path().join("new");
             fs::write(&exe, b"old").unwrap();
             fs::write(&next, b"candidate").unwrap();
-            activate(&exe, &next, "1.0.0", 100).unwrap();
+            activate(&exe, &next, "1.0.0", 100, None).unwrap();
             for n in 1..=starts {
                 let p = attempt(&exe, "1.0.0", 110).unwrap().unwrap();
                 assert_eq!(p.attempts, n);
@@ -216,7 +231,7 @@ mod tests {
         let next = tmp.path().join("new");
         fs::write(&exe, b"old").unwrap();
         fs::write(&next, b"candidate").unwrap();
-        activate(&exe, &next, "1.0.0", 100).unwrap();
+        activate(&exe, &next, "1.0.0", 100, None).unwrap();
         fs::write(exe.with_extension("old"), b"broken").unwrap();
         assert!(attempt(&exe, "1.0.0", 220).is_err());
         assert!(exe.with_extension("pending").exists());

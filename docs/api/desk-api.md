@@ -42,6 +42,9 @@ Then (device → desk):
   The optional `hb.update_confirmed` defaults to false. Promotion requires the target
   version, local startup confirmation and a fresh, continuously ready road (including
   relayed C heartbeats). Failed beats or gaps restart the observation window.
+  `hello` and `heartbeat.hb` optionally include `rollback_order` (failed rollout nonce,
+  absent by default). A rollback detected on reconnect or reported by a signed line
+  heartbeat pauses that target and blocks promotion until a new signed rollout.
 - `relay_heartbeat` (from a B, carrying its C's signed heartbeat + C chain) — verify the C
   chain, `manager == sender`, signature; store as the C's heartbeat.
 - `send { client_ref, letter }` — mailbox relay. The desk checks the sender's chain and that

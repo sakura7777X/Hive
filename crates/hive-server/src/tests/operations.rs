@@ -115,6 +115,7 @@ fn hb(agent: &Agent) -> Heartbeat {
         at: now(),
         agent_version: "2".into(),
         update_confirmed: true,
+        rollback_order: None,
         platform: Platform::Linux,
         hostname: "host".into(),
         metrics: Default::default(),
@@ -173,6 +174,49 @@ fn canary_plan(
         ],
     });
     hive_proto::envelope::RolloutStartParams { manifest, order }
+}
+
+#[tokio::test]
+async fn reconnect_pauses_rollback_before_reoffer() {
+    for early in [false, true] {
+        let (app, a, _, update, _) = Lab::offline().await;
+        let b = a.child("worker", Role::B);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        app.live.lock().unwrap().insert(b.id().clone(), tx);
+        let mut events = app.events.subscribe();
+        app.tx(move |ctx| {
+            for agent in [&a, &b] {
+                Device::register(ctx, agent.b.clone(), agent.chain.clone())?.save(ctx)?;
+            }
+            let plan = canary_plan(&a, &update, &b);
+            let id = plan.order.decode_unverified()?.id;
+            rollout::start(ctx, &a.b, plan)?;
+            if !early {
+                crate::heartbeat::store(ctx, Device::load(ctx.db, b.id())?, hb(&b))?;
+            }
+            let mut d = Device::load(ctx.db, b.id())?;
+            rollout::report_version(ctx, &mut d, "1", early.then_some(&id))?;
+            d.save(ctx)?;
+            rollout::tick(ctx, Some(b.id()))?;
+            let mut beat = hb(&b);
+            beat.agent_version = "1".into();
+            beat.rollback_order = Some(id);
+            crate::heartbeat::store(ctx, d, beat)?;
+            rollout::tick(ctx, None)?;
+            assert!(Device::load(ctx.db, b.id())?.update.is_none());
+            assert!(Device::load(ctx.db, a.id())?.update.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|f| matches!(f, S::Rollout { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(std::iter::from_fn(|| events.try_recv().ok()).filter(|e| matches!(e, UiEvent::Activity {event} if event.kind == hive_proto::audit::AuditKind::Rollback)).count(), 1);
+    }
 }
 
 #[tokio::test]

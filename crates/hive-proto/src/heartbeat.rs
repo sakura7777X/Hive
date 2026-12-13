@@ -112,6 +112,8 @@ pub struct Heartbeat {
     /// This process passed local startup checks (D-10), independent of desk connectivity.
     #[serde(default)]
     pub update_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_order: Option<crate::Nonce>,
     pub platform: Platform,
     pub hostname: String,
     pub metrics: Metrics,

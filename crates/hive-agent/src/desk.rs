@@ -234,6 +234,7 @@ async fn session(
         chain,
         sig: id.key.sign_raw(&ws_auth_message(&nonce, &id.device_id)),
         agent_version: AGENT_VERSION.into(),
+        rollback_order: agent.rollback_order.clone(),
         platform: Platform::current(),
         hostname: crate::heartbeat::hostname(),
     };

@@ -105,7 +105,8 @@ pub(crate) fn available(agent: &Agent) -> Option<ReleaseManifest> {
 pub(crate) fn reconcile(agent: &Agent) {
     if let Some((text, offer)) = saved(agent)
         && let Ok(m) = offer.manifest.decode_unverified()
-        && !newer(&m.version)
+        && (!newer(&m.version)
+            || (offer.order_id.is_some() && offer.order_id == agent.rollback_order))
     {
         let _ = agent.store.kv_remove_if(OFFER, &text);
     }
@@ -122,6 +123,9 @@ pub async fn offer(
 }
 
 fn accept(agent: &Agent, offer: Offer) -> anyhow::Result<()> {
+    if offer.order_id.is_some() && offer.order_id == agent.rollback_order {
+        return Ok(());
+    }
     let m = verify_manifest(&offer.manifest)?;
     if !newer(&m.version) || pick(&m).is_none() {
         return Ok(());
@@ -244,7 +248,7 @@ pub async fn install_offered(agent: &Arc<Agent>) -> anyhow::Result<()> {
         newer(&m.version) && agent.store.kv_get(OFFER)?.as_deref() == Some(&text),
         "offer changed"
     );
-    crate::startup::activate(&exe, &download, &m.version, crate::now())?;
+    crate::startup::activate(&exe, &download, &m.version, crate::now(), offer.order_id)?;
     agent.audit.record(
         hive_proto::audit::AuditKind::Update,
         None,

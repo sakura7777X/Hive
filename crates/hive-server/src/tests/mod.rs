@@ -186,6 +186,7 @@ impl Lab {
                 chain: agent.chain.clone(),
                 sig,
                 agent_version: "1".into(),
+                rollback_order: None,
                 platform: Platform::Linux,
                 hostname: "test".into(),
             },

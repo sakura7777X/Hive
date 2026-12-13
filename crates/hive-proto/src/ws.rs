@@ -180,6 +180,8 @@ pub enum DeviceFrame {
         chain: BadgeChain,
         sig: SignatureBytes,
         agent_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rollback_order: Option<Nonce>,
         platform: Platform,
         hostname: String,
     },
