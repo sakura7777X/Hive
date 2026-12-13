@@ -109,6 +109,9 @@ pub struct Heartbeat {
     pub seq: u64,
     pub at: UnixTime,
     pub agent_version: String,
+    /// This process passed local startup checks (D-10), independent of desk connectivity.
+    #[serde(default)]
+    pub update_confirmed: bool,
     pub platform: Platform,
     pub hostname: String,
     pub metrics: Metrics,

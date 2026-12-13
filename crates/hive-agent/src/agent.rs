@@ -305,6 +305,7 @@ impl Agent {
             seq: self.hb_seq.fetch_add(1, Ordering::Relaxed),
             at: crate::now(),
             agent_version: AGENT_VERSION.into(),
+            update_confirmed: self.confirmed.load(Ordering::Acquire),
             platform: Platform::current(),
             hostname: crate::heartbeat::hostname(),
             metrics,

@@ -2,7 +2,7 @@ use super::*;
 use crate::{db, inbox, lights, rollout};
 use hive_proto::{
     grant::{AccessRequest, Grant, GrantOrigin, RequestKind},
-    heartbeat::{Heartbeat, RoadMode, RoadStatus},
+    heartbeat::{Heartbeat, NetStatus, RoadMode, RoadStatus},
     policy::Capability,
     release::{ReleaseManifest, RolloutOrder, RolloutStage},
     ui::UiEvent,
@@ -114,17 +114,111 @@ fn hb(agent: &Agent) -> Heartbeat {
         seq: 1,
         at: now(),
         agent_version: "2".into(),
+        update_confirmed: true,
         platform: Platform::Linux,
         hostname: "host".into(),
         metrics: Default::default(),
         road: RoadStatus {
             mode: RoadMode::Tun,
             et_version: None,
-            networks: vec![],
+            networks: vec![NetStatus {
+                id: if agent.b.role == Role::C {
+                    format!("cline:{}", agent.id())
+                } else {
+                    "main".into()
+                },
+                running: true,
+                ipv4: None,
+                peers: vec![],
+                nodes: vec![],
+                relays: vec![],
+            }],
         },
         busy: Default::default(),
         clock_skew_secs: None,
     }
+}
+
+fn canary_plan(
+    a: &Agent,
+    update: &DeviceKey,
+    target: &Agent,
+) -> hive_proto::envelope::RolloutStartParams {
+    let manifest = update.sign(&ReleaseManifest {
+        v: 1,
+        version: "2".into(),
+        published_at: now(),
+        easytier_version: "2.6.4".into(),
+        notes: String::new(),
+        artifacts: vec![],
+    });
+    let order = a.key.sign(&RolloutOrder {
+        v: 1,
+        id: new_nonce(),
+        version: "2".into(),
+        issuer: a.id().clone(),
+        issued_at: now(),
+        manifest_sha256: hive_crypto::sha256_hex(&manifest.payload_bytes().unwrap()),
+        stages: vec![
+            RolloutStage {
+                devices: vec![target.id().clone()],
+                percent: 0,
+                wait_secs: 0,
+            },
+            RolloutStage {
+                devices: vec![],
+                percent: 100,
+                wait_secs: 0,
+            },
+        ],
+    });
+    hive_proto::envelope::RolloutStartParams { manifest, order }
+}
+
+#[tokio::test]
+async fn broken_or_unconfirmed_canary_blocks_promotion() {
+    use hive_proto::device::Light;
+    let (app, a, _, update, _) = Lab::offline().await;
+    let b = a.child("worker", Role::B);
+    app.tx(move |ctx| {
+        for agent in [&a, &b] {
+            Device::register(ctx, agent.b.clone(), agent.chain.clone())?.save(ctx)?;
+        }
+        rollout::start(ctx, &a.b, canary_plan(&a, &update, &b))?;
+        for case in 0..6 {
+            let mut h = hb(&b);
+            let light = match case {
+                0 => {
+                    h.road.networks.clear();
+                    Light::Yellow
+                }
+                1 => {
+                    h.road.networks[0].running = false;
+                    Light::Yellow
+                }
+                2 => {
+                    h.road.networks[0].id = "other".into();
+                    Light::Yellow
+                }
+                3 => {
+                    h.road.mode = RoadMode::Stopped;
+                    Light::Gray
+                }
+                4 => {
+                    h.update_confirmed = false;
+                    Light::Green
+                }
+                _ => Light::Green,
+            };
+            crate::heartbeat::store(ctx, Device::load(ctx.db, b.id())?, h)?;
+            assert_eq!(lights::view(&Device::load(ctx.db, b.id())?).light, light);
+            rollout::tick(ctx, None)?;
+            assert_eq!(Device::load(ctx.db, a.id())?.update.is_some(), case == 5);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 #[tokio::test]
 async fn c_heartbeat_needs_both_manager_and_signature() {

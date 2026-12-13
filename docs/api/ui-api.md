@@ -50,6 +50,10 @@ Errors: HTTP status + `{"code": ErrorCode, "message": "..."}` (`hive_proto::enve
 | GET | `/activity?device=&kind=&before=&limit=` | `ActivityPage` |
 | GET | `/events` | Server-Sent Events, each `data:` is a `UiEvent` JSON |
 
+`DeviceView.light`: a deliberately stopped road is disconnected/gray. A fresh beat with
+missing or failed networks is yellow; a running network need not have peers to be green.
+Local update confirmation is a separate rollout gate, not a peer path.
+
 `viewer_capabilities` is computed with `hive_proto::policy::decide` for (viewer → device),
 listing capabilities that are `Allow`, plus `NeedsGrant` ones the viewer holds a live grant
 for. **The UI shows exactly those features and nothing else** (不显差异化).

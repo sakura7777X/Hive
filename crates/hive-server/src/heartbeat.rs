@@ -40,6 +40,7 @@ fn skew(h: &Heartbeat) -> bool {
 pub fn store(ctx: &mut Ctx, mut d: Device, h: Heartbeat) -> Result<()> {
     ensure!(!d.revoked && h.v == 1 && &h.device_id == d.id());
     let t = now();
+    crate::rollout::observe(ctx, &d, &h, t)?;
     if disk_full(&h.metrics) && !d.hb.as_ref().is_some_and(|v| disk_full(&v.metrics)) {
         ctx.notify(
             "disk",

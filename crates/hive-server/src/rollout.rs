@@ -11,6 +11,7 @@ use hive_proto::{
     audit::AuditKind,
     badge::{BadgeBody, HolderKind},
     envelope::RolloutStartParams,
+    heartbeat::Heartbeat,
     limits::GREEN_WITHIN_SECS,
     release::RolloutOrder,
     ws::{NotifyLevel, ServerFrame},
@@ -88,6 +89,23 @@ pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result
     )?;
     tick(ctx, None)
 }
+fn ready(d: &Device, h: &Heartbeat, version: &str) -> bool {
+    h.agent_version == version && h.update_confirmed && h.road.ready(d.main())
+}
+
+// A failing beat followed by a good one between maintenance ticks still breaks the window.
+pub fn observe(ctx: &Ctx, d: &Device, h: &Heartbeat, t: i64) -> Result<()> {
+    if let Some(version) = d.update.as_deref()
+        && (!ready(d, h, version) || d.seen.is_none_or(|s| t - s > GREEN_WITHIN_SECS))
+        && let Some(mut p) = get::<Progress>(ctx.db, "system", "rollout")?
+        && p.sent.contains(d.id())
+        && p.healthy_since.take().is_some()
+    {
+        put(ctx.db, "system", "rollout", &p)?;
+    }
+    Ok(())
+}
+
 pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
     let Some(mut p) = get::<Progress>(ctx.db, "system", "rollout")? else {
         return Ok(());
@@ -125,9 +143,7 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
     let healthy = devices.iter().filter(|d| p.sent.contains(d.id())).all(|d| {
         !d.revoked
             && d.seen.is_some_and(|t| now() - t <= GREEN_WITHIN_SECS)
-            && d.hb
-                .as_ref()
-                .is_some_and(|h| h.agent_version == order.version)
+            && d.hb.as_ref().is_some_and(|h| ready(d, h, &order.version))
     });
     if !healthy {
         p.healthy_since = None;

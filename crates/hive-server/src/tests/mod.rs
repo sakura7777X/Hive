@@ -131,7 +131,7 @@ impl Drop for Lab {
     }
 }
 impl Lab {
-    async fn new() -> Self {
+    async fn offline() -> (App, Agent, RootKey, DeviceKey, Arc<MockRoadAdmin>) {
         let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
         let key = DeviceKey::generate();
@@ -151,6 +151,10 @@ impl Lab {
         let road = Arc::new(MockRoadAdmin::default());
         let mut app = AppState::new(c, road.clone()).await.unwrap();
         Arc::get_mut(&mut app).unwrap().test_dir = Some(tmp);
+        (app, a, root, update, road)
+    }
+    async fn new() -> Self {
+        let (app, a, root, update, road) = Self::offline().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/api/v1/device/ws", listener.local_addr().unwrap());
         let router = router(app.clone());
