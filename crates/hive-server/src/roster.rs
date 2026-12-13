@@ -169,10 +169,7 @@ impl Device {
                 .auth
                 .clone()
         };
-        let mut peers = road.peers.clone();
-        if !vps {
-            peers.extend(relay_peer(ctx));
-        }
+        let peers = bootstrap_peers(ctx, vps);
         // The VPS's main node never carries data, for the main network or for private lines:
         // it introduces devices to each other. Carrying data is the standby relay's job.
         let mut a = NetworkAssignment {
@@ -299,15 +296,45 @@ pub fn changed(ctx: &mut Ctx) -> Result<()> {
     });
     Ok(())
 }
-/// How members reach the standby relay: the desk's own domain (decision 3: everything goes
-/// by name, the VPS address changes).
-fn relay_peer(ctx: &Ctx) -> Option<BootstrapPeer> {
-    let port = ctx.app.config.road.relay_port;
-    let host = ctx.app.config.public_url.host_str()?;
-    (port != 0).then(|| BootstrapPeer {
-        uri: format!("tcp://{host}:{port}"),
-        public_key: None,
-    })
+/// Who a main-network node connects to first (the same list for every member, D-02):
+/// the configured public nodes, the VPS's main node (the always-on introducer) and the
+/// standby relay. Both VPS nodes are reached through the desk's own domain (decision 3:
+/// everything goes by name, the VPS address changes). The VPS itself gets only the public
+/// nodes.
+fn bootstrap_peers(ctx: &Ctx, vps: bool) -> Vec<BootstrapPeer> {
+    let road = &ctx.app.config.road;
+    let host = ctx.app.config.public_url.host_str().unwrap_or_default();
+    let ours = |p: &BootstrapPeer| {
+        url::Url::parse(&p.uri)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(host)))
+            .unwrap_or(false)
+    };
+    let mut peers: Vec<BootstrapPeer> = road
+        .peers
+        .iter()
+        .filter(|p| !(vps && ours(p)))
+        .cloned()
+        .collect();
+    if !vps && !host.is_empty() {
+        if !peers.iter().any(&ours)
+            && let Some(port) = road.vps_tcp_port()
+        {
+            peers.push(BootstrapPeer {
+                uri: format!("tcp://{host}:{port}"),
+                public_key: None,
+            });
+        }
+        if road.relay_port != 0 {
+            peers.push(BootstrapPeer {
+                uri: format!("tcp://{host}:{}", road.relay_port),
+                public_key: None,
+            });
+        }
+    }
+    let mut seen = HashSet::new();
+    peers.retain(|p| seen.insert(p.uri.clone()));
+    peers
 }
 fn whitelist(db: &Connection) -> Result<Vec<String>> {
     let mut names: Vec<_> = Device::all(db)?

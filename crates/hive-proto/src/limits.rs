@@ -68,6 +68,9 @@ pub const FALLBACK_OFF_PROBE_MAX_SECS: i64 = 4 * 3600;
 /// After switching off by itself, anything unreachable within this window switches it
 /// straight back on (and doubles the wait before the next try).
 pub const FALLBACK_PROBE_WINDOW_SECS: i64 = 90;
+/// After the desk restarts it knows nothing about who is online; it does not switch the
+/// standby relay off before devices have had this long to reconnect and report (review F-08).
+pub const FALLBACK_RESTART_GRACE_SECS: i64 = 3 * 60;
 /// Default TCP port of the standby relay on the VPS.
 pub const RELAY_PORT: u16 = 11020;
 

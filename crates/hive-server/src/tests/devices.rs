@@ -228,14 +228,20 @@ async fn handshake_and_cline_isolation() {
     // Members always list the standby relay, the VPS itself does not.
     let _admin_ws = l.connect(&l.a).await;
     let admin = l.device(l.a.id()).await;
-    assert!(
-        admin
-            .assignment
-            .as_ref()
-            .unwrap()
-            .peers
-            .iter()
-            .any(|p| p.uri == "tcp://hive.example.com:11020")
+    let uris: Vec<_> = admin
+        .assignment
+        .as_ref()
+        .unwrap()
+        .peers
+        .iter()
+        .map(|p| p.uri.as_str())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            "tcp://hive.example.com:11010",
+            "tcp://hive.example.com:11020"
+        ]
     );
     assert!(!main.peers.iter().any(|p| p.uri.ends_with(":11020")));
 }
@@ -605,4 +611,118 @@ async fn metadata_and_policy() {
     let target = l.device(b.id()).await;
     assert!(capabilities(x.id(), Role::X, &target, &[]).contains(&Capability::FilesPublic));
     assert!(!capabilities(x.id(), Role::X, &target, &[]).contains(&Capability::Exec));
+}
+#[tokio::test]
+async fn no_switching_off_right_after_a_desk_restart() {
+    use hive_proto::limits::FALLBACK_RESTART_GRACE_SECS;
+    let l = Lab::new().await;
+    let t = now();
+    let fresh = l
+        .app
+        .tx(move |ctx| crate::fallback::observe(ctx, t))
+        .await
+        .unwrap();
+    assert!(!fresh.holds_without_relay, "no reports yet is no evidence");
+    let settled = l
+        .app
+        .tx(move |ctx| crate::fallback::observe(ctx, t + FALLBACK_RESTART_GRACE_SECS))
+        .await
+        .unwrap();
+    assert!(settled.holds_without_relay);
+}
+#[tokio::test]
+async fn devices_seeing_each_other_only_through_the_vps_main_node_are_cut_off() {
+    use hive_proto::{
+        heartbeat::{Heartbeat, NetStatus, PeerLink, RoadMode, RoadStatus},
+        net::PathKind,
+    };
+    let l = Lab::new().await;
+    let (b1, b2) = (l.a.child("b-one", Role::B), l.a.child("b-two", Role::B));
+    let beat = |me: &Agent, peer: &Agent, path: PathKind| Heartbeat {
+        v: 1,
+        device_id: me.id().clone(),
+        seq: 1,
+        at: now(),
+        agent_version: "1".into(),
+        platform: Platform::Linux,
+        hostname: "host".into(),
+        metrics: Default::default(),
+        road: RoadStatus {
+            mode: RoadMode::Tun,
+            et_version: None,
+            networks: vec![NetStatus {
+                id: "main".into(),
+                running: true,
+                ipv4: None,
+                // hive-et classifies a route whose next hop is the VPS main node as
+                // unreachable: that node drops data.
+                peers: vec![PeerLink {
+                    device: Some(peer.id().clone()),
+                    ipv4: None,
+                    path,
+                    latency_ms: None,
+                    loss_pct: None,
+                }],
+                nodes: vec![],
+                relays: vec![],
+            }],
+        },
+        busy: Default::default(),
+        clock_skew_secs: None,
+    };
+    let mut w1 = l.connect(&b1).await;
+    let mut w2 = l.connect(&b2).await;
+    send(
+        &mut w1,
+        D::Heartbeat {
+            hb: beat(&b1, &b2, PathKind::Unreachable),
+        },
+    )
+    .await;
+    send(
+        &mut w2,
+        D::Heartbeat {
+            hb: beat(&b2, &b1, PathKind::Unreachable),
+        },
+    )
+    .await;
+    for _ in 0..100 {
+        let (d1, d2) = (l.device(b1.id()).await, l.device(b2.id()).await);
+        if d1.hb.is_some() && d2.hb.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let t = now();
+    let obs = l
+        .app
+        .tx(move |ctx| crate::fallback::observe(ctx, t))
+        .await
+        .unwrap();
+    assert_eq!(obs.unreachable.len(), 1, "{obs:?}");
+    // Once one side reaches the other through the standby relay, the pair is fine.
+    send(
+        &mut w1,
+        D::Heartbeat {
+            hb: beat(&b1, &b2, PathKind::Fallback),
+        },
+    )
+    .await;
+    for _ in 0..100 {
+        let reached = l
+            .device(b1.id())
+            .await
+            .hb
+            .is_some_and(|h| h.road.networks[0].peers[0].path == PathKind::Fallback);
+        if reached {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let obs = l
+        .app
+        .tx(move |ctx| crate::fallback::observe(ctx, t))
+        .await
+        .unwrap();
+    assert!(obs.unreachable.is_empty(), "{obs:?}");
 }

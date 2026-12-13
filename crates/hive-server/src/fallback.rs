@@ -30,7 +30,7 @@ use hive_proto::{
     limits::{
         FALLBACK_LINE_ON_AFTER_SECS, FALLBACK_LINE_RECENT_SECS, FALLBACK_OFF_PROBE_FIRST_SECS,
         FALLBACK_OFF_PROBE_MAX_SECS, FALLBACK_ON_AFTER_SECS, FALLBACK_PROBE_WINDOW_SECS,
-        GREEN_WITHIN_SECS,
+        FALLBACK_RESTART_GRACE_SECS, GREEN_WITHIN_SECS,
     },
     net::{FallbackState, PathKind},
     ws::NotifyLevel,
@@ -247,7 +247,7 @@ pub fn holds_without_relay(nodes: &[Node]) -> bool {
     })
 }
 
-fn observe(ctx: &Ctx, t: i64) -> Result<Observation> {
+pub(crate) fn observe(ctx: &Ctx, t: i64) -> Result<Observation> {
     let devices = Device::all(ctx.db)?;
     let live = ctx.app.live.lock().unwrap();
     let online: Vec<&Device> = devices
@@ -311,7 +311,10 @@ fn observe(ctx: &Ctx, t: i64) -> Result<Observation> {
         lines_hold &= holds_without_relay(&[nb, nc]);
     }
     let main: Vec<Node> = online.iter().map(|d| Node::of(d, "main")).collect();
-    obs.holds_without_relay = lines_hold && holds_without_relay(&main);
+    // Right after a desk restart nobody has reported yet: no reports is no evidence that
+    // the network holds together (review F-08).
+    let settled = t - ctx.app.started_at >= FALLBACK_RESTART_GRACE_SECS;
+    obs.holds_without_relay = settled && lines_hold && holds_without_relay(&main);
     Ok(obs)
 }
 
