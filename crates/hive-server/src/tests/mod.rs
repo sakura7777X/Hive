@@ -6,8 +6,8 @@ mod web;
 use crate::{
     config::Config,
     http::router,
+    mock::MockRoadAdmin,
     now,
-    road::MockRoadAdmin,
     roster::Device,
     state::{App, AppState},
 };

@@ -1,42 +1,9 @@
-mod audit;
-mod backup;
-mod config;
-mod db;
-mod enroll;
-mod fallback;
-mod heartbeat;
-mod http;
-mod inbox;
-mod lights;
-mod mailbox;
-mod notify;
-mod revocation;
-mod road;
-mod rollout;
-mod roster;
-mod server_letters;
-mod sse;
-mod state;
-mod static_web;
-mod tasks;
-#[cfg(test)]
-mod tests;
-mod ui_api;
-mod web_auth;
-mod ws_device;
-
 use anyhow::Result;
 use clap::Parser;
-use config::Config;
-use db::Db;
 use hive_proto::PublicKey;
+use hive_server::{Config, EtRoadAdmin};
 use std::{path::PathBuf, process::ExitCode};
-use time::OffsetDateTime;
 use url::Url;
-
-fn now() -> i64 {
-    OffsetDateTime::now_utc().unix_timestamp()
-}
 
 #[derive(Parser)]
 #[command(version)]
@@ -69,10 +36,8 @@ async fn run() -> Result<()> {
         Command::Serve { config } => {
             let config = Config::load(&config)?;
             let listener = tokio::net::TcpListener::bind(config.listen).await?;
-            let road = std::sync::Arc::new(road::EtRoadAdmin::new(&config.road));
-            let app = state::AppState::new(config, road).await?;
-            tasks::start(app.clone());
-            axum::serve(listener, http::router(app)).await?;
+            let road = std::sync::Arc::new(EtRoadAdmin::new(&config.road));
+            hive_server::serve(listener, config, road).await?;
         }
         Command::Init {
             data_dir,
@@ -82,16 +47,10 @@ async fn run() -> Result<()> {
             Config::init(data_dir, public_url, PublicKey::parse(&root_pubkey)?).await?;
         }
         Command::Backup { config, out } => {
-            Db::open(Config::load(&config)?.path(), false)
-                .await?
-                .run(move |db| backup::backup(db, &out))
-                .await?;
+            hive_server::backup(Config::load(&config)?, out).await?;
         }
         Command::Check { config } => {
-            Db::open(Config::load(&config)?.path(), false)
-                .await?
-                .run(audit::check)
-                .await?;
+            hive_server::check(Config::load(&config)?).await?;
         }
     }
     Ok(())
