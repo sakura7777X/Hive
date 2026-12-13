@@ -23,6 +23,7 @@ use hive_proto::{
 };
 use rusqlite::params;
 use std::{sync::Arc, time::Duration};
+use time::OffsetDateTime;
 use tokio::sync::oneshot;
 
 pub struct Answer {
@@ -35,6 +36,7 @@ pub struct Waiting {
     nonce: Nonce,
     expires: i64,
     download: bool,
+    upload: Option<String>,
     tx: oneshot::Sender<Answer>,
 }
 const TRANSIENT: u64 = 1 << 63;
@@ -70,12 +72,20 @@ fn remember(ctx: &mut Ctx, id: u64, body: String, expires: i64) {
         s.uploads.lock().unwrap().insert(id, body);
         let uploads = Arc::downgrade(&s.uploads);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs((expires + 1 - now()).max(0) as u64)).await;
+            tokio::time::sleep(remaining(expires)).await;
             if let Some(map) = uploads.upgrade() {
                 map.lock().unwrap().remove(&id);
             }
         });
     });
+}
+
+fn remaining(expires: i64) -> Duration {
+    // The protocol accepts a letter through the last second (expires_at >= now).
+    let end = OffsetDateTime::from_unix_timestamp(expires + 1).expect("bounded envelope time");
+    (end - OffsetDateTime::now_utc())
+        .try_into()
+        .unwrap_or_default()
 }
 
 pub fn open(ctx: &Ctx, b: &BadgeBody, letter: &Letter) -> Result<OpenedLetter> {
@@ -302,7 +312,12 @@ pub fn prepare(app: &App, frame: &mut ServerFrame) -> Result<bool> {
         return Ok(false);
     }
     if *relay_id >= TRANSIENT {
-        return Ok(app.waiting.lock().unwrap().contains_key(relay_id));
+        let mut map = app.waiting.lock().unwrap();
+        let Some(waiter) = map.get_mut(relay_id) else {
+            return Ok(false);
+        };
+        *body_b64 = waiter.upload.take();
+        return Ok(true);
     }
     if e.action == Action::FilesPut {
         *body_b64 = app.uploads.lock().unwrap().get(relay_id).cloned();
@@ -419,6 +434,7 @@ pub async fn browser(
     transfer: Transfer,
 ) -> Result<BrowserResult> {
     let wait = Duration::from_millis(submit.wait_ms.min(30000));
+    let expires = submit.letter.envelope.decode_unverified()?.expires_at;
     let relay_id = new_serial() | TRANSIENT;
     let _guard = Guard(app.clone(), relay_id);
     let (tx, rx) = oneshot::channel();
@@ -473,16 +489,22 @@ pub async fn browser(
                 nonce: e.id.clone(),
                 expires: e.expires_at,
                 download,
+                upload: data,
                 tx,
             };
-            ctx.app.waiting.lock().unwrap().insert(relay_id, w);
             ctx.after(move |s| {
+                let mut waiting = s.waiting.lock().unwrap();
+                if w.tx.is_closed() {
+                    return;
+                }
+                waiting.insert(relay_id, w);
+                drop(waiting);
                 if !s.send(
                     &id,
                     ServerFrame::Deliver {
                         relay_id,
                         letter,
-                        body_b64: data,
+                        body_b64: None,
                     },
                 ) {
                     s.waiting.lock().unwrap().remove(&relay_id);
@@ -495,7 +517,7 @@ pub async fn browser(
         return Ok(BrowserResult::Desk(reply));
     }
     Ok(BrowserResult::Device(
-        tokio::time::timeout(wait, rx)
+        tokio::time::timeout(wait.min(remaining(expires)), rx)
             .await
             .context(Fault(ErrorCode::Timeout))?
             .context(Fault(ErrorCode::Unavailable))?,

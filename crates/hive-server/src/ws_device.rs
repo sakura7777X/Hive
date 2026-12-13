@@ -41,8 +41,23 @@ pub async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
 }
 async fn write(socket: &mut WebSocket, frame: S) -> Result<()> {
     let text = serde_json::to_string(&frame)?;
-    socket.send(Message::Text(text.into())).await?;
+    timeout(
+        Duration::from_secs(10),
+        socket.send(Message::Text(text.into())),
+    )
+    .await??;
     Ok(())
+}
+
+fn parse(text: &str) -> Option<D> {
+    let frame = serde_json::from_str(text).ok()?;
+    let bytes = match &frame {
+        D::Send { body_b64, .. } | D::Reply { body_b64, .. } => {
+            body_b64.as_ref().map_or(0, String::len)
+        }
+        _ => 0,
+    };
+    (text.len() <= JSON_LIMIT + bytes).then_some(frame)
 }
 async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<BadgeBody> {
     let nonce = random_secret_b64();
@@ -133,54 +148,47 @@ async fn run(app: App, mut socket: WebSocket) -> Result<()> {
     tokio::pin!(silence);
     let mut events = stream::pending().boxed();
     loop {
-        tokio::select! {
-            _=&mut silence=>break,
-            event=events.next()=>{
-                let Some(event) = event else { break };
+        let packet = tokio::select! {
+            _ = &mut silence => break,
+            event = events.next() => event.map(|event| S::UiEvent { event }),
+            _ = ping.tick() => Some(S::Ping { at: now() }),
+            packet = rx.recv() => packet,
+            frame = socket.recv() => {
+                let Some(Ok(msg)) = frame else { break };
                 let Some(tx) = weak.upgrade() else { break };
-                if app.current(id,&tx).is_err() { break }
-                if !matches!(timeout(Duration::from_secs(10),write(&mut socket,S::UiEvent{event})).await,Ok(Ok(()))){break}
-            }
-            _=ping.tick()=>{
-                let Some(tx)=weak.upgrade() else{break};
-                if app.current(id,&tx).is_err() || tx.try_send(S::Ping{at:now()}).is_err(){break}
-            }
-            packet=rx.recv()=>{
-                let Some(mut packet)=packet else{break};
-                let Some(tx)=weak.upgrade() else{break};
-                if app.current(id,&tx).is_err(){break}
-                if !mailbox::prepare(&app, &mut packet)? {continue}
-                if !matches!(timeout(Duration::from_secs(10),write(&mut socket,packet)).await,Ok(Ok(()))){break}
-            }
-            frame=socket.recv()=>{
-                let Some(Ok(msg))=frame else{break};
-                let Some(tx)=weak.upgrade() else{break};
-                silence.as_mut().reset(Instant::now()+Duration::from_secs(60));
-                if app.current(id,&tx).is_err(){break}
-                let result=match msg{
-                    Message::Close(_)=>break,
-                    Message::Text(text)=>{
-                        let Ok(f)=serde_json::from_str(&text) else{break};
-                        let bytes = match &f {
-                            D::Send { body_b64, .. } | D::Reply { body_b64, .. } => body_b64.as_ref().map_or(0, String::len),
-                            _ => 0,
-                        };
-                        if text.len() > JSON_LIMIT + bytes { break }
-                        drop(text);
-                        if let D::UiSubscribe { on } = f {
-                            events = if on { sse::feed(app.clone(), Reader::Device(id.clone())) } else { stream::pending().boxed() };
-                            continue;
-                        }
-                        dispatch(&app,&b,&tx,f).await
-                    }
-                    Message::Ping(_)|Message::Pong(_)=>continue,
-                    _=>break
+                if app.current(id, &tx).is_err() { break }
+                silence.as_mut().reset(Instant::now() + Duration::from_secs(60));
+                let frame = match msg {
+                    Message::Text(text) => parse(&text),
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    _ => break,
                 };
-                if let Err(err)=result{
-                    let body=Fault::from(err).body();
-                    if tx.try_send(S::Error{code:body.code,message:body.message}).is_err(){break}
+                let Some(frame) = frame else { break };
+                if let D::UiSubscribe { on } = frame {
+                    events = if on {
+                        sse::feed(app.clone(), Reader::Device(id.clone()))
+                    } else {
+                        stream::pending().boxed()
+                    };
+                    continue;
                 }
+                let Err(err) = dispatch(&app, &b, &tx, frame).await else { continue };
+                let body = Fault::from(err).body();
+                Some(S::Error { code: body.code, message: body.message })
             }
+        };
+        let Some(mut packet) = packet else { break };
+        let Some(tx) = weak.upgrade() else { break };
+        if app.current(id, &tx).is_err() {
+            break;
+        }
+        match mailbox::prepare(&app, &mut packet) {
+            Ok(true) => (),
+            Ok(false) => continue,
+            Err(_) => break,
+        }
+        if write(&mut socket, packet).await.is_err() {
+            break;
         }
     }
     let Some(tx) = weak.upgrade() else {
