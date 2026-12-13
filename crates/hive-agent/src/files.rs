@@ -74,6 +74,7 @@ pub struct Shelves {
     store: Store,
     hash: RandomState,
     paths_in_use: [Mutex<()>; 64],
+    quota_writers: [Mutex<()>; 64],
 }
 
 /// (owner, sha256, expires_at) from the ownership table.
@@ -153,6 +154,7 @@ impl Shelves {
             store,
             hash: RandomState::new(),
             paths_in_use: std::array::from_fn(|_| Mutex::new(())),
+            quota_writers: std::array::from_fn(|_| Mutex::new(())),
         }
     }
 
@@ -336,6 +338,33 @@ impl Shelves {
         Ok((f, meta.len()))
     }
 
+    fn check_quota(
+        &self,
+        spec: &FolderSpec,
+        owner: &DeviceId,
+        dest: &str,
+        size: u64,
+    ) -> Result<(), FileError> {
+        let Some(limit) = spec.quota else {
+            return Ok(());
+        };
+        let (used, replaced): (i64, i64) = self.store.with(|c| {
+            c.query_row(
+                "SELECT COALESCE(SUM(size),0), COALESCE(SUM(size) FILTER (WHERE rel_path=?3),0)
+                 FROM files WHERE folder=?1 AND owner=?2",
+                params![spec.key, owner.as_str(), dest],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })?;
+        if ((used - replaced) as u64).saturating_add(size) > limit {
+            return Err(FileError::Quota {
+                used: used as u64,
+                limit,
+            });
+        }
+        Ok(())
+    }
+
     /// Receive a file. Never overwrites a file owned by someone else; overwrites the
     /// uploader's own file of the same name.
     #[allow(clippy::too_many_arguments)]
@@ -353,12 +382,6 @@ impl Shelves {
         let (_, clean) = self.resolve(spec, rel)?;
         if clean.is_empty() && spec.key != "path" {
             return Err(FileError::InvalidPath("missing file name".into()));
-        }
-        if let Some(limit) = spec.quota {
-            let used = self.usage(&spec.key, owner);
-            if used.saturating_add(size) > limit {
-                return Err(FileError::Quota { used, limit });
-            }
         }
         // Pick the final name.
         let mut final_rel = clean.clone();
@@ -384,6 +407,7 @@ impl Shelves {
             }
         }
         let (abs, _) = self.resolve(spec, &final_rel)?;
+        self.check_quota(spec, owner, &final_rel, size)?;
         if let Some(parent) = abs.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -429,7 +453,27 @@ impl Shelves {
             }
         };
         let _guard = self.path_lock(&abs).lock().unwrap();
-        std::fs::rename(&tmp, &abs)?;
+        // Another upload may have finished while we streamed. Serialize final quota
+        // checks for the same sender across paths until the ownership upsert.
+        let _quota = spec.quota.map(|_| {
+            let index = self.hash.hash_one(owner) as usize % self.quota_writers.len();
+            self.quota_writers[index].lock().unwrap()
+        });
+        let publish = || -> Result<(), FileError> {
+            if spec.key != "path" {
+                match self.owner_of(&spec.key, &final_rel)? {
+                    Some((o, _, _)) if o == owner.as_str() => {}
+                    None if !abs.try_exists()? => {}
+                    _ => return Err(FileError::NotOwner),
+                }
+            }
+            self.check_quota(spec, owner, &final_rel, size)?;
+            Ok(std::fs::rename(&tmp, &abs)?)
+        };
+        if let Err(e) = publish() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         if mark_from_network {
             mark_from_internet(&abs);
         }
@@ -725,6 +769,45 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn replacement_quota_counts_only_final_sender_bytes() {
+        let (_d, s) = shelves();
+        let mut spec = s.folder(&Folder::Public, Role::B).unwrap();
+        spec.quota = Some(10);
+        let alice = DeviceId::parse("alice-01").unwrap();
+        let bob = DeviceId::parse("bob-01").unwrap();
+        let put = async |who: &DeviceId, name: &str, size: usize| {
+            let bytes = vec![0; size];
+            s.put(
+                &spec,
+                name,
+                size as u64,
+                &sha(&bytes),
+                who,
+                &bytes[..],
+                false,
+                1,
+            )
+            .await
+        };
+        put(&alice, "daily", 10).await.unwrap();
+        put(&bob, "other", 3).await.unwrap();
+        assert!(matches!(
+            put(&bob, "daily", 8).await,
+            Err(FileError::Quota { .. })
+        ));
+        for size in [7, 7, 4, 7] {
+            assert_eq!(put(&bob, "daily", size).await.unwrap().path, "daily (2)");
+            assert_eq!(s.usage(&spec.key, &bob), 3 + size as u64);
+        }
+        assert!(matches!(
+            put(&bob, "daily", 8).await,
+            Err(FileError::Quota { .. })
+        ));
+        assert_eq!(s.usage(&spec.key, &bob), 10);
+        assert_eq!(put(&alice, "daily", 9).await.unwrap().path, "daily");
     }
 
     #[tokio::test]
