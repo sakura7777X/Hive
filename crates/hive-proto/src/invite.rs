@@ -161,6 +161,8 @@ pub struct CInviteCode {
 }
 
 /// A browser invitation registered by an A (`web.invite` letter to the front desk).
+/// Its `id` is derived from the 64-character key (`hive_crypto::proofs::web_invite_id`) so
+/// the browser can compute it without asking anyone.
 ///
 /// The 64-character key never reaches the front desk. The browser sends
 /// `login_token = SHA-256("hive/web-login/v1" ‖ 0 ‖ key64)`; the desk stores only

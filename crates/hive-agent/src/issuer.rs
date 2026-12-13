@@ -186,7 +186,8 @@ pub async fn create_web_invite(
     let token = hive_crypto::proofs::web_login_token(&key64);
     let invite = WebInvite {
         v: hive_proto::PROTO_VERSION,
-        id: hive_crypto::new_nonce(),
+        // Derived from the key so the browser can compute it for its proof.
+        id: hive_crypto::proofs::web_invite_id(&key64),
         device_id: hive_crypto::rand::device_id_from_hint(&format!("web {name}")),
         name: name.to_string(),
         login_hash: hive_crypto::proofs::web_login_hash(&token),

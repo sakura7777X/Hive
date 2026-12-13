@@ -81,6 +81,20 @@ pub fn web_login_hash(login_token_hex: &str) -> String {
     sha256_hex(login_token_hex.trim().to_ascii_lowercase().as_bytes())
 }
 
+/// The id of a web invite is derived from its 64-character key, so a browser that only
+/// knows the key can compute the id its proof must cover:
+/// `Nonce(first 16 bytes of SHA-256("hive/web-invite-id/v1" ‖ 0 ‖ key64))`.
+/// The id reveals nothing about the key.
+pub fn web_invite_id(key64: &str) -> Nonce {
+    use sha2::Digest;
+    let mut input = b"hive/web-invite-id/v1\0".to_vec();
+    input.extend_from_slice(key64.trim().as_bytes());
+    let d = Sha256::digest(&input);
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&d[..16]);
+    Nonce::from_bytes(b)
+}
+
 /// Browser proof for its issuing A (the desk cannot compute this: it never sees key64).
 pub fn web_proof(key64: &str, invite_id: &Nonce, pubkey: &PublicKey) -> String {
     hmac_b64(
@@ -141,5 +155,8 @@ mod tests {
         assert!(check_web_proof(&key, &id, &pk, &proof));
         // knowing only the token (what the desk sees) does not help
         assert!(!check_web_proof(&token, &id, &pk, &proof));
+        // the invite id is derivable from the key alone, and stable
+        assert_eq!(web_invite_id(&key), web_invite_id(&format!(" {} ", key.as_str())));
+        assert_ne!(web_invite_id(&key), web_invite_id(&new_web_key64()));
     }
 }
