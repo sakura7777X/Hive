@@ -4,6 +4,7 @@ mod exec;
 mod files;
 mod mcp;
 mod output;
+mod root;
 
 use std::path::{Path, PathBuf};
 
@@ -46,6 +47,9 @@ enum Entry {
     Agent(Command),
     /// 通过标准输入输出提供 MCP 工具
     Mcp,
+    /// 仅供本人在离线终端使用的房产证工具
+    #[command(subcommand)]
+    Root(root::Root),
 }
 
 #[derive(Subcommand)]
@@ -344,6 +348,10 @@ impl Command {
 }
 
 async fn run(cli: Cli) -> Result<i32> {
+    if let Entry::Root(root) = cli.command {
+        root.run(cli.json)?;
+        return Ok(0);
+    }
     let api = Api::new(&cli.api, cli.token_file)?;
     let Entry::Agent(command) = cli.command else {
         mcp::serve(api).await?;
