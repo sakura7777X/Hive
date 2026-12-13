@@ -2,6 +2,7 @@ mod access;
 mod api;
 mod exec;
 mod files;
+mod mcp;
 mod output;
 
 use std::path::{Path, PathBuf};
@@ -36,7 +37,15 @@ struct Cli {
     #[arg(long, global = true)]
     token_file: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Entry,
+}
+
+#[derive(Subcommand)]
+enum Entry {
+    #[command(flatten)]
+    Agent(Command),
+    /// 通过标准输入输出提供 MCP 工具
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -336,9 +345,13 @@ impl Command {
 
 async fn run(cli: Cli) -> Result<i32> {
     let api = Api::new(&cli.api, cli.token_file)?;
-    let value = cli.command.run(&api, !cli.json).await?;
-    output::show(&cli.command, &value, cli.json)?;
-    if matches!(cli.command, Command::Exec(_)) {
+    let Entry::Agent(command) = cli.command else {
+        mcp::serve(api).await?;
+        return Ok(0);
+    };
+    let value = command.run(&api, !cli.json).await?;
+    output::show(&command, &value, cli.json)?;
+    if matches!(command, Command::Exec(_)) {
         return Ok(value["exit_code"].as_i64().unwrap_or(1) as i32);
     }
     Ok(0)

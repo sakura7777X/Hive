@@ -261,7 +261,7 @@ impl Deny {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cli, Command};
+    use crate::{Cli, Command, Entry};
     use clap::Parser;
 
     #[test]
@@ -277,14 +277,14 @@ mod tests {
     #[test]
     fn grants_are_timed_unless_explicit() {
         let args = ["hive", "allow", "b02", "--read", "--public"];
-        let Command::Allow(a) = Cli::parse_from(args).command else {
+        let Entry::Agent(Command::Allow(a)) = Cli::parse_from(args).command else {
             panic!()
         };
         assert_eq!(
             a.params().unwrap(),
             json!({"grantee":"b02","scopes":["files.read","files.public"],"ttl_secs":3600})
         );
-        let Command::Allow(a) =
+        let Entry::Agent(Command::Allow(a)) =
             Cli::parse_from(args.into_iter().chain(["--until-revoked"])).command
         else {
             panic!()

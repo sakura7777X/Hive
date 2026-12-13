@@ -9,12 +9,21 @@ use tokio::io::AsyncWriteExt;
 
 use crate::api::{Api, json_response, segment, send};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(try_from = "String")]
 pub struct Remote {
     dev: String,
     folder: String,
     c: String,
     path: String,
+}
+
+impl TryFrom<String> for Remote {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        value.parse()
+    }
 }
 
 impl FromStr for Remote {
