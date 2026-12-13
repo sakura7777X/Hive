@@ -26,6 +26,7 @@ pub mod files;
 pub mod grants;
 pub mod heartbeat;
 pub mod identity;
+mod idle;
 #[cfg(feature = "manage")]
 pub mod issuer;
 #[cfg(test)]

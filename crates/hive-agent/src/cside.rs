@@ -53,7 +53,7 @@ pub async fn run(agent: Arc<Agent>) {
     let mut tick = tokio::time::interval(Duration::from_secs(hive_proto::limits::HEARTBEAT_SECS));
     loop {
         tick.tick().await;
-        let metrics = tokio::task::block_in_place(|| sampler.sample());
+        let metrics = tokio::task::block_in_place(|| sampler.sample_for(&agent));
         let Some((link, req)) = request(&agent, metrics).await else {
             continue;
         };

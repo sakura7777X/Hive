@@ -428,8 +428,11 @@ pub(crate) async fn http_update(
     }) else {
         return bad(StatusCode::FORBIDDEN, "not my client");
     };
+    let busy = agent.busy.transfer().await;
     match crate::update::for_client(&agent, c.device_id(), &req.sha256).await {
-        Ok(bytes) => bytes.into_response(),
+        Ok(bytes) => busy
+            .until_sent(axum::body::Body::from(bytes))
+            .into_response(),
         Err(_) => bad(StatusCode::BAD_GATEWAY, "update unavailable"),
     }
 }

@@ -15,6 +15,19 @@ pub struct Sampler {
 }
 
 impl Sampler {
+    pub(crate) fn sample_for(&mut self, agent: &crate::agent::Agent) -> Metrics {
+        let metrics = self.sample();
+        let cpu = self
+            .sys
+            .as_ref()
+            .filter(|s| !s.cpus().is_empty())
+            .map(|_| metrics.cpu_pct);
+        if let Ok(mut calm) = agent.calm.lock() {
+            calm.record(Instant::now(), cpu);
+        }
+        metrics
+    }
+
     pub fn new(disk_path: &Path) -> Self {
         let mut s = Self {
             sys: System::new().ok(),

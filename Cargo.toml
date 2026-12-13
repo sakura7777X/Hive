@@ -80,6 +80,7 @@ rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 sysinfo = "0.40"
 libc = "0.2"
 windows-service = "0.8"
+windows-sys = { version = "0.61", features = ["Win32_System_RemoteDesktop", "Win32_System_SystemInformation"] }
 
 # --- tooling ---
 rmcp = { version = "3", features = ["server", "transport-io", "macros"] }

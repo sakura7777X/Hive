@@ -14,7 +14,7 @@ use hive_proto::policy::{Capability, files_capability};
 use hive_proto::ui::FileListing;
 use sha2::{Digest, Sha256};
 
-use crate::agent::Agent;
+use crate::agent::{Agent, BusyGuard};
 use crate::desk::DeskAnswer;
 use crate::outgoing::{self, Target, build, grant_for, into_result};
 
@@ -137,6 +137,18 @@ pub async fn put(
     path: String,
     data: Vec<u8>,
 ) -> anyhow::Result<PutResult> {
+    let busy = agent.busy.transfer().await;
+    put_during(agent, to, folder, path, data, &busy).await
+}
+
+pub(crate) async fn put_during(
+    agent: &Arc<Agent>,
+    to: &DeviceId,
+    folder: Folder,
+    path: String,
+    data: Vec<u8>,
+    _busy: &BusyGuard,
+) -> anyhow::Result<PutResult> {
     let me = my_id(agent)?;
     let sha = hex::encode(Sha256::digest(&data));
     if to == &me {
@@ -223,6 +235,17 @@ pub async fn get(
     folder: Folder,
     path: String,
 ) -> anyhow::Result<Vec<u8>> {
+    let busy = agent.busy.transfer().await;
+    get_during(agent, to, folder, path, &busy).await
+}
+
+pub(crate) async fn get_during(
+    agent: &Arc<Agent>,
+    to: &DeviceId,
+    folder: Folder,
+    path: String,
+    _busy: &BusyGuard,
+) -> anyhow::Result<Vec<u8>> {
     let me = my_id(agent)?;
     if to == &me {
         let role = agent.me()?.1.role;
@@ -287,6 +310,7 @@ pub async fn exec(
     params: ExecParams,
     mut on_event: impl FnMut(ExecEvent) + Send,
 ) -> anyhow::Result<ExecResult> {
+    let _busy = agent.busy.exec().await;
     let t = outgoing::target(agent, to)?;
     let grant = grant_for(agent, to, Capability::Exec);
     let ttl = params

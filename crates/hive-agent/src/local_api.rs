@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -463,7 +463,8 @@ async fn file_get(
     Query(q): Query<FileQ>,
 ) -> ApiResult<Response> {
     let to = resolve_id(&agent, &id)?;
-    let data = crate::ops::get(&agent, &to, folder_of(&q)?, q.path.clone()).await?;
+    let busy = agent.busy.transfer().await;
+    let data = crate::ops::get_during(&agent, &to, folder_of(&q)?, q.path.clone(), &busy).await?;
     let name = q.path.rsplit('/').next().unwrap_or("file").replace('"', "");
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -471,7 +472,7 @@ async fn file_get(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{name}\""),
         )
-        .body(Body::from(data))
+        .body(busy.until_sent(Body::from(data)))
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
@@ -479,13 +480,25 @@ async fn file_put(
     State(agent): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<FileQ>,
-    body: Bytes,
+    req: Request,
 ) -> ApiResult<Response> {
     let to = resolve_id(&agent, &id)?;
-    Ok(
-        Json(crate::ops::put(&agent, &to, folder_of(&q)?, q.path.clone(), body.to_vec()).await?)
-            .into_response(),
+    let busy = agent.busy.transfer().await;
+    let body = Bytes::from_request(req, &agent)
+        .await
+        .map_err(|e| ApiError(e.status(), "upload failed".into()))?;
+    Ok(Json(
+        crate::ops::put_during(
+            &agent,
+            &to,
+            folder_of(&q)?,
+            q.path.clone(),
+            body.to_vec(),
+            &busy,
+        )
+        .await?,
     )
+    .into_response())
 }
 
 async fn file_delete(

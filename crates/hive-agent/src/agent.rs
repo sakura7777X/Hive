@@ -31,9 +31,10 @@ pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Work in progress (for heartbeats and idle detection).
 #[derive(Default)]
 pub struct BusyCounters {
-    pub transfers: AtomicU32,
-    pub execs: AtomicU32,
+    transfers: Arc<AtomicU32>,
+    execs: Arc<AtomicU32>,
     pub shells: AtomicU32,
+    gate: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl BusyCounters {
@@ -42,24 +43,52 @@ impl BusyCounters {
             transfers: self.transfers.load(Ordering::Relaxed),
             execs: self.execs.load(Ordering::Relaxed),
             shells: self.shells.load(Ordering::Relaxed),
-            user_idle_secs: None,
+            user_idle_secs: crate::idle::user_idle_secs(),
         }
+    }
+
+    pub(crate) async fn transfer(&self) -> BusyGuard {
+        self.start(&self.transfers).await
+    }
+
+    pub(crate) async fn exec(&self) -> BusyGuard {
+        self.start(&self.execs).await
+    }
+
+    async fn start(&self, counter: &Arc<AtomicU32>) -> BusyGuard {
+        let permit = self.gate.clone().read_owned().await;
+        counter.fetch_add(1, Ordering::Relaxed);
+        BusyGuard {
+            counter: counter.clone(),
+            _permit: permit,
+        }
+    }
+
+    pub(crate) fn reserve(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        let permit = self.gate.try_write().ok()?;
+        (self.shells.load(Ordering::Relaxed) == 0).then_some(permit)
     }
 }
 
 /// RAII guard for one busy unit.
-pub struct BusyGuard<'a>(&'a AtomicU32);
+pub(crate) struct BusyGuard {
+    counter: Arc<AtomicU32>,
+    _permit: tokio::sync::OwnedRwLockReadGuard<()>,
+}
 
-impl<'a> BusyGuard<'a> {
-    pub fn new(c: &'a AtomicU32) -> Self {
-        c.fetch_add(1, Ordering::Relaxed);
-        Self(c)
+impl BusyGuard {
+    pub(crate) fn until_sent(self, body: axum::body::Body) -> axum::body::Body {
+        use futures::StreamExt;
+        axum::body::Body::from_stream(body.into_data_stream().map(move |chunk| {
+            let _hold = &self;
+            chunk
+        }))
     }
 }
 
-impl Drop for BusyGuard<'_> {
+impl Drop for BusyGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.counter.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -76,6 +105,7 @@ pub struct Agent {
     pub revocations: RwLock<RevocationSet>,
     pub replay: Mutex<ReplayCache>,
     pub busy: BusyCounters,
+    pub(crate) calm: Mutex<crate::idle::Calm>,
     pub execs: Mutex<HashMap<String, (DeviceId, CancellationToken)>>,
     pub ui_events: broadcast::Sender<UiEvent>,
     pub notifications: Mutex<VecDeque<Notification>>,
@@ -134,6 +164,7 @@ impl Agent {
             revocations: RwLock::new(revocations),
             replay: Mutex::new(ReplayCache::new(100_000)),
             busy: BusyCounters::default(),
+            calm: Mutex::default(),
             execs: Mutex::new(HashMap::new()),
             ui_events,
             notifications: Mutex::new(VecDeque::new()),

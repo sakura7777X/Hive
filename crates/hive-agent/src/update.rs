@@ -265,21 +265,12 @@ pub async fn apply_request(
 /// Idle = nothing transferring/running and CPU calm (plan §13.2), checked every minute.
 pub(crate) async fn automatic(agent: Arc<Agent>) {
     loop {
-        let busy = agent.busy.snapshot();
-        let cpu = agent
-            .last_metrics
-            .lock()
-            .ok()
-            .and_then(|m| m.as_ref().map(|m| m.cpu_pct))
-            .unwrap_or(0.0);
         if agent.confirmed.load(Ordering::Acquire)
             && agent.identity().is_some_and(|i| i.role() != Some(Role::X))
             && available(&agent).is_some()
-            && busy.transfers == 0
-            && busy.execs == 0
-            && busy.shells == 0
-            && cpu < 30.0
-            && install_offered(&agent).await.is_err()
+            && crate::idle::eligible(&agent)
+            && agent.busy.reserve().is_some()
+            && install(&agent, true).await.is_err()
         {
             tracing::warn!("automatic update deferred");
         }
@@ -292,6 +283,10 @@ pub(crate) async fn automatic(agent: Arc<Agent>) {
 
 /// The owner clicked "update now" in the desktop app.
 pub async fn install_offered(agent: &Arc<Agent>) -> anyhow::Result<()> {
+    install(agent, false).await
+}
+
+async fn install(agent: &Arc<Agent>, automatic: bool) -> anyhow::Result<()> {
     let _flight = agent
         .installing
         .try_lock()
@@ -326,6 +321,11 @@ pub async fn install_offered(agent: &Arc<Agent>) -> anyhow::Result<()> {
     let bytes = verified_bytes(response, &art).await?;
     std::fs::write(&download, &bytes)?;
     let exe = std::env::current_exe()?;
+    let _reservation = agent
+        .busy
+        .reserve()
+        .ok_or_else(|| anyhow::anyhow!("device busy"))?;
+    anyhow::ensure!(!automatic || crate::idle::eligible(agent), "no longer idle");
     anyhow::ensure!(
         newer(&m.version) && agent.store.kv_get(OFFER)?.as_deref() == Some(&text),
         "offer changed"

@@ -499,7 +499,7 @@ pub async fn heartbeat_loop(agent: Arc<Agent>) {
         if !due && sig == last_sig {
             continue;
         }
-        let metrics = tokio::task::block_in_place(|| sampler.sample());
+        let metrics = tokio::task::block_in_place(|| sampler.sample_for(&agent));
         if let Some(hb) = agent.heartbeat_with(metrics, road) {
             agent.desk.send(DeviceFrame::Heartbeat { hb });
             last_sent = Some(tokio::time::Instant::now());
