@@ -134,7 +134,7 @@ impl Drop for Lab {
 }
 impl Lab {
     async fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
         let key = DeviceKey::generate();
         let b = badge("admin", Role::A, key.public(), Issuer::Root);

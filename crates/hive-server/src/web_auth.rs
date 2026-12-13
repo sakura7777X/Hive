@@ -7,7 +7,7 @@ use crate::{
     state::{App, Ctx},
 };
 use anyhow::{Context, Result, ensure};
-use argon2::Argon2;
+use argon2::{Algorithm, Argon2, Params, Version};
 use axum::{
     Json,
     extract::State,
@@ -54,8 +54,10 @@ fn banned(db: &Connection, subject: &str) -> Result<bool> {
     )?)
 }
 fn failed(ctx: &mut Ctx, address: &str, other: &str, max: u32) -> Result<()> {
+    // First-login and later-login failures have different thresholds. Bans are shared.
+    let counter = format!("{max}:{address}");
     let mut ban = false;
-    for subject in [address, other] {
+    for subject in [counter.as_str(), other] {
         if subject.is_empty() {
             continue;
         }
@@ -65,14 +67,17 @@ fn failed(ctx: &mut Ctx, address: &str, other: &str, max: u32) -> Result<()> {
             [subject],
             |r| r.get(0),
         )?;
-        ban |= count >= max && !banned(ctx.db, subject)?;
+        let identity = if subject == counter { address } else { other };
+        ban |= count >= max && !banned(ctx.db, identity)?;
     }
     ctx.audit(AuditKind::LoginFailed, None, None, "Login failed")?;
     if ban {
-        ctx.db.execute(
-            "UPDATE failures SET banned=1 WHERE subject IN (?,?)",
-            [address, other],
-        )?;
+        for subject in [address, other].into_iter().filter(|s| !s.is_empty()) {
+            ctx.db.execute(
+                "INSERT INTO failures VALUES(?,0,1) ON CONFLICT(subject) DO UPDATE SET banned=1",
+                [subject],
+            )?;
+        }
         if other.starts_with("key:") {
             for b in all::<Browser>(ctx.db, "browser")? {
                 if key_id(&b.key) == other {
@@ -96,8 +101,14 @@ pub fn unban(ctx: &mut Ctx, actor: Option<&DeviceId>, p: WebUnbanParams) -> Resu
     .into_iter()
     .flatten()
     {
-        ctx.db
-            .execute("DELETE FROM failures WHERE subject=?", [s])?;
+        ctx.db.execute(
+            "DELETE FROM failures WHERE subject IN (?,?,?)",
+            params![
+                s,
+                format!("{WEB_FIRST_LOGIN_MAX_FAILS}:{s}"),
+                format!("{WEB_LOGIN_MAX_FAILS}:{s}")
+            ],
+        )?;
     }
     ctx.audit(AuditKind::Unban, actor, None, "Login block lifted")
 }
@@ -110,7 +121,7 @@ async fn derive(app: &App, pin: String, salt: [u8; 16]) -> Api<[u8; 32]> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut out = [0; 32];
-        Argon2::default()
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::default())
             .hash_password_into(pin.as_bytes(), &salt, &mut out)
             .map_err(|_| Fault(ErrorCode::Internal))?;
         Ok(out)
@@ -169,8 +180,12 @@ fn create(ctx: &mut Ctx, b: &Browser, addr: &str) -> Result<Response> {
     let token = random_secret_b64();
     let hash = sha256_hex(token.as_bytes());
     ctx.db.execute(
-        "DELETE FROM failures WHERE banned=0 AND subject IN (?,?)",
-        params![addr, key_id(&b.key)],
+        "DELETE FROM failures WHERE banned=0 AND subject IN (?,?,?)",
+        params![
+            format!("{WEB_FIRST_LOGIN_MAX_FAILS}:{addr}"),
+            format!("{WEB_LOGIN_MAX_FAILS}:{addr}"),
+            key_id(&b.key)
+        ],
     )?;
     ctx.db.execute(
         "INSERT INTO sessions VALUES(?,?,?)",

@@ -32,6 +32,7 @@ coverage/
 *token*.txt
 id_ed25519*
 local-api.token
+hive-server.toml
 device.key
 enc.key
 
