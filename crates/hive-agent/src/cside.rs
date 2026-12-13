@@ -31,25 +31,32 @@ pub struct LineSyncResponse {
     pub manager_name: String,
 }
 
+pub(crate) async fn request(
+    agent: &Agent,
+    metrics: hive_proto::heartbeat::Metrics,
+) -> Option<(crate::identity::ManagerLink, LineSyncRequest)> {
+    let id = agent.identity()?;
+    let hb = agent.heartbeat(metrics).await?;
+    Some((
+        id.manager_link?,
+        LineSyncRequest {
+            hb: id.key.sign(&hb),
+            chain: id.chain?,
+        },
+    ))
+}
+
 pub async fn run(agent: Arc<Agent>) {
     let mut sampler = crate::heartbeat::Sampler::new(&agent.paths.shelves);
     let mut tick = tokio::time::interval(Duration::from_secs(hive_proto::limits::HEARTBEAT_SECS));
     loop {
         tick.tick().await;
-        let Some(id) = agent.identity() else { continue };
-        let (Some(link), Some(chain)) = (id.manager_link.clone(), id.chain.clone()) else {
-            continue;
-        };
         let metrics = tokio::task::block_in_place(|| sampler.sample());
-        let Some(hb) = agent.heartbeat(metrics).await else {
+        let Some((link, req)) = request(&agent, metrics).await else {
             continue;
         };
         let Some(pc) = agent.peers() else { continue };
         let Ok(ip) = link.b_ip.parse() else { continue };
-        let req = LineSyncRequest {
-            hb: id.key.sign(&hb),
-            chain,
-        };
         match pc
             .line_post::<_, LineSyncResponse>(ip, link.b_port, "/peer/v1/line/sync", &req)
             .await

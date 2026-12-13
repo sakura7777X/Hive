@@ -28,6 +28,8 @@ pub mod heartbeat;
 pub mod identity;
 #[cfg(feature = "manage")]
 pub mod issuer;
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(feature = "manage")]
 pub mod lines;
 pub mod local_api;
@@ -94,31 +96,35 @@ pub async fn run(agent: Arc<agent::Agent>) {
 }
 
 pub async fn run_service(agent: Arc<agent::Agent>, trial: Option<startup::Trial>) {
-    let role = agent.identity().and_then(|i| i.role());
     if let Some(id) = agent.identity() {
-        if role == Some(Role::C) {
+        if id.manager_link.is_some() {
             enroll::pin_manager(&agent);
         }
         agent.road.resume(id.device_id.as_str()).await; // plan §8.2: road first, desk later
     }
-    #[cfg(feature = "manage")]
-    if role == Some(Role::B) {
-        lines::refresh(&agent);
-    }
-
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(local_api_task(agent.clone()));
     tasks.spawn(startup::self_check(agent.clone(), trial));
     tasks.spawn(peer_api::keep_listening(agent.clone()));
     tasks.spawn(enroll::resume(agent.clone()));
-    if role == Some(Role::C) {
-        tasks.spawn(cside::run(agent.clone()));
-    } else {
-        tasks.spawn(desk::run(agent.clone()));
-        tasks.spawn(desk::heartbeat_loop(agent.clone()));
-    }
+    tasks.spawn(role_workers(agent.clone()));
     tasks.spawn(maintenance(agent.clone()));
     while tasks.join_next().await.is_some() {}
+}
+
+async fn role_workers(agent: Arc<agent::Agent>) {
+    // Enrollment can finish long after the service starts. Never default an unknown role to main.
+    let role = agent.wait_role().await;
+    if role == Role::C {
+        enroll::pin_manager(&agent);
+        cside::run(agent).await;
+    } else {
+        #[cfg(feature = "manage")]
+        if role == Role::B {
+            lines::refresh(&agent);
+        }
+        tokio::join!(desk::run(agent.clone()), desk::heartbeat_loop(agent));
+    }
 }
 
 async fn local_api_task(agent: Arc<agent::Agent>) {

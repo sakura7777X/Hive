@@ -108,21 +108,30 @@ fn main() -> anyhow::Result<()> {
                 Ok(())
             }
             Cmd::Enroll { code } => {
-                let agent = Agent::open(cfg)?;
                 println!("Joining…");
-                match hive_agent::enroll::enroll(&agent, &code).await? {
-                    hive_agent::enroll::EnrollOutcome::Done => println!("Done: this device is now a member."),
-                    hive_agent::enroll::EnrollOutcome::Pending => {
-                        println!("Request sent. It will be approved automatically when the issuing machine is online;");
-                        println!("the service keeps waiting in the background.")
+                let (outcome, live) = hive_agent::enroll::standalone(cfg, code).await?;
+                match outcome {
+                    hive_agent::enroll::EnrollOutcome::Done => {
+                        println!("Done: this device is now a member.")
                     }
+                    hive_agent::enroll::EnrollOutcome::Pending => {
+                        println!("Request sent. Waiting for the issuing machine.");
+                        if live {
+                            println!("The service keeps waiting in the background.");
+                        }
+                    }
+                }
+                if !live {
+                    println!("Provisioned offline. Start the service to continue.");
                 }
                 Ok(())
             }
             Cmd::AppointRequest { name } => {
                 let agent = Agent::open(cfg)?;
                 let code = hive_agent::enroll::appoint_request(&agent, &name)?;
-                println!("Give this code to the owner (they sign it with the root key):\n\n{code}\n");
+                println!(
+                    "Give this code to the owner (they sign it with the root key):\n\n{code}\n"
+                );
                 Ok(())
             }
             Cmd::Status => {

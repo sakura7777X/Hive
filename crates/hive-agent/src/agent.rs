@@ -88,6 +88,7 @@ pub struct Agent {
     /// Open dashboard event streams of the desktop app (drives `UiSubscribe`).
     pub ui_subscribers: AtomicUsize,
     identity: RwLock<Option<Identity>>,
+    identity_changed: tokio::sync::Notify,
     peers: RwLock<Option<PeerClient>>,
     settings: RwLock<LocalSettings>,
     next_note: AtomicU64,
@@ -140,6 +141,7 @@ impl Agent {
             local_token,
             ui_subscribers: AtomicUsize::new(0),
             identity: RwLock::new(None),
+            identity_changed: tokio::sync::Notify::new(),
             peers: RwLock::new(None),
             settings: RwLock::new(settings),
             next_note: AtomicU64::new(1),
@@ -155,6 +157,19 @@ impl Agent {
 
     pub fn identity(&self) -> Option<Identity> {
         self.identity.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) async fn wait_role(&self) -> hive_proto::Role {
+        loop {
+            if let Some(role) = self
+                .identity()
+                .filter(Identity::is_ready)
+                .and_then(|i| i.role())
+            {
+                return role;
+            }
+            self.identity_changed.notified().await;
+        }
     }
 
     /// Install a (new) identity: saves it, refreshes the peer client and folders.
@@ -179,6 +194,7 @@ impl Agent {
         }
         if let Ok(mut g) = self.identity.write() {
             *g = Some(id);
+            self.identity_changed.notify_one();
         }
     }
 
