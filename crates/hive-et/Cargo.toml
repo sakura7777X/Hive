@@ -1,0 +1,11 @@
+[package]
+name = "hive-et"
+description = "The road: generates EasyTier configs, supervises easytier-core, talks to easytier-cli. All EasyTier knowledge lives here."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hive-proto.workspace = true

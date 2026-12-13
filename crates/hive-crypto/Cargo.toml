@@ -1,0 +1,28 @@
+[package]
+name = "hive-crypto"
+description = "Keys, signing/verification of Signed<T>, badge chains, revocation checks, letters, root mnemonic, sealed files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hive-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+p256.workspace = true
+chacha20poly1305.workspace = true
+bip39.workspace = true
+zeroize.workspace = true
+subtle.workspace = true

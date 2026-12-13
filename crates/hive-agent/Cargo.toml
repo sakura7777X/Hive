@@ -1,0 +1,11 @@
+[package]
+name = "hive-agent"
+description = "The per-device housekeeper (管家): road, badges, files, exec, heartbeats, updates."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hive-proto.workspace = true

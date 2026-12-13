@@ -1,0 +1,11 @@
+[package]
+name = "hive-server"
+description = "The front desk (前台) on the VPS: roster, enrollment relay, heartbeats, dashboard, mailbox, web entry."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hive-proto.workspace = true

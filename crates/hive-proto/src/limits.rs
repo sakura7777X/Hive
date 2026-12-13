@@ -1,0 +1,73 @@
+//! Protocol constants. Change them here, nowhere else.
+
+/// Heartbeat interval (plan §8.2).
+pub const HEARTBEAT_SECS: u64 = 30;
+/// Agent checks the road every this many seconds (plan §7.3, §8.3).
+pub const ROAD_CHECK_SECS: u64 = 10;
+/// Light is green when a heartbeat arrived within this window.
+pub const GREEN_WITHIN_SECS: i64 = 90;
+/// Light turns red after this long without a heartbeat.
+pub const RED_AFTER_SECS: i64 = 180;
+
+/// Default lifetime of a letter (plan §5.4).
+pub const ENVELOPE_DEFAULT_TTL_SECS: i64 = 60;
+/// Longest lifetime a letter may claim (mailbox deliveries while the road is down).
+pub const ENVELOPE_MAX_TTL_SECS: i64 = 15 * 60;
+/// Tolerated clock difference between devices. Devices never set their clock from the
+/// front desk; they only report the skew (decision D-11).
+pub const MAX_CLOCK_SKEW_SECS: i64 = 90;
+/// Skew above which the dashboard warns.
+pub const WARN_CLOCK_SKEW_SECS: i64 = 30;
+
+/// Default lifetime of an access request waiting in an inbox.
+pub const REQUEST_DEFAULT_TTL_SECS: i64 = 24 * 3600;
+/// Approvals are valid for this long after signing.
+pub const APPROVAL_TTL_SECS: i64 = 10 * 60;
+
+/// Reconnect backoff to the front desk: 1, 2, 4 … up to this, plus jitter (plan §8.3).
+pub const RECONNECT_MAX_SECS: u64 = 60;
+
+/// Renew a badge when less than this remains (A's agent re-signs automatically).
+pub const BADGE_RENEW_BEFORE_SECS: i64 = 90 * 86_400;
+/// Renew a road credential when less than this remains.
+pub const CREDENTIAL_RENEW_BEFORE_SECS: i64 = 15 * 86_400;
+/// Default road credential lifetime.
+pub const CREDENTIAL_TTL_SECS: i64 = 30 * 86_400;
+
+/// Files relayed by the front desk when the road is down (sealed end-to-end).
+pub const RELAY_FILE_MAX: u64 = 50 * 1024 * 1024;
+/// Chunk size for transfers over the road.
+pub const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+/// Avatar size limit (bytes of the data URL).
+pub const AVATAR_MAX: usize = 96 * 1024;
+
+/// Default per-sender quota on someone else's public shelf (plan §10.5).
+pub const QUOTA_PUBLIC_PER_SENDER: u64 = 10 * 1024 * 1024 * 1024;
+/// Default quota for a C writing into its exclusive folder on B.
+pub const QUOTA_CLIENT_FOLDER: u64 = 2 * 1024 * 1024 * 1024;
+/// Default per-sender quota in the depot.
+pub const QUOTA_DEPOT_PER_SENDER: u64 = 50 * 1024 * 1024 * 1024;
+/// Depot auto-clean age.
+pub const DEPOT_RETENTION_SECS: i64 = 30 * 86_400;
+
+/// Exec defaults.
+pub const EXEC_DEFAULT_TIMEOUT_SECS: u64 = 600;
+pub const EXEC_OUTPUT_CAP: usize = 1024 * 1024;
+
+/// Fallback relay controller (plan §7.3, decision D-08).
+pub const FALLBACK_ON_AFTER_SECS: i64 = 60;
+pub const FALLBACK_OFF_PROBE_FIRST_SECS: i64 = 10 * 60;
+pub const FALLBACK_OFF_PROBE_MAX_SECS: i64 = 4 * 3600;
+
+/// Web entry (plan §15).
+pub const WEB_FIRST_LOGIN_MAX_FAILS: u32 = 3;
+pub const WEB_LOGIN_MAX_FAILS: u32 = 5;
+pub const WEB_SESSION_SECS: i64 = 12 * 3600;
+
+/// A-safety rate limit (plan §5.6): more revocations than this per hour wait for the owner.
+pub const A_REVOCATIONS_PER_HOUR: u32 = 3;
+
+/// Default peer API port of the agent on the road.
+pub const PEER_API_PORT: u16 = 7443;
+/// Default local API port of the agent (127.0.0.1 only).
+pub const LOCAL_API_PORT: u16 = 7480;

@@ -1,0 +1,15 @@
+[package]
+name = "hive-cli"
+description = "The `hive` command line (and `hive mcp`) for agents and humans."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hive"
+path = "src/main.rs"
+
+[dependencies]
+hive-proto.workspace = true

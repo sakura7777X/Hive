@@ -1,0 +1,44 @@
+# ---- build output ----
+/target/
+**/target/
+node_modules/
+dist/
+dist-ssr/
+*.tsbuildinfo
+.vite/
+coverage/
+
+# ---- local runtime data (never commit) ----
+/.hive-dev/
+/var/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+
+# ---- secrets: keys, tokens, certificates, env files ----
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.der
+*.secret
+*secret*.json
+*token*.txt
+id_ed25519*
+local-api.token
+device.key
+enc.key
+
+# ---- tooling ----
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
+*.swp
