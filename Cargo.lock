@@ -1091,6 +1091,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures",
+ "hive-agent",
  "hive-crypto",
  "hive-et",
  "hive-proto",

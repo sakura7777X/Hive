@@ -36,6 +36,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+hive-agent = { path = "../hive-agent" }
 p256.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
