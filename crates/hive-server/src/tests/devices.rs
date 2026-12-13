@@ -1,14 +1,119 @@
 use super::*;
 use crate::lights::capabilities;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use hive_crypto::{proofs::enroll_proof, rand::random_secret_b64};
 use hive_proto::{
     envelope::FallbackMode,
+    files::{Folder, PutParams},
     invite::{EnrollRequest, EnrollState, Invite},
+    limits::{DESK_FRAME_MAX, RELAY_BODY_MAX, RELAY_FILE_MAX, RELAY_SEALED_MAX},
     net::{NetKind, RelayData, RoadAuth},
     policy::Capability,
     revocation::Restore,
     ws::CLineReport,
 };
+
+#[test]
+fn sealed_file_at_plaintext_limit_fits_both_directions() {
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let a = Agent::admin(&root);
+    let b = a.child("worker", Role::B);
+    let data = vec![0; RELAY_FILE_MAX as usize];
+    let p = PutParams {
+        folder: Folder::Public,
+        path: "daily".into(),
+        size: RELAY_FILE_MAX,
+        sha256: hive_crypto::sha256_hex(&data),
+        upload_id: None,
+        offset: 0,
+    };
+    let letter = a.writer().letter(
+        Recipient::Device(b.id().clone()),
+        Action::FilesPut,
+        &p,
+        now(),
+        600,
+        None,
+        Some(p.sha256.clone()),
+    );
+    let nonce = letter.envelope.decode_unverified().unwrap().id;
+    let sealed =
+        hive_crypto::seal::seal(&b.b.enc_pubkey.unwrap(), &data, nonce.as_str().as_bytes());
+    drop(data);
+    let raw = serde_json::to_vec(&sealed).unwrap();
+    assert_eq!(raw.len(), RELAY_SEALED_MAX);
+    drop(sealed);
+    let body = STANDARD.encode(&raw);
+    drop(raw);
+    assert_eq!(body.len(), RELAY_BODY_MAX);
+    let limit = DESK_FRAME_MAX;
+    let send = D::Send {
+        client_ref: u64::MAX,
+        letter,
+        body_b64: Some(body),
+    };
+    assert!(serde_json::to_vec(&send).unwrap().len() <= limit);
+    let D::Send { body_b64, .. } = send else {
+        unreachable!()
+    };
+    let reply = a
+        .writer()
+        .reply(b.id(), &nonce, Ok(json!({"size":p.size})), now());
+    let reply = D::Reply {
+        relay_id: u64::MAX,
+        reply,
+        body_b64,
+    };
+    assert!(serde_json::to_vec(&reply).unwrap().len() <= limit);
+}
+
+#[tokio::test]
+async fn exec_reply_survives_expired_delivery_without_reviving_it() {
+    let (app, a, b) = Lab::offline().await;
+    let (a, b, nonce, signed) = app
+        .tx(move |ctx| {
+            let t = now();
+            let letter = a.writer().letter(
+                Recipient::Device(b.id().clone()),
+                Action::ExecRun,
+                &json!({"argv":["test"]}),
+                t,
+                120,
+                None,
+                None,
+            );
+            let nonce = letter.envelope.decode_unverified()?.id;
+            crate::mailbox::send(ctx, &a.b, 7, letter, None)?;
+            let relay_id = ctx.db.query_row("SELECT id FROM mail", [], |r| r.get(0))?;
+            assert_eq!(
+                ctx.db
+                    .execute("DELETE FROM mail WHERE expires<?", [t + 180])?,
+                1
+            );
+            let signed = b
+                .writer()
+                .reply(a.id(), &nonce, Ok(json!({"exit_code":0})), t + 180);
+            crate::mailbox::answer(ctx, &b.b, relay_id, Some(signed.clone()), None)?;
+            Ok((a, b, nonce, signed))
+        })
+        .await
+        .unwrap();
+    app.tx(move |ctx| {
+        let p = json!({"exec_id":nonce});
+        let fetch = |ctx: &mut crate::state::Ctx, sender: &Agent| -> anyhow::Result<Value> {
+            let letter = sender.letter(Recipient::Server, Action::ExecResult, &p);
+            let opened = crate::mailbox::open(ctx, &sender.b, &letter)?;
+            Ok(crate::server_letters::execute(ctx, opened)?.result)
+        };
+        assert!(fetch(ctx, &b).is_err());
+        assert!(fetch(ctx, &a)? == serde_json::to_value(signed)?);
+        ctx.app.completions.lock().unwrap().expire(now() + 301);
+        assert!(fetch(ctx, &a).is_err());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
 
 #[tokio::test]
 async fn first_hello_registers_root_appointed_admin() {

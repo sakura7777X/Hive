@@ -95,6 +95,8 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE clines ADD COLUMN pending_credential_id TEXT;
     ALTER TABLE clines ADD COLUMN c_revision INTEGER NOT NULL DEFAULT 1;
     UPDATE clines SET credential_expires = created_at + 2592000 WHERE credential_expires = 0;",
+    // 3 — depot files carry a generation so expiry never removes a fresh replacement (F-09)
+    "ALTER TABLE files ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Thread-safe handle to the database.

@@ -45,7 +45,9 @@ Then (device → desk):
   `letter.envelope.from == this device` (no forwarding of others' letters), then
   `send_ack { client_ref, relay_id }` and delivers (`deliver`) to the recipient now or when
   it connects, until the envelope expires. `request.submit` letters are additionally
-  stored in the inbox and copied to the owner's dashboard (D-05).
+  stored in the inbox and copied to the owner's dashboard (D-05). For a request,
+  `send_ack` means queued, not delivered or approved. The sender records the request ID
+  immediately; other operations still wait for an actual reply.
 - `reply { relay_id, reply }` / `ack { relay_id }` — route the reply back to the sender
   (`deliver_reply { client_ref, reply }` or to a waiting browser request).
 - `issue_badge`, `issue_web_badge`, `reject_enrollment`, `renew_badge` — issuers only (A).
@@ -64,7 +66,9 @@ Desk → device additionally: `assignments` (changed road config), `directory` (
 changes), `rollout`, `badge_renewed`, `notify`, `ping` every 25 s.
 
 Relayed file bytes ride in the optional `body_b64` field of `send` / `deliver` / `reply` /
-`deliver_reply` (≤ 50 MB). Device ↔ device bytes are sealed with `hive_crypto::seal`
+`deliver_reply` (up to 50 MiB plaintext). The device frame budget includes the serialized
+seal and a second base64 encoding; browser multipart uploads remain capped at 50 MiB raw.
+Device ↔ device bytes are sealed with `hive_crypto::seal`
 (the `files.put` letter's `body_sha256` is the hash of the plaintext).
 
 Desktop app reads: a device may send `ui_query { query_ref, path }` (read-only `/ui/v1/...`
@@ -82,6 +86,8 @@ Opened with `hive_crypto::open_letter(.., Me::Server, ..)`. Allowed senders per 
 
 | action | params | who |
 | --- | --- | --- |
+| `request.sync` | `{ "after": Nonce or null }` (optional cursor) | agent, own pending requests only |
+| `exec.result` | `{ "exec_id": Nonce }` (original `exec.run` letter ID) | original submitting agent only |
 | `meta.set` | `MetaSetParams` | X (agent or browser) for any device; A for any device |
 | `invite.register` | `InviteRegisterParams` | A (the invite's issuer must equal the sender) |
 | `web.invite` | `WebInviteParams` | A |
@@ -89,6 +95,22 @@ Opened with `hive_crypto::open_letter(.., Me::Server, ..)`. Allowed senders per 
 | `rollout.start` | `RolloutStartParams` | A (manifest must verify with the update key) |
 | `relay.fallback` | `RelayFallbackParams` | A or X |
 | `held.release` | `HeldReleaseParams` | X |
+
+After reconnect, `request.sync` returns up to 16 `{ signed: Signed<AccessRequest>, chain: BadgeChain }`
+records in ascending request ID order. Use a fresh signed letter for each page with the last
+ID as `after`, until an empty array. The request's own expiry applies. The target verifies
+the chain, revocations, policy, signature, sender, recipient and times before inserting
+each ID once. An inbox record cannot execute a command or grant access. The original
+submission envelope is never extended or dispatched after expiry.
+
+For relayed device commands the original envelope only authorizes **starting** the job.
+The desk keeps a separate reply route until its expiry plus the requested execution
+timeout (default 600 s) and 60 s for cleanup and delivery. It still sends `deliver_reply`.
+If that live wait ends without a reply, the caller uses fresh `exec.result` letters:
+`result` is null while pending or the target's `Signed<Reply>` on completion. The caller
+checks its signature, both device IDs and the original command ID. Unknown, unauthorized
+or expired IDs return an error. The desk keeps the latest 64 signed completions in memory
+for up to five minutes, not in backups. Restarting the desk clears this cache.
 
 The desk has no key, so it never signs answers. Over the WebSocket it answers a `send`
 whose letter is addressed to `"server"` with `desk_reply { client_ref, reply: DeskReply }`;

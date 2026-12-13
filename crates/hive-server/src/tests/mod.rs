@@ -47,6 +47,13 @@ struct Agent {
     chain: BadgeChain,
 }
 impl Agent {
+    fn admin(root: &RootKey) -> Self {
+        let key = DeviceKey::generate();
+        let b = badge("admin", Role::A, key.public(), Issuer::Root);
+        let chain = issue_badge(IssuerKey::Root(root), b.clone()).unwrap();
+        Self { key, b, chain }
+    }
+
     fn issue(&self, b: BadgeBody) -> BadgeChain {
         issue_badge(
             IssuerKey::Device {
@@ -131,13 +138,8 @@ impl Drop for Lab {
     }
 }
 impl Lab {
-    async fn new() -> Self {
+    async fn state(root: &RootKey, update: &DeviceKey, road: Arc<MockRoadAdmin>) -> App {
         let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-        let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
-        let key = DeviceKey::generate();
-        let b = badge("admin", Role::A, key.public(), Issuer::Root);
-        let chain = issue_badge(IssuerKey::Root(&root), b.clone()).unwrap();
-        let a = Agent { key, b, chain };
         Config::init(
             tmp.path().into(),
             "https://hive.example.com".parse().unwrap(),
@@ -146,11 +148,39 @@ impl Lab {
         .await
         .unwrap();
         let mut c = Config::load(&tmp.path().join("hive-server.toml")).unwrap();
-        let update = DeviceKey::generate();
         c.update_pubkey = Some(update.public());
-        let road = Arc::new(MockRoadAdmin::default());
-        let mut app = AppState::new(c, road.clone()).await.unwrap();
+        let mut app = AppState::new(c, road).await.unwrap();
         Arc::get_mut(&mut app).unwrap().test_dir = Some(tmp);
+        app
+    }
+
+    async fn offline() -> (App, Agent, Agent) {
+        let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+        let a = Agent::admin(&root);
+        let b = a.child("worker", Role::B);
+        let app = Self::state(
+            &root,
+            &DeviceKey::generate(),
+            Arc::new(MockRoadAdmin::default()),
+        )
+        .await;
+        app.tx(move |ctx| {
+            for d in [&a, &b] {
+                Device::register(ctx, d.b.clone(), d.chain.clone())?.save(ctx)?;
+            }
+            Ok((a, b))
+        })
+        .await
+        .map(|(a, b)| (app, a, b))
+        .unwrap()
+    }
+
+    async fn new() -> Self {
+        let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+        let a = Agent::admin(&root);
+        let update = DeviceKey::generate();
+        let road = Arc::new(MockRoadAdmin::default());
+        let app = Self::state(&root, &update, road.clone()).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/api/v1/device/ws", listener.local_addr().unwrap());
         let router = router(app.clone());

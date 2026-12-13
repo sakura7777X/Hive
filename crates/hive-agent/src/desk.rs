@@ -12,6 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use futures::{SinkExt, StreamExt};
 use hive_proto::envelope::{DeskReply, Letter, Reply};
 use hive_proto::ids::Platform;
+use hive_proto::limits::DESK_FRAME_MAX;
 use hive_proto::signed::Signed;
 use hive_proto::ws::{DeviceFrame, ServerFrame, ws_auth_message};
 use tokio::sync::{mpsc, oneshot};
@@ -31,6 +32,7 @@ pub enum DeskAnswer {
 
 enum Waiter {
     Letter(oneshot::Sender<DeskAnswer>),
+    Receipt(oneshot::Sender<()>),
     Ui(oneshot::Sender<(u16, serde_json::Value)>),
 }
 
@@ -72,6 +74,33 @@ impl DeskLink {
             Some(tx) => tx.try_send(f).is_ok(),
             None => false,
         }
+    }
+
+    /// A request is submitted once the desk commits it, not when the target wakes.
+    pub async fn queue_request(&self, letter: Letter) -> anyhow::Result<()> {
+        let tx = self
+            .sender()
+            .ok_or_else(|| anyhow::anyhow!("front desk unreachable"))?;
+        let client_ref = self.next_ref.fetch_add(1, Ordering::Relaxed);
+        let (receipt, rx) = oneshot::channel();
+        self.waiters
+            .lock()
+            .unwrap()
+            .insert(client_ref, Waiter::Receipt(receipt));
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            tx.send(DeviceFrame::Send {
+                client_ref,
+                letter,
+                body_b64: None,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("front desk unreachable"))?;
+            rx.await
+                .map_err(|_| anyhow::anyhow!("request not acknowledged"))
+        })
+        .await;
+        self.waiters.lock().unwrap().remove(&client_ref);
+        result.map_err(|_| anyhow::anyhow!("no receipt in time"))?
     }
 
     /// Send a letter via the desk and wait for the answer.
@@ -135,8 +164,20 @@ impl DeskLink {
     }
 
     fn resolve_letter(&self, r: u64, a: DeskAnswer) {
-        if let Some(Waiter::Letter(tx)) = self.waiters.lock().ok().and_then(|mut w| w.remove(&r)) {
+        let mut w = self.waiters.lock().unwrap();
+        if matches!(w.get(&r), Some(Waiter::Letter(_)))
+            && let Some(Waiter::Letter(tx)) = w.remove(&r)
+        {
             let _ = tx.send(a);
+        }
+    }
+
+    fn receipt(&self, r: u64) {
+        let mut w = self.waiters.lock().unwrap();
+        if matches!(w.get(&r), Some(Waiter::Receipt(_)))
+            && let Some(Waiter::Receipt(tx)) = w.remove(&r)
+        {
+            let _ = tx.send(());
         }
     }
 
@@ -201,10 +242,9 @@ async fn session(
     server: &str,
 ) -> anyhow::Result<()> {
     let url = ws_url(server);
-    // Relayed files ride as base64 inside JSON frames (≤ 50 MB raw ≈ 67 MB encoded).
     let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(96 << 20))
-        .max_frame_size(Some(96 << 20));
+        .max_message_size(Some(DESK_FRAME_MAX))
+        .max_frame_size(Some(DESK_FRAME_MAX));
     let (ws, _) = tokio::time::timeout(
         Duration::from_secs(20),
         tokio_tungstenite::connect_async_with_config(url.as_str(), Some(ws_config), true),
@@ -271,6 +311,12 @@ async fn session(
     // --- running session
     let (tx, mut rx) = mpsc::channel::<DeviceFrame>(256);
     agent.desk.set_tx(Some(tx.clone()));
+    let inbox_agent = agent.clone();
+    tokio::spawn(async move {
+        if crate::requests::sync_pending(&inbox_agent).await.is_err() {
+            tracing::debug!("pending request sync unavailable");
+        }
+    });
     if agent.ui_subscribers.load(Ordering::Relaxed) > 0 {
         let _ = tx.send(DeviceFrame::UiSubscribe { on: true }).await;
     }
@@ -442,7 +488,7 @@ async fn handle_frame(agent: Arc<Agent>, tx: mpsc::Sender<DeviceFrame>, frame: S
         ServerFrame::DeskReply { client_ref, reply } => agent
             .desk
             .resolve_letter(client_ref, DeskAnswer::Desk(reply)),
-        ServerFrame::SendAck { .. } => {}
+        ServerFrame::SendAck { client_ref, .. } => agent.desk.receipt(client_ref),
         ServerFrame::UiAnswer {
             query_ref,
             status,
@@ -556,6 +602,249 @@ fn reach_signature(road: &hive_proto::heartbeat::RoadStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hive_proto::envelope::Action;
+    use hive_proto::exec::{ExecEvent, ExecParams, ExecResult};
+    use hive_proto::grant::{AccessRequest, PendingRequest, RequestKind};
+
+    #[tokio::test(start_paused = true)]
+    async fn relayed_exec_recovers_signed_result_without_resubmission() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = crate::agent::test_pair(dir.path());
+        let target = b.identity().unwrap();
+        for seconds in [44, 60, 180, 1000] {
+            let (tx, mut rx) = mpsc::channel(8);
+            a.desk.set_tx(Some(tx));
+            let mut params: ExecParams =
+                serde_json::from_value(serde_json::json!({"argv":["test"]})).unwrap();
+            if seconds == 1000 {
+                params.timeout_secs = Some(1100);
+            }
+            let mut exits = 0;
+            let call = crate::ops::exec(&a, &target.device_id, params, |ev| {
+                if matches!(ev, ExecEvent::Exit { .. }) {
+                    exits += 1;
+                }
+            });
+            let desk = async {
+                let Some(DeviceFrame::Send {
+                    client_ref, letter, ..
+                }) = rx.recv().await
+                else {
+                    panic!()
+                };
+                let e = letter.envelope.decode_unverified().unwrap();
+                assert_eq!(e.action, Action::ExecRun);
+                assert!(e.expires_at - e.issued_at <= 900);
+                let result = ExecResult {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    duration_ms: seconds * 1000,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    truncated: false,
+                    stdout_bytes: 0,
+                    stderr_bytes: 0,
+                    output_sha256: hive_crypto::sha256_hex(&[]),
+                };
+                let reply = target.letters().unwrap().reply(
+                    &e.from,
+                    &e.id,
+                    Ok(serde_json::to_value(result).unwrap()),
+                    crate::now(),
+                );
+                let start = tokio::time::Instant::now();
+                if seconds == 44 {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    a.desk
+                        .resolve_letter(client_ref, DeskAnswer::Reply { reply, body: None });
+                    return;
+                }
+                loop {
+                    let Some(DeviceFrame::Send {
+                        client_ref, letter, ..
+                    }) = rx.recv().await
+                    else {
+                        panic!()
+                    };
+                    let q = hive_crypto::verify_by(
+                        &letter.envelope,
+                        &a.identity().unwrap().key.public(),
+                    )
+                    .unwrap();
+                    assert_eq!(serde_json::to_value(q.action).unwrap(), "exec.result");
+                    assert_ne!(q.id, e.id);
+                    assert_eq!(q.params["exec_id"], e.id.as_str());
+                    let done = start.elapsed().as_secs() >= seconds;
+                    a.desk.resolve_letter(
+                        client_ref,
+                        DeskAnswer::Desk(DeskReply {
+                            in_reply_to: q.id,
+                            ok: true,
+                            error: None,
+                            result: if done {
+                                serde_json::to_value(&reply).unwrap()
+                            } else {
+                                serde_json::Value::Null
+                            },
+                        }),
+                    );
+                    if done {
+                        break;
+                    }
+                }
+            };
+            let (_, result) = tokio::try_join!(
+                async {
+                    desk.await;
+                    Ok(())
+                },
+                call
+            )
+            .unwrap();
+            assert_eq!(result.duration_ms, seconds * 1000);
+            assert_eq!(exits, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_after_an_hour_imports_only_live_signed_requests_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = crate::agent::test_pair(dir.path());
+        let sender = a.identity().unwrap();
+        let target = b.identity().unwrap();
+        let then = crate::now() - 3600;
+        let mut req = AccessRequest {
+            v: 1,
+            id: hive_crypto::new_nonce(),
+            from: sender.device_id.clone(),
+            to: target.device_id.clone(),
+            kind: RequestKind::Application {
+                text: "test".into(),
+            },
+            reason: String::new(),
+            issued_at: then,
+            expires_at: then + 86400,
+        };
+        let signed = sender.key.sign(&req);
+        let stale = sender.letters().unwrap().letter(
+            hive_proto::Recipient::Device(req.to.clone()),
+            Action::RequestSubmit,
+            &signed,
+            then,
+            900,
+            None,
+            None,
+        );
+        assert!(crate::dispatch::open(&b, &stale, &crate::dispatch::Via::Desk).is_err());
+        let expected = req.id.clone();
+        let mut records = vec![signed];
+        req.id = hive_crypto::new_nonce();
+        records.push(target.key.sign(&req));
+        req.id = hive_crypto::new_nonce();
+        req.expires_at = then + 60;
+        records.push(sender.key.sign(&req));
+        records.sort_by_key(|s| s.decode_unverified().unwrap().id.to_string());
+        let page = serde_json::to_value(
+            records
+                .into_iter()
+                .map(|signed| PendingRequest {
+                    signed,
+                    chain: sender.chain.clone().unwrap(),
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        b.desk.set_tx(Some(tx));
+        let desk = async {
+            for result in [
+                page.clone(),
+                serde_json::json!([]),
+                page,
+                serde_json::json!([]),
+            ] {
+                let Some(DeviceFrame::Send {
+                    client_ref, letter, ..
+                }) = rx.recv().await
+                else {
+                    panic!()
+                };
+                let e = hive_crypto::verify_by(&letter.envelope, &target.key.public()).unwrap();
+                assert_eq!(e.action, Action::RequestSync);
+                assert_eq!(e.to, hive_proto::Recipient::Server);
+                assert!(e.issued_at > then && e.expires_at - e.issued_at <= 900);
+                b.desk.resolve_letter(
+                    client_ref,
+                    DeskAnswer::Desk(DeskReply {
+                        in_reply_to: e.id,
+                        ok: true,
+                        error: None,
+                        result,
+                    }),
+                );
+            }
+        };
+        let sync = async {
+            for _ in 0..2 {
+                crate::requests::sync_pending(&b).await.unwrap();
+            }
+        };
+        tokio::join!(desk, sync);
+        let inbox = crate::requests::inbox(&b);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].id, expected);
+        assert_eq!(b.notifications.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn request_ack_persists_outbox_without_recipient_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = crate::agent::test_pair(dir.path());
+        let to = b.identity().unwrap().device_id;
+        let (tx, mut rx) = mpsc::channel(4);
+        a.desk.set_tx(Some(tx.clone()));
+        let submit = crate::requests::submit_request(
+            &a,
+            &to,
+            RequestKind::Application {
+                text: "test".into(),
+            },
+            String::new(),
+            86400,
+        );
+        let desk = async {
+            let Some(DeviceFrame::Send { client_ref, .. }) = rx.recv().await else {
+                panic!()
+            };
+            handle_frame(
+                a.clone(),
+                tx,
+                ServerFrame::SendAck {
+                    client_ref,
+                    relay_id: 1,
+                },
+            )
+            .await;
+        };
+        let (req, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(submit, desk) })
+                .await
+                .unwrap();
+        let req = req.unwrap();
+        assert!(rx.try_recv().is_err());
+        let state: String = a
+            .store
+            .with(|c| {
+                c.query_row(
+                    "SELECT state FROM outbox WHERE id=?",
+                    [req.id.as_str()],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(state, "queued");
+    }
 
     #[test]
     fn signature_ignores_latency_but_not_reachability() {

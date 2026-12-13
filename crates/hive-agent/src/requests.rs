@@ -7,10 +7,10 @@ use hive_proto::badge::BadgeBody;
 use hive_proto::envelope::{Action, ErrorBody, ErrorCode};
 use hive_proto::grant::{
     AccessRequest, Approval, ApprovalDecision, Grant, GrantOrigin, GrantsCreateParams,
-    GrantsRevokeParams, RequestKind,
+    GrantsRevokeParams, PendingRequest, RequestKind, RequestSyncParams,
 };
 use hive_proto::ids::{DeviceId, Nonce, Recipient};
-use hive_proto::policy::Capability;
+use hive_proto::policy::{Capability, Decision, PolicyInput, decide};
 use hive_proto::signed::Signed;
 use hive_proto::ui::{GrantList, InboxItem, InboxState};
 use rusqlite::{OptionalExtension, params};
@@ -87,10 +87,68 @@ fn set_state(agent: &Agent, id: &Nonce, s: InboxState) {
 pub async fn receive_request(agent: &Arc<Agent>, c: &Checked, p: &serde_json::Value) -> Handled {
     let signed: Signed<AccessRequest> = serde_json::from_value(p.clone())
         .map_err(|_| err(ErrorCode::Invalid, "expected a signed request"))?;
-    let req: AccessRequest = hive_crypto::verify_by(&signed, c.opened.sender.pubkey())
+    store_request(agent, &c.me, &c.opened.sender, signed, crate::now())
+}
+
+/// Pull signed data with a new server letter. Never dispatch an old envelope.
+pub(crate) async fn sync_pending(agent: &Agent) -> anyhow::Result<()> {
+    let (id, me) = agent.me()?;
+    let root = id.root.ok_or_else(|| anyhow::anyhow!("no trust anchor"))?;
+    let mut page = RequestSyncParams::default();
+    loop {
+        let reply = crate::outgoing::to_desk(agent, Action::RequestSync, &page).await?;
+        anyhow::ensure!(reply.ok, "request sync refused");
+        let records: Vec<PendingRequest> = serde_json::from_value(reply.result)?;
+        if records.is_empty() {
+            return Ok(());
+        }
+        for PendingRequest { signed, chain } in records {
+            let cursor = signed.decode_unverified()?.id;
+            anyhow::ensure!(
+                page.after
+                    .as_ref()
+                    .is_none_or(|n| n.as_str() < cursor.as_str()),
+                "invalid inbox cursor"
+            );
+            page.after = Some(cursor);
+            let now = crate::now();
+            let Ok(sender) =
+                hive_crypto::verify_chain(&chain, &root, now, &agent.revocations.read().unwrap())
+            else {
+                continue;
+            };
+            if decide(&PolicyInput {
+                caller_role: sender.role(),
+                caller_id: sender.device_id(),
+                caller_manager: sender.manager(),
+                target_role: me.role,
+                target_id: &me.device_id,
+                target_manager: me.manager.as_ref(),
+                cap: Capability::Request,
+                settings: agent.policy_settings(),
+            }) == Decision::Allow
+            {
+                let _ = store_request(agent, &me, &sender, signed, now);
+            }
+        }
+    }
+}
+
+fn store_request(
+    agent: &Agent,
+    me: &BadgeBody,
+    sender: &hive_crypto::VerifiedChain,
+    signed: Signed<AccessRequest>,
+    now: i64,
+) -> Handled {
+    let req: AccessRequest = hive_crypto::verify_by(&signed, sender.pubkey())
         .map_err(|e| err(e.code(), e.to_string()))?;
-    let now = crate::now();
-    if &req.from != c.opened.sender.device_id() || req.to != c.me.device_id || req.expires_at < now
+    if req.v != hive_proto::PROTO_VERSION
+        || &req.from != sender.device_id()
+        || req.to != me.device_id
+        || req.expires_at < now
+        || req.issued_at > now + hive_proto::limits::MAX_CLOCK_SKEW_SECS
+        || req.expires_at < req.issued_at
     {
         return Err(err(ErrorCode::Invalid, "request does not match its letter"));
     }
@@ -129,7 +187,7 @@ pub async fn receive_request(agent: &Arc<Agent>, c: &Checked, p: &serde_json::Va
         agent.audit.record(
             AuditKind::RequestSubmit,
             Some(&req.from),
-            Some(&c.me.device_id),
+            Some(&me.device_id),
             format!("request from {}", req.from),
             serde_json::json!({ "request_id": req.id, "kind": req.kind }),
         );
@@ -483,24 +541,20 @@ pub async fn submit_request(
         None,
     )?;
     // Prefer the desk (CC to the owner); fall back to the road if the desk is down.
-    let letter_id = letter.envelope.decode_unverified()?.id;
-    let reply = match agent
-        .desk
-        .letter(letter.clone(), None, std::time::Duration::from_secs(30))
-        .await
-    {
-        Ok(crate::desk::DeskAnswer::Reply { reply, .. }) => {
-            hive_crypto::verify_reply(&reply, &t.pubkey, &letter_id)?
-        }
-        _ => crate::outgoing::send(agent, &t, letter).await?,
+    let state = if agent.desk.is_connected() {
+        agent.desk.queue_request(letter).await?;
+        "queued"
+    } else {
+        crate::outgoing::into_result(crate::outgoing::send(agent, &t, letter).await?)?;
+        "delivered"
     };
-    crate::outgoing::into_result(reply)?;
-    let _ = agent.store.with(|c| {
+    let raw = serde_json::to_string(&signed)?;
+    agent.store.with(|c| {
         c.execute(
-            "INSERT OR REPLACE INTO outbox (id, to_dev, signed, state, sent_at) VALUES (?1, ?2, ?3, 'pending', ?4)",
-            params![req.id.as_str(), to.as_str(), serde_json::to_string(&signed).unwrap_or_default(), now],
+            "INSERT INTO outbox (id, to_dev, signed, state, sent_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![req.id.as_str(), to.as_str(), raw, state, now],
         )
         .map(|_| ())
-    });
+    })?;
     Ok(req)
 }

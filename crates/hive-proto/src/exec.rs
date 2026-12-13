@@ -26,12 +26,26 @@ pub struct ExecParams {
     pub stdin: Option<String>,
 }
 
+impl ExecParams {
+    /// Result tracking starts at the latest possible launch, not at submission.
+    /// Include time for termination, signing and return delivery.
+    pub fn reply_window_secs(&self) -> u64 {
+        self.timeout_secs
+            .unwrap_or(crate::limits::EXEC_DEFAULT_TIMEOUT_SECS)
+            .max(1)
+            .saturating_add(60)
+    }
+}
+
 /// `exec.cancel` parameters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecCancelParams {
     /// The `id` of the `exec.run` letter.
     pub exec_id: Nonce,
 }
+
+/// `exec.result` looks up the same execution ID, without reissuing `exec.run`.
+pub type ExecResultParams = ExecCancelParams;
 
 /// Streamed by the peer API as NDJSON lines while a command runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

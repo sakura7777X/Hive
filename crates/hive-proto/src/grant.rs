@@ -10,9 +10,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::badge::BadgeChain;
 use crate::ids::{DeviceId, Nonce, UnixTime};
 use crate::policy::Capability;
-use crate::signed::SignedType;
+use crate::signed::{Signed, SignedType};
 
 /// Why a grant exists (shown in the UI next to its countdown).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +89,19 @@ pub struct AccessRequest {
 
 impl SignedType for AccessRequest {
     const DOMAIN: &'static str = "hive/request/v1";
+}
+
+/// A pending inbox record, not an executable letter.
+#[derive(Serialize, Deserialize)]
+pub struct PendingRequest {
+    pub signed: Signed<AccessRequest>,
+    pub chain: BadgeChain,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct RequestSyncParams {
+    #[serde(default)]
+    pub after: Option<Nonce>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

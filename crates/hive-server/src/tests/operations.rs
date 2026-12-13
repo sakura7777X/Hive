@@ -1,12 +1,68 @@
 use super::*;
 use crate::{db, inbox, lights, rollout};
 use hive_proto::{
-    grant::{AccessRequest, Grant, GrantOrigin, RequestKind},
+    grant::{AccessRequest, Grant, GrantOrigin, RequestKind, RequestSyncParams},
     heartbeat::{Heartbeat, RoadMode, RoadStatus},
     policy::Capability,
     release::{ReleaseManifest, RolloutOrder, RolloutStage},
     ui::UiEvent,
 };
+
+#[tokio::test]
+async fn pending_request_outlives_mail_but_not_its_own_expiry() {
+    let (app, a, b) = Lab::offline().await;
+    app.tx(move |ctx| {
+        let t = now();
+        let req = AccessRequest {
+            v: 1,
+            id: new_nonce(),
+            from: b.id().clone(),
+            to: a.id().clone(),
+            kind: RequestKind::Access {
+                scopes: vec![Capability::Exec],
+                ttl_secs: 60,
+            },
+            reason: String::new(),
+            issued_at: t,
+            expires_at: t + 86400,
+        };
+        let signed = b.key.sign(&req);
+        let letter = b.letter(
+            Recipient::Device(a.id().clone()),
+            Action::RequestSubmit,
+            &signed,
+        );
+        crate::mailbox::send(ctx, &b.b, 1, letter, None)?;
+        assert_eq!(
+            ctx.db
+                .execute("DELETE FROM mail WHERE expires<?", [t + 3600])?,
+            1
+        );
+        let page = inbox::pending(ctx, a.id(), RequestSyncParams::default(), t + 3600)?;
+        assert_eq!(page.len(), 1);
+        assert!(page[0].signed == signed && page[0].chain == b.chain);
+        assert!(inbox::pending(ctx, b.id(), RequestSyncParams::default(), t + 3600)?.is_empty());
+        assert!(inbox::pending(ctx, a.id(), RequestSyncParams::default(), t + 86401)?.is_empty());
+        let query = a.letter(
+            Recipient::Server,
+            Action::RequestSync,
+            &RequestSyncParams::default(),
+        );
+        let opened = crate::mailbox::open(ctx, &a.b, &query)?;
+        assert_eq!(
+            crate::server_letters::execute(ctx, opened)?
+                .result
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(crate::mailbox::open(ctx, &a.b, &query).is_err());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
 
 async fn query(ws: &mut Socket, path: &str, expected: u16) -> Value {
     send(

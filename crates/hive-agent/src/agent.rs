@@ -324,3 +324,55 @@ fn load_or_create_token(paths: &Paths) -> anyhow::Result<String> {
     crate::paths::share_with_local_users(&p);
     Ok(t)
 }
+
+#[cfg(test)]
+pub(crate) fn test_pair(dir: &std::path::Path) -> [Arc<Agent>; 2] {
+    use hive_crypto::issue::{IssuerKey, issue_badge};
+    use hive_proto::badge::{HolderKind, Issuer};
+    use hive_proto::ids::Role;
+
+    let root = hive_crypto::RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let pair = ["first", "second"].map(|name| {
+        let agent = Agent::open(AgentConfig {
+            state_dir: Some(dir.join(name)),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut id = Identity::create(&agent.paths, name.parse().unwrap(), name.into()).unwrap();
+        id.root = Some(root.public());
+        let badge = BadgeBody {
+            v: 1,
+            device_id: id.device_id.clone(),
+            name: name.into(),
+            role: Role::A,
+            manager: None,
+            holder: HolderKind::Agent,
+            pubkey: id.key.public(),
+            enc_pubkey: Some(id.enc.public()),
+            issuer: Issuer::Root,
+            issued_at: crate::now() - 7200,
+            valid_until: crate::now() + 86400,
+            serial: hive_crypto::new_serial(),
+        };
+        let chain = issue_badge(IssuerKey::Root(&root), badge).unwrap();
+        id.install_chain(chain, &RevocationSet::new(), crate::now())
+            .unwrap();
+        agent.set_identity(id);
+        agent
+    });
+    for (agent, peer) in [(&pair[0], &pair[1]), (&pair[1], &pair[0])] {
+        let (_, b) = peer.me().unwrap();
+        agent.directory.set_desk(vec![hive_proto::ws::PeerEntry {
+            device_id: b.device_id,
+            name: b.name,
+            pubkey: b.pubkey,
+            enc_pubkey: b.enc_pubkey,
+            role: b.role,
+            manager: None,
+            ipv4: None,
+            peer_port: 7443,
+            revoked: false,
+        }]);
+    }
+    pair
+}

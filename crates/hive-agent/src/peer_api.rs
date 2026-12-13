@@ -245,6 +245,46 @@ fn tokio_stream_from<T: Send + 'static>(
     futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
 }
 
+#[tokio::test]
+async fn direct_exec_stream_has_one_exit_on_startup_failure() {
+    use hive_proto::Recipient;
+    use hive_proto::exec::ExecEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b] = crate::agent::test_pair(dir.path());
+    let sender = a.identity().unwrap();
+    let to = Recipient::Device(b.identity().unwrap().device_id);
+    let missing = dir.path().join("missing-program");
+    for params in [serde_json::json!({"argv":[missing]}), serde_json::json!({})] {
+        let letter = sender.letters().unwrap().letter(
+            to.clone(),
+            Action::ExecRun,
+            &params,
+            crate::now(),
+            60,
+            None,
+            None,
+        );
+        let response = exec(
+            State(b.clone()),
+            Extension(PeerKey(sender.key.public())),
+            axum::Json(letter),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let events = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<ExecEvent>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            matches!(&events[..], [ExecEvent::Exit { result }] if result.exit_code.is_none() && !result.stderr.is_empty())
+        );
+    }
+}
+
 /// Serve the peer API on `addr` until the listener fails.
 pub async fn serve_on(agent: Arc<Agent>, addr: SocketAddr) -> anyhow::Result<()> {
     let id = agent
