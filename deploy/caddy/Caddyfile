@@ -1,0 +1,13 @@
+{
+	# Request URIs include the private entry path or enrollment proof.
+	log default {
+		exclude http.log.access http.log.error
+	}
+}
+
+{$HIVE_DOMAIN} {
+	header -Server
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Forwarded-For {remote_host}
+	}
+}
