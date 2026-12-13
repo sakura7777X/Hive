@@ -1,0 +1,258 @@
+/**
+ * Demo back end with realistic fake data — for designing and testing the UI without a
+ * front desk (`?demo` in development builds only; never shipped as a login bypass).
+ */
+import type { Backend, Decision, GrantInput, LocalApi, MetaPatch } from "../api/backend";
+import type {
+  ActivityPage,
+  AuditEvent,
+  Capability,
+  DeviceDetail,
+  DeviceView,
+  FileListing,
+  FolderRef,
+  GrantList,
+  GrantView,
+  InboxItem,
+  LocalSettings,
+  LocalStatus,
+  MetricsPoint,
+  ProcessInfo,
+  PutResult,
+  RequestKind,
+  Summary,
+  UiEvent,
+  Viewer,
+} from "../api/types";
+
+const now = () => Math.floor(Date.now() / 1000);
+const GB = 1024 ** 3;
+
+type Seed = [id: string, name: string, note: string, role: DeviceView["role"], kind: DeviceView["kind"], platform: DeviceView["platform"], place: [string, number, number], light: DeviceView["light"], path: DeviceView["path"]];
+
+const SEEDS: Seed[] = [
+  ["x-laptop-1a2b", "我的电脑", "MacBook Pro · 家里", "X", "computer", "macos", ["上海", 31.23, 121.47], "green", { kind: "direct" }],
+  ["a1-chief-7f3a", "总管 A1", "主 agent · 东京", "A", "server", "linux", ["东京", 35.68, 139.69], "green", { kind: "direct" }],
+  ["b-research-02", "研究员", "B2 · 法兰克福", "B", "server", "linux", ["法兰克福", 50.11, 8.68], "green", { kind: "member", via: "a1-chief-7f3a" }],
+  ["b-writer-03", "写手", "B3 · 弗吉尼亚", "B", "server", "linux", ["弗吉尼亚", 38.9, -77.04], "yellow", { kind: "public_relay", node: "public.easytier.cn" }],
+  ["b-coder-04", "程序员", "B4 · 新加坡", "B", "server", "linux", ["新加坡", 1.35, 103.82], "green", { kind: "direct" }],
+  ["c-worker-07", "外包机 7", "Windows 云电脑", "C", "computer", "windows", ["孟买", 19.07, 72.88], "green", { kind: "direct" }],
+  ["d-depot-01", "公共仓库", "D · 大硬盘", "D", "storage", "linux", ["阿姆斯特丹", 52.37, 4.9], "green", { kind: "direct" }],
+  ["s-vps-01", "前台 VPS", "域名 · 兜底中继", "S", "server", "linux", ["香港", 22.32, 114.17], "green", { kind: "direct" }],
+  ["b-sleepy-05", "夜猫子", "B5 · 圣保罗（按需在线）", "B", "server", "linux", ["圣保罗", -23.55, -46.63], "red", null],
+];
+
+function rand(seed: number) {
+  let s = seed;
+  return () => {
+    s = (s * 1103515245 + 12345) % 2 ** 31;
+    return s / 2 ** 31;
+  };
+}
+
+function caps(viewer: DeviceView["role"], target: DeviceView["role"]): Capability[] {
+  if (viewer !== "X") return ["view"];
+  switch (target) {
+    case "X":
+      return ["view", "files.public", "grants.manage", "update"];
+    case "A":
+    case "B":
+      return ["view", "files.public"];
+    case "D":
+      return ["view", "files.depot"];
+    default:
+      return ["view"];
+  }
+}
+
+function makeDevices(): DeviceView[] {
+  const t = now();
+  return SEEDS.map(([id, name, note, role, kind, platform, place, light, path], i) => {
+    const r = rand(i + 7);
+    const memTotal = [16, 32, 8, 8, 64, 16, 4, 2, 8][i] * GB;
+    const diskTotal = [512, 200, 100, 100, 400, 128, 8000, 40, 100][i] * GB;
+    const offline = light === "red";
+    return {
+      device_id: id,
+      role,
+      kind,
+      meta: { name, note, avatar: null, location: { label: place[0], lat_milli: Math.round(place[1] * 1000), lon_milli: Math.round(place[2] * 1000) } },
+      status: "active",
+      light,
+      light_reason: light === "yellow" ? "只能走中继" : light === "red" ? "超过 3 分钟没有心跳" : null,
+      platform,
+      hostname: id,
+      agent_version: "0.1.0",
+      update_available: null,
+      last_seen: offline ? t - 3600 * 5 : t - 12,
+      online_since: t - 86400 * (2 + i),
+      metrics: {
+        cpu_pct: offline ? 0 : 6 + r() * (i === 4 ? 85 : 40),
+        mem_used: memTotal * (0.25 + r() * 0.5),
+        mem_total: memTotal,
+        disk_used: diskTotal * (i === 6 ? 0.93 : 0.2 + r() * 0.5),
+        disk_total: diskTotal,
+        net_rx_bps: offline ? 0 : r() * 4_000_000,
+        net_tx_bps: offline ? 0 : r() * 900_000,
+        uptime_secs: 86400 * (2 + i) + 3600 * i,
+        load1: r() * 2,
+      },
+      busy: { transfers: 0, execs: i === 2 ? 1 : 0, shells: 0 },
+      path,
+      ipv4: `10.88.0.${i + 1}`,
+      manager: role === "C" ? "b-coder-04" : null,
+      badge_valid_until: t + 86400 * 150,
+      viewer_capabilities: caps("X", role),
+    } satisfies DeviceView;
+  }).map((d) => (d.device_id === "d-depot-01" ? { ...d, light: "yellow", light_reason: "磁盘超过 90%" } : d));
+}
+
+function history(seed: number): MetricsPoint[] {
+  const r = rand(seed);
+  const t = now();
+  let cpu = 20;
+  let mem = 45;
+  return Array.from({ length: 288 }, (_, i) => {
+    cpu = Math.max(2, Math.min(98, cpu + (r() - 0.5) * 12));
+    mem = Math.max(10, Math.min(95, mem + (r() - 0.5) * 3));
+    const wave = Math.sin(i / 30) * 0.5 + 0.5;
+    return { at: t - (287 - i) * 300, cpu_pct: cpu, mem_pct: mem, disk_pct: 40, rx_bps: wave * 3_000_000 * r(), tx_bps: wave * 600_000 * r() };
+  });
+}
+
+const ACTIVITY: Omit<AuditEvent, "seq" | "prev_hash" | "hash">[] = [
+  { at: now() - 40, kind: "exec", actor: "a1-chief-7f3a", target: "b-research-02", summary: 'exec "df -h" → 0', detail: {} },
+  { at: now() - 300, kind: "file_put", actor: "b-writer-03", target: "d-depot-01", summary: "put drafts/weekly-report.md (48 KB)", detail: {} },
+  { at: now() - 900, kind: "grant_create", actor: "x-laptop-1a2b", target: "a1-chief-7f3a", summary: "granted files.read to a1-chief-7f3a for 1 h", detail: {} },
+  { at: now() - 1800, kind: "request_submit", actor: "b-coder-04", target: "b-research-02", summary: "request from b-coder-04", detail: {} },
+  { at: now() - 7200, kind: "denied", actor: "b-writer-03", target: "a1-chief-7f3a", summary: "refused exec.run (exec): needs a grant", detail: {} },
+  { at: now() - 86400, kind: "badge_issue", actor: "a1-chief-7f3a", target: "c-worker-07", summary: "client 外包机 7 joined", detail: {} },
+];
+
+export class DemoBackend implements Backend {
+  readonly kind = "agent" as const;
+  private devs = makeDevices();
+  private inboxItems: InboxItem[] = [
+    {
+      id: "rq1",
+      request: { v: 1, id: "rq1", from: "b-coder-04", to: "b-research-02", kind: { kind: "access", scopes: ["exec"], ttl_secs: 7200 }, reason: "部署新版爬虫服务", issued_at: now() - 600, expires_at: now() + 86000 },
+      signed: null,
+      state: "pending",
+      from_name: "程序员",
+      to_name: "研究员",
+      cc_owner: true,
+      received_at: now() - 600,
+    },
+    {
+      id: "rq2",
+      request: { v: 1, id: "rq2", from: "a1-chief-7f3a", to: "x-laptop-1a2b", kind: { kind: "access", scopes: ["files.read"], ttl_secs: 3600 }, reason: "整理你下载文件夹里的论文", issued_at: now() - 120, expires_at: now() + 86000 },
+      signed: null,
+      state: "pending",
+      from_name: "总管 A1",
+      to_name: "我的电脑",
+      cc_owner: false,
+      received_at: now() - 120,
+    },
+  ];
+  private grantList: GrantView[] = [];
+
+  readonly local: LocalApi = {
+    status: async (): Promise<LocalStatus> => ({
+      enrolled: true,
+      device_id: "x-laptop-1a2b",
+      server: "https://hive.example.com",
+      desk_connected: true,
+      road: { mode: "tun", et_version: "2.6.4", networks: [] },
+      manager_name: null,
+      agent_version: "0.1.0",
+      pending_since: null,
+      update: null,
+    }),
+    enroll: async () => this.local.status(),
+    settings: async (): Promise<LocalSettings> => this.settingsValue,
+    setSettings: async (s) => (this.settingsValue = s),
+    applyUpdate: async () => {},
+    road: async () => {},
+  };
+  private settingsValue: LocalSettings = { public_shelf_open: true, update_window: [3, 5], notify_file_arrived: true };
+
+  private delay<T>(v: T, ms = 160): Promise<T> {
+    return new Promise((r) => setTimeout(() => r(structuredClone(v)), ms));
+  }
+
+  me = () => this.delay<Viewer>({ device_id: "x-laptop-1a2b", role: "X", name: "我的电脑", via: "agent", can_sign: true, features: ["dashboard", "map", "files", "inbox", "activity", "grants", "settings", "security"] });
+  summary = () =>
+    this.delay<Summary>({
+      online: this.devs.filter((d) => d.light !== "red" && d.light !== "gray").length,
+      total: this.devs.length,
+      fallback: { enabled: false, mode: "auto", since: null, reason: null },
+      pending_inbox: this.inboxItems.filter((i) => i.state === "pending").length,
+      alerts: [{ id: 1, at: now() - 3600, level: "warning", title: "夜猫子 离线", body: "超过 3 分钟没有心跳", device: "b-sleepy-05", kind: "device_red" }],
+      server_time: now(),
+    });
+  devices = () => this.delay(this.devs);
+  device = (id: string) => {
+    const d = this.devs.find((x) => x.device_id === id)!;
+    const events = ACTIVITY.filter((a) => a.actor === id || a.target === id).map((a, i) => ({ ...a, seq: i + 1, prev_hash: "", hash: `h${i}` }));
+    return this.delay<DeviceDetail>({ device: d, history: history(id.length), recent_activity: events });
+  };
+  metrics = (id: string) => this.delay(history(id.length));
+  inbox = () => this.delay(this.inboxItems);
+  activity = () => this.delay<ActivityPage>({ events: ACTIVITY.map((a, i) => ({ ...a, seq: 100 - i, prev_hash: "", hash: `h${i}` })), next_before: null });
+
+  setMeta = async (device: string, patch: MetaPatch) => {
+    this.devs = this.devs.map((d) => (d.device_id === device ? { ...d, meta: { ...d.meta, ...patch } } : d));
+  };
+  ps = () =>
+    this.delay<ProcessInfo[]>(
+      ["easytier-core", "hive-agent", "python3", "node", "postgres", "nginx", "sshd", "chrome", "cargo", "rust-analyzer"].map((name, i) => ({
+        pid: 1000 + i * 37,
+        name,
+        cpu_pct: Math.max(0, 30 / (i + 1) + Math.random() * 3),
+        mem_bytes: (400 - i * 30) * 1024 * 1024,
+        user: i % 3 === 0 ? "root" : "hive",
+        cmd: `/usr/bin/${name}`,
+      })),
+      120,
+    );
+  listFiles = (device: string, folder: FolderRef) =>
+    this.delay<FileListing>({
+      device,
+      quota: folder.kind === "depot" ? { used: 3.2 * GB, limit: 50 * GB } : { used: 0.4 * GB, limit: 10 * GB },
+      entries: [
+        { path: "reports", is_dir: true, size: 0, modified: now() - 3600, sha256: null, owner: { kind: "local" }, mine: false, expires_at: null },
+        { path: "weekly-report.md", is_dir: false, size: 48_211, modified: now() - 300, sha256: null, owner: { kind: "device", id: "b-writer-03" }, mine: false, expires_at: folder.kind === "depot" ? now() + 86400 * 29 : null },
+        { path: "dataset-2026-12.parquet", is_dir: false, size: 812_000_000, modified: now() - 7200, sha256: null, owner: { kind: "device", id: "x-laptop-1a2b" }, mine: true, expires_at: folder.kind === "depot" ? now() + 86400 * 12 : null },
+        { path: "截图 2026-12-13.png", is_dir: false, size: 1_204_000, modified: now() - 86400, sha256: null, owner: { kind: "device", id: "x-laptop-1a2b" }, mine: true, expires_at: null },
+      ],
+    });
+  download = async () => new Blob(["demo"]);
+  upload = async (_d: string, _f: FolderRef, path: string, file: File) => this.delay<PutResult>({ path, size: file.size, sha256: "" }, 600);
+  deleteFile = async () => {};
+  decide = async (item: InboxItem, d: Decision) => {
+    this.inboxItems = this.inboxItems.map((i) => (i.id === item.id ? { ...i, state: d.approve ? "approved" : "denied" } : i));
+  };
+  request = async (_to: string, _kind: RequestKind, _reason: string) => {};
+  grants = (device: string) => this.delay<GrantList>({ device, grants: this.grantList });
+  createGrant = async (device: string, g: GrantInput) => {
+    this.grantList.push({
+      grant: { v: 1, id: `g${this.grantList.length + 1}`, grantor: device, grantee: g.grantee, scopes: g.scopes, issued_at: now(), expires_at: g.ttlSecs == null ? null : now() + g.ttlSecs, origin: { kind: "toggle" } },
+      revoked: false,
+    });
+  };
+  revokeGrant = async (_device: string, id: string) => {
+    this.grantList = this.grantList.map((g) => (id === "all" || g.grant.id === id ? { ...g, revoked: true } : g));
+  };
+  subscribe(onEvent: (e: UiEvent) => void): () => void {
+    // Make the dashboard feel alive: wiggle metrics every few seconds.
+    const t = setInterval(() => {
+      const i = Math.floor(Math.random() * this.devs.length);
+      const d = this.devs[i];
+      if (!d.metrics || d.light === "red") return;
+      const m = { ...d.metrics, cpu_pct: Math.max(1, Math.min(99, d.metrics.cpu_pct + (Math.random() - 0.5) * 18)), net_rx_bps: Math.random() * 5_000_000, net_tx_bps: Math.random() * 800_000 };
+      this.devs[i] = { ...d, metrics: m };
+      onEvent({ t: "device", device: this.devs[i] });
+    }, 2500);
+    return () => clearInterval(t);
+  }
+}

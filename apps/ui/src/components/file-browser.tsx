@@ -1,0 +1,153 @@
+/**
+ * A shelf (公共文件夹 / D 仓库 / 专属夹) on one device: list, upload by drag & drop or picker,
+ * download, delete — delete only shows on files you put there yourself (铁律 9).
+ */
+import { useQuery } from "@tanstack/react-query";
+import { ChevronRight, Download, File, Folder, FolderOpen, Trash2, Upload } from "lucide-react";
+import { useRef, useState } from "react";
+import { toast } from "sonner";
+import { useAction, useBackend } from "../api/hooks";
+import type { DeviceView, FileEntry, FolderRef } from "../api/types";
+import { cn, formatBytes, timeAgo } from "../lib/utils";
+import { Button, Card, Empty, Skeleton, Tip } from "./ui/primitives";
+
+function saveBlob(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+const FOLDER_NAME: Record<FolderRef["kind"], string> = {
+  public: "公共文件夹",
+  depot: "仓库",
+  inbox: "收件箱",
+  client: "专属夹",
+};
+
+export function FileBrowser({ device, folder, nameOf, title }: { device: Pick<DeviceView, "device_id" | "meta">; folder: FolderRef; nameOf?: (id: string) => string; title?: string }) {
+  const backend = useBackend();
+  const [dir, setDir] = useState("");
+  const [drag, setDrag] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  const key = ["files", device.device_id, folder, dir];
+  const { data, isLoading, error, refetch } = useQuery({ queryKey: key, queryFn: () => backend.listFiles(device.device_id, folder, dir) });
+
+  const del = useAction((e: FileEntry) => backend.deleteFile(device.device_id, folder, e.path), { success: "已删除", invalidate: [["files", device.device_id]] });
+
+  const upload = async (files: File[]) => {
+    for (const f of files) {
+      const id = toast.loading(`正在上传 ${f.name}…`);
+      try {
+        const path = dir ? `${dir}/${f.name}` : f.name;
+        const r = await backend.upload(device.device_id, folder, path, f);
+        toast.success("上传完成", { id, description: r.path !== path ? `同名文件已存在，保存为 ${r.path}` : f.name });
+      } catch (err) {
+        toast.error("上传失败", { id, description: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    void refetch();
+  };
+
+  const download = async (e: FileEntry) => {
+    const id = toast.loading(`正在下载 ${e.path}…`);
+    try {
+      saveBlob(await backend.download(device.device_id, folder, e.path), e.path.split("/").pop() ?? "file");
+      toast.success("下载完成", { id });
+    } catch (err) {
+      toast.error("下载失败", { id, description: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const crumbs = dir ? dir.split("/") : [];
+  const owner = (e: FileEntry) => (e.mine ? "你" : e.owner.kind === "local" ? "机主" : nameOf ? nameOf(e.owner.id) : e.owner.id);
+
+  return (
+    <Card
+      className={cn("overflow-hidden transition-colors duration-150", drag && "border-accent bg-accent-soft")}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDrag(true);
+      }}
+      onDragLeave={() => setDrag(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDrag(false);
+        void upload(Array.from(e.dataTransfer.files));
+      }}
+    >
+      <div className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3">
+        <nav className="flex min-w-0 flex-1 items-center gap-1 text-[13px]">
+          <button className="truncate font-semibold text-fg-1 hover:text-accent-text" onClick={() => setDir("")}>
+            {title ?? `${device.meta.name || device.device_id} · ${FOLDER_NAME[folder.kind]}`}
+          </button>
+          {crumbs.map((c, i) => (
+            <span key={i} className="flex min-w-0 items-center gap-1">
+              <ChevronRight className="size-3.5 shrink-0 text-fg-4" />
+              <button className="truncate text-fg-2 hover:text-fg-1" onClick={() => setDir(crumbs.slice(0, i + 1).join("/"))}>{c}</button>
+            </span>
+          ))}
+        </nav>
+        {data?.quota ? (
+          <span className="tnum text-[11px] text-fg-4">已用 {formatBytes(data.quota.used)} / {formatBytes(data.quota.limit)}</span>
+        ) : null}
+        <input ref={input} type="file" multiple hidden onChange={(e) => e.target.files && void upload(Array.from(e.target.files))} />
+        <Button size="sm" variant="primary" onClick={() => input.current?.click()}>
+          <Upload />上传
+        </Button>
+      </div>
+      {isLoading ? (
+        <div className="space-y-2 p-5">
+          {Array.from({ length: 4 }, (_, i) => (
+            <Skeleton key={i} className="h-8" />
+          ))}
+        </div>
+      ) : error ? (
+        <Empty icon={<FolderOpen />} title="暂时打不开" hint={error instanceof Error ? error.message : undefined} />
+      ) : (data?.entries.length ?? 0) === 0 ? (
+        <Empty icon={<FolderOpen />} title="这里还是空的" hint="把文件拖到这里，或点右上角上传。只能删除你自己放的文件。" />
+      ) : (
+        <ul className="divide-y divide-line">
+          {data!.entries.map((e) => {
+            const name = e.path.split("/").pop() ?? e.path;
+            return (
+              <li key={e.path} className="group flex items-center gap-3 px-5 py-2.5 hover:bg-surface-3/40">
+                {e.is_dir ? <Folder className="size-4 shrink-0 text-accent-text" /> : <File className="size-4 shrink-0 text-fg-4" />}
+                {e.is_dir ? (
+                  <button className="min-w-0 flex-1 truncate text-left text-[13px] text-fg-1 hover:text-accent-text" onClick={() => setDir(e.path)}>
+                    {name}
+                  </button>
+                ) : (
+                  <span className="min-w-0 flex-1 truncate text-[13px] text-fg-1" title={e.path}>{name}</span>
+                )}
+                <span className="hidden w-20 shrink-0 truncate text-[11px] text-fg-3 sm:block">{owner(e)}</span>
+                <span className="tnum hidden w-20 shrink-0 text-right text-[11px] text-fg-3 sm:block">{e.is_dir ? "" : formatBytes(e.size)}</span>
+                <span className="tnum hidden w-24 shrink-0 text-right text-[11px] text-fg-4 md:block">
+                  {e.expires_at ? `${Math.max(0, Math.ceil((e.expires_at - Date.now() / 1000) / 86400))} 天后清理` : timeAgo(e.modified)}
+                </span>
+                <div className="flex shrink-0 gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+                  {!e.is_dir ? (
+                    <Tip content="下载">
+                      <Button variant="ghost" size="icon-sm" aria-label="下载" onClick={() => void download(e)}>
+                        <Download />
+                      </Button>
+                    </Tip>
+                  ) : null}
+                  {e.mine ? (
+                    <Tip content="删除（你放的）">
+                      <Button variant="ghost" size="icon-sm" aria-label="删除" onClick={() => del.mutate(e)}>
+                        <Trash2 />
+                      </Button>
+                    </Tip>
+                  ) : null}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Card>
+  );
+}

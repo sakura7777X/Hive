@@ -1,0 +1,354 @@
+/**
+ * TypeScript mirror of the JSON produced by `crates/hive-proto` (serde). Keep in sync with
+ * `hive_proto::{device, ui, files, grant, exec, heartbeat, net, audit, ws}`.
+ */
+
+export type DeviceId = string;
+export type UnixTime = number;
+/** Back end only — never displayed (不显差异化). */
+export type Role = "X" | "A" | "B" | "C" | "D" | "S";
+export type Platform = "linux" | "windows" | "macos" | "ios" | "web" | "other";
+
+export type Capability =
+  | "view"
+  | "files.public"
+  | "files.depot"
+  | "files.depot.admin"
+  | "files.client"
+  | "files.inbox"
+  | "files.read"
+  | "files.write"
+  | "exec"
+  | "shell"
+  | "grants.manage"
+  | "request"
+  | "update"
+  | "network";
+
+export type Light = "green" | "yellow" | "red" | "gray";
+export type DeviceStatus = "pending" | "active" | "disconnected" | "revoked";
+export type DeviceKind = "computer" | "server" | "phone" | "browser" | "storage";
+
+export type PathKind =
+  | { kind: "direct" }
+  | { kind: "member"; via: DeviceId | null }
+  | { kind: "public_relay"; node: string }
+  | { kind: "fallback" }
+  | { kind: "unreachable" };
+
+export interface Metrics {
+  cpu_pct: number;
+  mem_used: number;
+  mem_total: number;
+  disk_used: number;
+  disk_total: number;
+  net_rx_bps: number;
+  net_tx_bps: number;
+  uptime_secs: number;
+  load1?: number | null;
+}
+
+export interface Busy {
+  transfers: number;
+  execs: number;
+  shells: number;
+  user_idle_secs?: number | null;
+}
+
+export interface GeoHint {
+  label: string;
+  lat_milli: number;
+  lon_milli: number;
+}
+
+export interface DeviceMeta {
+  name: string;
+  note: string;
+  avatar?: string | null;
+  location?: GeoHint | null;
+}
+
+export interface DeviceView {
+  device_id: DeviceId;
+  role: Role;
+  kind: DeviceKind;
+  meta: DeviceMeta;
+  status: DeviceStatus;
+  light: Light;
+  light_reason?: string | null;
+  platform: Platform;
+  hostname: string | null;
+  agent_version: string | null;
+  update_available: string | null;
+  last_seen: UnixTime | null;
+  online_since: UnixTime | null;
+  metrics: Metrics | null;
+  busy: Busy | null;
+  path: PathKind | null;
+  ipv4: string | null;
+  manager: DeviceId | null;
+  badge_valid_until: UnixTime | null;
+  viewer_capabilities: Capability[];
+}
+
+export interface MetricsPoint {
+  at: UnixTime;
+  cpu_pct: number;
+  mem_pct: number;
+  disk_pct: number;
+  rx_bps: number;
+  tx_bps: number;
+}
+
+export type NotifyLevel = "info" | "warning" | "critical";
+
+export interface Notification {
+  id: number;
+  at: UnixTime;
+  level: NotifyLevel;
+  title: string;
+  body: string;
+  device?: DeviceId | null;
+  kind: string;
+}
+
+export type FallbackMode = "auto" | "force_on" | "force_off";
+
+export interface FallbackState {
+  enabled: boolean;
+  mode: FallbackMode;
+  since: UnixTime | null;
+  reason: string | null;
+}
+
+export interface Summary {
+  online: number;
+  total: number;
+  fallback: FallbackState;
+  pending_inbox: number;
+  alerts: Notification[];
+  server_time: UnixTime;
+}
+
+export type AuditKind =
+  | "exec"
+  | "shell"
+  | "file_put"
+  | "file_get"
+  | "file_delete"
+  | "grant_create"
+  | "grant_revoke"
+  | "request_submit"
+  | "request_decide"
+  | "enroll"
+  | "badge_issue"
+  | "revoke"
+  | "restore"
+  | "rekey"
+  | "disconnect"
+  | "reconnect"
+  | "update"
+  | "rollback"
+  | "fallback"
+  | "login"
+  | "login_failed"
+  | "ban"
+  | "unban"
+  | "meta_set"
+  | "denied";
+
+export interface AuditEvent {
+  seq: number;
+  at: UnixTime;
+  kind: AuditKind;
+  actor: DeviceId | null;
+  target: DeviceId | null;
+  summary: string;
+  detail: unknown;
+  prev_hash: string;
+  hash: string;
+}
+
+export interface ActivityPage {
+  events: AuditEvent[];
+  next_before: number | null;
+}
+
+export interface DeviceDetail {
+  device: DeviceView;
+  history: MetricsPoint[];
+  recent_activity: AuditEvent[];
+}
+
+export type RequestKind =
+  | { kind: "access"; scopes: Capability[]; ttl_secs: number }
+  | { kind: "application"; text: string };
+
+export interface AccessRequest {
+  v: number;
+  id: string;
+  from: DeviceId;
+  to: DeviceId;
+  kind: RequestKind;
+  reason: string;
+  issued_at: UnixTime;
+  expires_at: UnixTime;
+}
+
+export type InboxState = "pending" | "approved" | "denied" | "expired";
+
+export interface InboxItem {
+  id: string;
+  request: AccessRequest;
+  signed: unknown;
+  state: InboxState;
+  from_name: string;
+  to_name: string;
+  cc_owner: boolean;
+  received_at: UnixTime;
+}
+
+export type FileOwner = { kind: "local" } | { kind: "device"; id: DeviceId };
+
+export interface FileEntry {
+  path: string;
+  is_dir: boolean;
+  size: number;
+  modified: UnixTime;
+  sha256: string | null;
+  owner: FileOwner;
+  mine: boolean;
+  expires_at: UnixTime | null;
+}
+
+export interface Quota {
+  used: number;
+  limit: number;
+}
+
+export interface FileListing {
+  device: DeviceId;
+  entries: FileEntry[];
+  quota: Quota | null;
+}
+
+export interface PutResult {
+  path: string;
+  size: number;
+  sha256: string;
+  partial?: boolean;
+}
+
+export type FolderRef = { kind: "public" } | { kind: "depot" } | { kind: "inbox" } | { kind: "client"; c: DeviceId };
+
+export type GrantOrigin = { kind: "toggle" } | { kind: "approval"; request_id: string; approver: DeviceId };
+
+export interface Grant {
+  v: number;
+  id: string;
+  grantor: DeviceId;
+  grantee: DeviceId;
+  scopes: Capability[];
+  issued_at: UnixTime;
+  expires_at: UnixTime | null;
+  origin: GrantOrigin;
+  reason?: string | null;
+}
+
+export interface GrantView {
+  grant: Grant;
+  revoked: boolean;
+}
+
+export interface GrantList {
+  device: DeviceId;
+  grants: GrantView[];
+}
+
+export interface ProcessInfo {
+  pid: number;
+  name: string;
+  cpu_pct: number;
+  mem_bytes: number;
+  user?: string | null;
+  cmd?: string | null;
+}
+
+export type Feature =
+  | "dashboard"
+  | "map"
+  | "files"
+  | "inbox"
+  | "activity"
+  | "grants"
+  | "settings"
+  | "security"
+  | "connection"
+  | "requests";
+
+export interface Viewer {
+  device_id: DeviceId;
+  role: Role;
+  name: string;
+  via: "agent" | "browser";
+  can_sign: boolean;
+  features: Feature[];
+}
+
+export type RoadMode = "tun" | "no_tun" | "stopped";
+
+export interface NetStatus {
+  id: string;
+  running: boolean;
+  ipv4: string | null;
+  peers: { device: DeviceId | null; ipv4: string | null; path: PathKind; latency_ms: number | null }[];
+  nodes: { uri: string; up: boolean; latency_ms: number | null }[];
+}
+
+export interface RoadStatus {
+  mode: RoadMode;
+  et_version: string | null;
+  networks: NetStatus[];
+}
+
+export interface LocalStatus {
+  enrolled: boolean;
+  device_id: DeviceId | null;
+  server: string | null;
+  desk_connected: boolean;
+  road: RoadStatus | null;
+  manager_name: string | null;
+  agent_version: string;
+  pending_since: UnixTime | null;
+  update: { version: string; notes: string; downloaded: boolean } | null;
+}
+
+export interface LocalSettings {
+  public_shelf_open: boolean;
+  update_window: [number, number] | null;
+  notify_file_arrived: boolean;
+}
+
+export interface SessionInfo {
+  device_id: DeviceId;
+  expires_at: UnixTime;
+  chain: unknown[] | null;
+}
+
+export type UiEvent =
+  | { t: "device"; device: DeviceView }
+  | { t: "device_removed"; device_id: DeviceId }
+  | { t: "summary"; summary: Summary }
+  | { t: "notification"; notification: Notification }
+  | { t: "inbox"; item: InboxItem }
+  | { t: "activity"; event: AuditEvent };
+
+export interface ExecResult {
+  exit_code: number | null;
+  timed_out: boolean;
+  cancelled: boolean;
+  duration_ms: number;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+}

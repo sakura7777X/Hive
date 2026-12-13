@@ -1,0 +1,250 @@
+/*
+ * Hive design system — "深空控制台" (deep-space console)
+ *
+ * - Graphite blue-black surfaces in a few quiet layers; hairline borders.
+ * - ONE accent (electric cyan) for primary actions and the current selection only.
+ * - Status colours (green / amber / red / gray) mean device state and nothing else.
+ * - Inter for Latin, PingFang SC for Chinese (self-hosted subset; Apple devices use the
+ *   system font), tabular numbers for anything that ticks.
+ * - Motion: strong ease-out, ≤ 240 ms for UI, nothing on keyboard-driven actions.
+ */
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+
+@font-face {
+  font-family: "HivePingFang";
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  src: local("PingFang SC Regular"), local("PingFangSC-Regular"),
+    url("../assets/fonts/PingFangSC-Regular.subset.woff2") format("woff2");
+}
+@font-face {
+  font-family: "HivePingFang";
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+  src: local("PingFang SC Medium"), local("PingFangSC-Medium"),
+    url("../assets/fonts/PingFangSC-Medium.subset.woff2") format("woff2");
+}
+@font-face {
+  font-family: "HivePingFang";
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+  src: local("PingFang SC Semibold"), local("PingFangSC-Semibold"),
+    url("../assets/fonts/PingFangSC-Semibold.subset.woff2") format("woff2");
+}
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* ---------------------------------------------------------------- tokens */
+:root {
+  color-scheme: light;
+  --surface-0: #f4f6f9;
+  --surface-1: #ffffff;
+  --surface-2: #ffffff;
+  --surface-3: #eef2f6;
+  --surface-4: #e4e9f0;
+  --line: rgb(15 23 42 / 0.08);
+  --line-strong: rgb(15 23 42 / 0.14);
+  --fg-1: #0b1220;
+  --fg-2: #475569;
+  --fg-3: #64748b;
+  --fg-4: #94a3b8;
+  --accent: #0891b2;
+  --accent-fg: #ffffff;
+  --accent-soft: rgb(8 145 178 / 0.1);
+  --accent-text: #0e7490;
+  --ok: #059669;
+  --warn: #d97706;
+  --bad: #dc2626;
+  --idle: #94a3b8;
+  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.04), 0 4px 16px -8px rgb(15 23 42 / 0.12);
+  --shadow-pop: 0 12px 32px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.06);
+  --grid-dot: rgb(15 23 42 / 0.06);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-0: #05070a;
+  --surface-1: #0a0d13;
+  --surface-2: #0f141c;
+  --surface-3: #151b25;
+  --surface-4: #1c2430;
+  --line: rgb(148 163 184 / 0.09);
+  --line-strong: rgb(148 163 184 / 0.16);
+  --fg-1: #e7edf5;
+  --fg-2: #9ba7b6;
+  --fg-3: #6b7787;
+  --fg-4: #475263;
+  --accent: #22d3ee;
+  --accent-fg: #031015;
+  --accent-soft: rgb(34 211 238 / 0.1);
+  --accent-text: #67e8f9;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --bad: #f87171;
+  --idle: #64748b;
+  --shadow-card: 0 1px 0 rgb(255 255 255 / 0.02) inset, 0 8px 24px -16px rgb(0 0 0 / 0.8);
+  --shadow-pop: 0 16px 40px -12px rgb(0 0 0 / 0.75), 0 0 0 1px rgb(148 163 184 / 0.12);
+  --grid-dot: rgb(148 163 184 / 0.07);
+}
+
+@theme inline {
+  --font-sans: "Inter Variable", "HivePingFang", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui,
+    sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  --color-surface-0: var(--surface-0);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-surface-4: var(--surface-4);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg-1: var(--fg-1);
+  --color-fg-2: var(--fg-2);
+  --color-fg-3: var(--fg-3);
+  --color-fg-4: var(--fg-4);
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-text: var(--accent-text);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --color-idle: var(--idle);
+
+  --radius-card: 14px;
+  --radius-control: 10px;
+
+  --shadow-card: var(--shadow-card);
+  --shadow-pop: var(--shadow-pop);
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  --animate-breathe: breathe 3.2s ease-in-out infinite;
+  --animate-breathe-fast: breathe 1.8s ease-in-out infinite;
+  --animate-fade-up: fade-up 240ms var(--ease-out) both;
+  --animate-spin-fast: spin 700ms linear infinite;
+}
+
+@keyframes breathe {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in oklab, currentColor 45%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in oklab, currentColor 0%, transparent);
+  }
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -48%) scale(0.97);
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+@keyframes flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+/* ---------------------------------------------------------------- base */
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  body {
+    margin: 0;
+    background: var(--surface-0);
+    color: var(--fg-1);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    font-feature-settings: "cv11", "ss01";
+    overscroll-behavior: none;
+  }
+  ::selection {
+    background: var(--accent-soft);
+    color: var(--fg-1);
+  }
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  button {
+    cursor: pointer;
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+}
+
+@layer utilities {
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+  .pressable {
+    transition: transform 140ms var(--ease-out), background-color 160ms ease, border-color 160ms ease,
+      color 160ms ease, opacity 160ms ease;
+  }
+  .pressable:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+  .hairline {
+    border: 1px solid var(--line);
+  }
+  .dot-grid {
+    background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+    background-size: 22px 22px;
+  }
+  .safe-top {
+    padding-top: env(safe-area-inset-top);
+  }
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .flow-line {
+    stroke-dasharray: 6 6;
+    animation: flow 1.2s linear infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+}

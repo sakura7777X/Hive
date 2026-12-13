@@ -1,0 +1,230 @@
+import { ArrowLeft, Check, Cpu, Pencil, ShieldCheck, X } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Link } from "wouter";
+import { useAction, useBackend, useDevice, useProcesses } from "../api/hooks";
+import type { DeviceView, MetricsPoint } from "../api/types";
+import { ActivityList } from "../components/activity-list";
+import { AreaChart } from "../components/charts";
+import { FileBrowser } from "../components/file-browser";
+import { GrantSwitches } from "../components/grant-switches";
+import { DeviceAvatar, MetricBar, PathChip, StatusLabel } from "../components/status";
+import { Button, Card, CardHeader, Empty, Input, Skeleton, Tabs, TabsContent, TabsList } from "../components/ui/primitives";
+import { cn, formatBytes, formatRate, formatUptime, pct, timeAgo } from "../lib/utils";
+
+function NameEditor({ device }: { device: DeviceView }) {
+  const backend = useBackend();
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(device.meta.name);
+  const [note, setNote] = useState(device.meta.note);
+  const save = useAction(() => backend.setMeta(device.device_id, { name: name.trim(), note: note.trim() }), {
+    success: "已保存",
+    invalidate: [["devices"], ["device", device.device_id]],
+  });
+  if (!editing) {
+    return (
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <h1 className="truncate text-[22px] font-semibold tracking-[-0.01em]">{device.meta.name || device.device_id}</h1>
+          <Button variant="ghost" size="icon-sm" aria-label="修改名称和备注" onClick={() => setEditing(true)}>
+            <Pencil />
+          </Button>
+        </div>
+        <p className="truncate text-[13px] text-fg-3">{device.meta.note || "没有备注"}</p>
+      </div>
+    );
+  }
+  return (
+    <form
+      className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-center"
+      onSubmit={(e) => {
+        e.preventDefault();
+        save.mutate(undefined, { onSuccess: () => setEditing(false) });
+      }}
+    >
+      <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="名称" className="h-9 sm:w-56" autoFocus maxLength={64} />
+      <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注" className="h-9 sm:flex-1" maxLength={200} />
+      <div className="flex gap-1">
+        <Button type="submit" variant="primary" size="icon" aria-label="保存" disabled={save.isPending}>
+          <Check />
+        </Button>
+        <Button type="button" variant="ghost" size="icon" aria-label="取消" onClick={() => setEditing(false)}>
+          <X />
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function Fact({ label, value }: { label: string; value: React.ReactNode }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-[11px] text-fg-4">{label}</dt>
+      <dd className="tnum mt-0.5 truncate text-[13px] text-fg-1">{value}</dd>
+    </div>
+  );
+}
+
+function Overview({ device, history }: { device: DeviceView; history: MetricsPoint[] }) {
+  const m = device.metrics;
+  const times = history.map((h) => h.at);
+  return (
+    <div className="grid gap-4 lg:grid-cols-3">
+      <Card className="lg:col-span-2">
+        <CardHeader title="CPU 与内存" hint="最近 24 小时" />
+        <div className="px-3 pb-4">
+          <AreaChart
+            times={times}
+            max={100}
+            format={(v) => `${v.toFixed(0)}%`}
+            series={[
+              { label: "CPU", color: "var(--accent)", values: history.map((h) => h.cpu_pct) },
+              { label: "内存", color: "color-mix(in oklab, var(--accent) 45%, #a78bfa)", values: history.map((h) => h.mem_pct) },
+            ]}
+          />
+        </div>
+      </Card>
+      <Card>
+        <CardHeader title="现在" />
+        <div className="space-y-4 px-5 pb-5">
+          <MetricBar label="CPU" value={m ? m.cpu_pct : null} />
+          <MetricBar label="内存" value={m ? pct(m.mem_used, m.mem_total) : null} detail={m ? `${formatBytes(m.mem_used)} / ${formatBytes(m.mem_total)}` : undefined} />
+          <MetricBar label="磁盘" value={m ? pct(m.disk_used, m.disk_total) : null} detail={m ? `${formatBytes(m.disk_used)} / ${formatBytes(m.disk_total)}` : undefined} />
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-3 pt-1">
+            <Fact label="下载" value={formatRate(m?.net_rx_bps)} />
+            <Fact label="上传" value={formatRate(m?.net_tx_bps)} />
+            <Fact label="已运行" value={formatUptime(m?.uptime_secs)} />
+            <Fact label="负载" value={m?.load1 != null ? m.load1.toFixed(2) : "—"} />
+          </dl>
+        </div>
+      </Card>
+      <Card className="lg:col-span-3">
+        <CardHeader title="网络" hint="最近 24 小时，所有网卡合计" />
+        <div className="px-3 pb-4">
+          <AreaChart
+            times={times}
+            format={(v) => formatRate(v)}
+            height={110}
+            series={[
+              { label: "下载", color: "var(--accent)", values: history.map((h) => h.rx_bps) },
+              { label: "上传", color: "#f59e0b", values: history.map((h) => h.tx_bps) },
+            ]}
+          />
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function TaskManager({ id }: { id: string }) {
+  const { data, isLoading, error } = useProcesses(id, true);
+  const [sort, setSort] = useState<"cpu" | "mem">("cpu");
+  const rows = useMemo(() => [...(data ?? [])].sort((a, b) => (sort === "cpu" ? b.cpu_pct - a.cpu_pct : b.mem_bytes - a.mem_bytes)), [data, sort]);
+  if (error) return <Empty icon={<Cpu />} title="暂时看不到任务" hint={error instanceof Error ? error.message : undefined} />;
+  return (
+    <Card className="overflow-hidden">
+      <CardHeader title="任务管理器" hint="只看，每 2 秒刷新" />
+      <div className="max-h-[560px] overflow-auto">
+        <table className="w-full text-[13px]">
+          <thead className="sticky top-0 bg-surface-2 text-left text-[11px] text-fg-4">
+            <tr className="border-y border-line">
+              <th className="px-5 py-2 font-medium">进程</th>
+              <th className="px-3 py-2 font-medium">PID</th>
+              <th className="cursor-pointer px-3 py-2 text-right font-medium" onClick={() => setSort("cpu")}>CPU{sort === "cpu" ? " ↓" : ""}</th>
+              <th className="cursor-pointer px-3 py-2 text-right font-medium" onClick={() => setSort("mem")}>内存{sort === "mem" ? " ↓" : ""}</th>
+              <th className="hidden px-5 py-2 font-medium md:table-cell">用户</th>
+            </tr>
+          </thead>
+          <tbody>
+            {isLoading
+              ? Array.from({ length: 8 }, (_, i) => (
+                  <tr key={i}>
+                    <td colSpan={5} className="px-5 py-2">
+                      <Skeleton className="h-4" />
+                    </td>
+                  </tr>
+                ))
+              : rows.map((p) => (
+                  <tr key={p.pid} className="border-b border-line last:border-0 hover:bg-surface-3/50">
+                    <td className="max-w-[320px] truncate px-5 py-2 text-fg-1" title={p.cmd ?? p.name}>{p.name}</td>
+                    <td className="tnum px-3 py-2 text-fg-3">{p.pid}</td>
+                    <td className={cn("tnum px-3 py-2 text-right", p.cpu_pct >= 50 ? "text-warn" : "text-fg-2")}>{p.cpu_pct.toFixed(1)}%</td>
+                    <td className="tnum px-3 py-2 text-right text-fg-2">{formatBytes(p.mem_bytes)}</td>
+                    <td className="hidden truncate px-5 py-2 text-fg-3 md:table-cell">{p.user ?? "—"}</td>
+                  </tr>
+                ))}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  );
+}
+
+export function DevicePage({ id }: { id: string }) {
+  const { data, isLoading, error } = useDevice(id);
+  const [tab, setTab] = useState("overview");
+  if (isLoading) {
+    return (
+      <div className="space-y-4">
+        <Skeleton className="h-16" />
+        <Skeleton className="h-72" />
+      </div>
+    );
+  }
+  if (error || !data) {
+    return <Empty icon={<Cpu />} title="找不到这台设备" hint={error instanceof Error ? error.message : undefined} action={<Button asChild><Link href="/">回到看板</Link></Button>} />;
+  }
+  const d = data.device;
+  const caps = new Set(d.viewer_capabilities);
+  const canView = caps.has("view");
+  const tabs = [
+    { value: "overview", label: "概览" },
+    ...(canView && d.status === "active" ? [{ value: "tasks", label: "任务管理器" }] : []),
+    ...(caps.has("files.public") || caps.has("files.depot") ? [{ value: "files", label: "文件" }] : []),
+    { value: "activity", label: "活动" },
+    ...(caps.has("grants.manage") ? [{ value: "grants", label: "授权" }] : []),
+  ];
+  return (
+    <div className="animate-fade-up">
+      <Link href="/" className="mb-4 inline-flex items-center gap-1 text-[13px] text-fg-3 transition-colors hover:text-fg-1">
+        <ArrowLeft className="size-4" />看板
+      </Link>
+      <div className="mb-6 flex flex-wrap items-center gap-4">
+        <DeviceAvatar device={d} size={52} className="rounded-[14px] text-base" />
+        <NameEditor device={d} />
+        <div className="ml-auto flex items-center gap-3">
+          <PathChip path={d.light === "red" || d.light === "gray" ? null : d.path} />
+          <StatusLabel light={d.light} reason={d.light_reason} />
+        </div>
+      </div>
+      <dl className="mb-6 grid grid-cols-2 gap-4 rounded-[14px] bg-surface-2 p-4 hairline sm:grid-cols-3 lg:grid-cols-6">
+        <Fact label="主机名" value={d.hostname ?? "—"} />
+        <Fact label="系统" value={{ linux: "Linux", windows: "Windows", macos: "macOS", ios: "iOS", web: "网页", other: "其他" }[d.platform]} />
+        <Fact label="虚拟地址" value={d.ipv4 ?? "—"} />
+        <Fact label="版本" value={d.agent_version ? `${d.agent_version}${d.update_available ? ` → ${d.update_available}` : ""}` : "—"} />
+        <Fact label="最后心跳" value={timeAgo(d.last_seen)} />
+        <Fact label="工牌有效期" value={d.badge_valid_until ? new Date(d.badge_valid_until * 1000).toLocaleDateString("zh-CN") : "—"} />
+      </dl>
+      <Tabs value={tab} onValueChange={setTab}>
+        <TabsList items={tabs} className="mb-5" />
+        <TabsContent value="overview">
+          <Overview device={d} history={data.history} />
+        </TabsContent>
+        <TabsContent value="tasks">{tab === "tasks" ? <TaskManager id={d.device_id} /> : null}</TabsContent>
+        <TabsContent value="files">
+          <FileBrowser device={d} folder={caps.has("files.depot") ? { kind: "depot" } : { kind: "public" }} />
+        </TabsContent>
+        <TabsContent value="activity">
+          <Card>
+            <ActivityList events={data.recent_activity} />
+          </Card>
+        </TabsContent>
+        <TabsContent value="grants">
+          <Card>
+            <CardHeader title="谁可以动这台电脑" hint="开关由这台设备自己签名生效，前台改不了。到期自动收回。" action={<ShieldCheck className="size-4 text-fg-4" />} />
+            <GrantSwitches device={d.device_id} />
+          </Card>
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}
