@@ -1,0 +1,474 @@
+//! NetworkAssignment + local options → EasyTier TOML (v2.6.4) and environment variables.
+//!
+//! Rules from the lab (`docs/findings/easytier-lab.md` §13–14):
+//! - Secrets never go into files: admin nodes use `network_secret = "${VAR}"` placeholders,
+//!   credential members get `ET_CREDENTIAL` in the environment (only one per process).
+//! - Every risky default is written explicitly: listeners, UPnP, SOCKS5 bound to 127.0.0.1.
+//! - No-TUN nodes forward road traffic to `127.0.0.1:<port>`, so they get an inbound
+//!   whitelist (only the agent's peer port) by default (decision D-19).
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use hive_proto::net::{NetworkAssignment, RelayData, RoadAuth};
+use zeroize::Zeroizing;
+
+use crate::EtError;
+
+/// Per-device options that are not part of the assignment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeOptions {
+    /// EasyTier hostname; we use the device id so peers map to devices directly.
+    pub hostname: String,
+    /// Run without a virtual adapter (containers without root).
+    pub no_tun: bool,
+    /// Local SOCKS5 port (bound to 127.0.0.1) — how no-TUN nodes reach peers.
+    pub socks5_port: Option<u16>,
+    /// Inbound TCP ports the road may reach. `None` = EasyTier default (all).
+    pub tcp_whitelist: Option<Vec<u16>>,
+    /// Inbound UDP ports the road may reach. `None` = EasyTier default (all).
+    pub udp_whitelist: Option<Vec<u16>>,
+    /// Keep EasyTier from opening router ports via UPnP / NAT-PMP (default true).
+    pub disable_upnp: bool,
+    /// `None` = EasyTier default (true). Loopback lab setups need `Some(false)`.
+    pub bind_device: Option<bool>,
+    /// Where a management node keeps issued credentials (contains private keys: protect it).
+    pub credential_file: Option<PathBuf>,
+    /// Force everything through relays (tests only).
+    pub disable_p2p: bool,
+    /// `None` = EasyTier's default STUN servers; `Some(vec![])` = none.
+    pub stun_servers: Option<Vec<String>>,
+}
+
+impl NodeOptions {
+    /// Sensible defaults for a device with id `hostname`, peer API on `peer_port`.
+    pub fn new(hostname: impl Into<String>, no_tun: bool, peer_port: u16) -> Self {
+        Self {
+            hostname: hostname.into(),
+            no_tun,
+            socks5_port: no_tun.then_some(hive_proto::limits::PEER_API_PORT + 3),
+            // D-19: on no-TUN nodes every localhost service would be reachable; allow only the agent.
+            tcp_whitelist: no_tun.then(|| vec![peer_port]),
+            // Port 9 (discard) effectively closes UDP while keeping the list non-empty.
+            udp_whitelist: no_tun.then(|| vec![9]),
+            disable_upnp: true,
+            bind_device: None,
+            credential_file: None,
+            disable_p2p: false,
+            stun_servers: None,
+        }
+    }
+}
+
+/// One network ready to be written and started.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RenderedNetwork {
+    /// Assignment id (`main`, `cline:<c>`).
+    pub id: String,
+    /// EasyTier instance name (used with `easytier-cli -n`).
+    pub instance_name: String,
+    pub network_name: String,
+    pub file_name: String,
+    pub toml: String,
+    /// Environment the process needs (secret values). Never log these.
+    pub env: Vec<(String, Zeroizing<String>)>,
+    /// When this network joins with a credential: the process must also get
+    /// `--network-name <network_name>` and `ET_CREDENTIAL`.
+    pub uses_credential: bool,
+}
+
+impl std::fmt::Debug for RenderedNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderedNetwork")
+            .field("id", &self.id)
+            .field("instance_name", &self.instance_name)
+            .field("network_name", &self.network_name)
+            .field("file_name", &self.file_name)
+            .field(
+                "env_keys",
+                &self.env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            )
+            .field("uses_credential", &self.uses_credential)
+            .finish()
+    }
+}
+
+/// `main` → `main`, `cline:c7-ab12` → `cline-c7-ab12`.
+pub fn instance_name_for(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn env_key(prefix: &str, instance: &str) -> String {
+    let up: String = instance
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{prefix}_{up}")
+}
+
+/// TOML basic string with escaping.
+fn q(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn q_list<I: IntoIterator<Item = String>>(items: I) -> String {
+    let v: Vec<String> = items.into_iter().map(|s| q(&s)).collect();
+    format!("[{}]", v.join(", "))
+}
+
+fn is_placeholder_safe(secret: &str) -> bool {
+    !secret.is_empty() && secret.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Render one assignment.
+pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork, EtError> {
+    if a.network_name.is_empty()
+        || !a
+            .network_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(EtError::InvalidAssignment(
+            "network name must be [A-Za-z0-9_-]".into(),
+        ));
+    }
+    if a.ipv4.parse::<std::net::Ipv4Addr>().is_ok() || !a.ipv4.contains('/') {
+        return Err(EtError::InvalidAssignment(
+            "ipv4 must include a prefix, e.g. 10.88.0.5/24".into(),
+        ));
+    }
+    let instance = instance_name_for(&a.id);
+    let mut env: Vec<(String, Zeroizing<String>)> = Vec::new();
+    let mut t = String::new();
+
+    // ---- top-level keys (must come before any table)
+    let _ = writeln!(
+        t,
+        "# Generated by hive-et for assignment {:?} revision {}. Do not edit.",
+        a.id, a.revision
+    );
+    let _ = writeln!(t, "instance_name = {}", q(&instance));
+    let _ = writeln!(t, "hostname = {}", q(&o.hostname));
+    let _ = writeln!(t, "ipv4 = {}", q(&a.ipv4));
+    let _ = writeln!(t, "dhcp = false");
+    let _ = writeln!(t, "listeners = {}", q_list(a.listeners.iter().cloned()));
+    if let Some(p) = o.socks5_port {
+        let _ = writeln!(
+            t,
+            "socks5_proxy = {}",
+            q(&format!("socks5://127.0.0.1:{p}"))
+        );
+    }
+    if let Some(w) = &o.tcp_whitelist {
+        let _ = writeln!(
+            t,
+            "tcp_whitelist = {}",
+            q_list(w.iter().map(|p| p.to_string()))
+        );
+    }
+    if let Some(w) = &o.udp_whitelist {
+        let _ = writeln!(
+            t,
+            "udp_whitelist = {}",
+            q_list(w.iter().map(|p| p.to_string()))
+        );
+    }
+    if let Some(s) = &o.stun_servers {
+        let _ = writeln!(t, "stun_servers = {}", q_list(s.iter().cloned()));
+    }
+    let admin = matches!(a.auth, RoadAuth::Secret { .. });
+    if admin {
+        if let Some(cf) = &o.credential_file {
+            let _ = writeln!(t, "credential_file = {}", q(&cf.to_string_lossy()));
+        }
+    }
+
+    // ---- identity
+    let _ = writeln!(t, "\n[network_identity]");
+    let _ = writeln!(t, "network_name = {}", q(&a.network_name));
+    let uses_credential = match &a.auth {
+        RoadAuth::Secret { network_secret } => {
+            if !is_placeholder_safe(network_secret) {
+                return Err(EtError::InvalidAssignment(
+                    "network secret must be alphanumeric (EasyTier expands $ in configs)".into(),
+                ));
+            }
+            let key = env_key("HIVE_ET_SECRET", &instance);
+            let _ = writeln!(t, "network_secret = {}", q(&format!("${{{key}}}")));
+            env.push((key, Zeroizing::new(network_secret.clone())));
+            false
+        }
+        RoadAuth::Credential { credential } => {
+            if !a.secure_mode {
+                return Err(EtError::InvalidAssignment(
+                    "credentials require secure mode".into(),
+                ));
+            }
+            env.push(("ET_CREDENTIAL".into(), Zeroizing::new(credential.clone())));
+            true
+        }
+    };
+
+    // ---- bootstrap peers (the same list for every member, decision D-02)
+    for p in &a.peers {
+        let _ = writeln!(t, "\n[[peer]]");
+        let _ = writeln!(t, "uri = {}", q(&p.uri));
+        if let Some(k) = &p.public_key {
+            let _ = writeln!(t, "peer_public_key = {}", q(k));
+        }
+    }
+
+    // ---- secure mode (credential members get it from ET_CREDENTIAL instead)
+    if a.secure_mode && admin {
+        let _ = writeln!(t, "\n[secure_mode]");
+        let _ = writeln!(t, "enabled = true");
+    }
+
+    // ---- flags
+    let _ = writeln!(t, "\n[flags]");
+    let _ = writeln!(t, "no_tun = {}", o.no_tun);
+    let _ = writeln!(t, "private_mode = {}", a.private_mode);
+    let _ = writeln!(t, "disable_upnp = {}", o.disable_upnp);
+    if a.relay_data == RelayData::ControlOnly {
+        let _ = writeln!(t, "disable_relay_data = true");
+    }
+    if let Some(wl) = &a.relay_network_whitelist {
+        for n in wl {
+            if !n
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(EtError::InvalidAssignment(
+                    "whitelist names must be exact network names".into(),
+                ));
+            }
+        }
+        let _ = writeln!(t, "relay_network_whitelist = {}", q(&wl.join(" ")));
+        let _ = writeln!(t, "relay_all_peer_rpc = true");
+    }
+    if let Some(b) = o.bind_device {
+        let _ = writeln!(t, "bind_device = {b}");
+    }
+    if o.disable_p2p {
+        let _ = writeln!(t, "disable_p2p = true");
+    }
+
+    Ok(RenderedNetwork {
+        id: a.id.clone(),
+        file_name: format!("{instance}.toml"),
+        instance_name: instance,
+        network_name: a.network_name.clone(),
+        toml: t,
+        env,
+        uses_credential,
+    })
+}
+
+/// Render every assignment that should be running now (Active, Standby and Retiring all run;
+/// only programs decide which one to use). At most one may use a credential per process.
+pub fn render_all(
+    list: &[NetworkAssignment],
+    o: &NodeOptions,
+) -> Result<Vec<RenderedNetwork>, EtError> {
+    let mut out = Vec::new();
+    for a in list {
+        out.push(render(a, o)?);
+    }
+    if out.iter().filter(|r| r.uses_credential).count() > 1 {
+        return Err(EtError::InvalidAssignment(
+            "only one credential network per easytier-core process (EasyTier v2.6.4 limit)".into(),
+        ));
+    }
+    let mut names: Vec<&str> = out.iter().map(|r| r.instance_name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.len() != out.len() {
+        return Err(EtError::InvalidAssignment(
+            "duplicate assignment ids".into(),
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hive_proto::net::{AssignmentPhase, BootstrapPeer, NetKind};
+
+    fn main_member() -> NetworkAssignment {
+        NetworkAssignment {
+            id: "main".into(),
+            kind: NetKind::Main,
+            network_name: "hv-7Qm2xK9pLa".into(),
+            auth: RoadAuth::Credential {
+                credential: "Q1JFREVOVElBTA==".into(),
+            },
+            ipv4: "10.88.0.5/24".into(),
+            peers: vec![
+                BootstrapPeer {
+                    uri: "tcp://public.easytier.cn:11010".into(),
+                    public_key: None,
+                },
+                BootstrapPeer {
+                    uri: "wss://hive.example.com:11012".into(),
+                    public_key: Some("VlBTS0VZ".into()),
+                },
+            ],
+            listeners: vec!["udp://0.0.0.0:11010".into()],
+            relay_data: RelayData::Normal,
+            private_mode: true,
+            secure_mode: true,
+            relay_network_whitelist: None,
+            revision: 3,
+            phase: AssignmentPhase::Active,
+        }
+    }
+
+    #[test]
+    fn member_config_keeps_secrets_out_of_the_file() {
+        let r = render(&main_member(), &NodeOptions::new("b2-7f3a", false, 7443)).unwrap();
+        assert!(r.uses_credential);
+        assert!(
+            !r.toml.contains("Q1JFREVOVElBTA"),
+            "credential must not be in the file"
+        );
+        assert!(
+            r.env
+                .iter()
+                .any(|(k, v)| k == "ET_CREDENTIAL" && v.as_str() == "Q1JFREVOVElBTA==")
+        );
+        assert!(r.toml.contains("network_name = \"hv-7Qm2xK9pLa\""));
+        assert!(r.toml.contains("peer_public_key = \"VlBTS0VZ\""));
+        assert!(r.toml.contains("disable_upnp = true"));
+        assert!(r.toml.contains("private_mode = true"));
+        assert!(!r.toml.contains("[secure_mode]"));
+        assert!(
+            !r.toml.contains("tcp_whitelist"),
+            "TUN node: no whitelist by default"
+        );
+        assert!(!format!("{r:?}").contains("Q1JFREVOVElBTA"));
+        // must be valid TOML
+        let parsed: toml::Table = r.toml.parse().expect("valid toml");
+        assert_eq!(parsed["dhcp"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn admin_and_no_tun_and_vps_flags() {
+        let mut a = main_member();
+        a.auth = RoadAuth::Secret {
+            network_secret: "AbC123xyz".into(),
+        };
+        a.relay_data = RelayData::ControlOnly;
+        a.relay_network_whitelist = Some(vec!["hv-c1aaaa".into(), "hv-c2bbbb".into()]);
+        let mut o = NodeOptions::new("s1-0001", true, 7443);
+        o.credential_file = Some(PathBuf::from("/var/lib/hive/et/credentials.json"));
+        let r = render(&a, &o).unwrap();
+        assert!(!r.uses_credential);
+        assert!(
+            r.toml
+                .contains("network_secret = \"${HIVE_ET_SECRET_MAIN}\"")
+        );
+        assert!(!r.toml.contains("AbC123xyz"));
+        assert!(r.toml.contains("[secure_mode]\nenabled = true"));
+        assert!(r.toml.contains("disable_relay_data = true"));
+        assert!(
+            r.toml
+                .contains("relay_network_whitelist = \"hv-c1aaaa hv-c2bbbb\"")
+        );
+        assert!(r.toml.contains("relay_all_peer_rpc = true"));
+        assert!(r.toml.contains("no_tun = true"));
+        assert!(r.toml.contains("tcp_whitelist = [\"7443\"]"));
+        assert!(r.toml.contains("socks5_proxy = \"socks5://127.0.0.1:"));
+        assert!(r.toml.contains("credential_file = "));
+        let parsed: toml::Table = r.toml.parse().expect("valid toml");
+        assert_eq!(parsed["flags"]["disable_relay_data"].as_bool(), Some(true));
+        // top-level keys come before the first table
+        let first_table = r.toml.find("\n[").unwrap();
+        assert!(r.toml.find("socks5_proxy").unwrap() < first_table);
+    }
+
+    #[test]
+    fn rejects_unsafe_input() {
+        let mut a = main_member();
+        a.auth = RoadAuth::Secret {
+            network_secret: "has$dollar".into(),
+        };
+        assert!(render(&a, &NodeOptions::new("x", false, 7443)).is_err());
+        let mut a = main_member();
+        a.network_name = "bad name\"".into();
+        assert!(render(&a, &NodeOptions::new("x", false, 7443)).is_err());
+        let mut a = main_member();
+        a.ipv4 = "10.88.0.5".into();
+        assert!(render(&a, &NodeOptions::new("x", false, 7443)).is_err());
+        // two credential networks in one process
+        let mut b = main_member();
+        b.id = "cline:c1-0001".into();
+        assert!(render_all(&[main_member(), b], &NodeOptions::new("x", false, 7443)).is_err());
+    }
+
+    #[test]
+    fn b_with_lines_renders() {
+        let mut line = main_member();
+        line.id = "cline:c7-ab12".into();
+        line.kind = NetKind::CLine {
+            b: hive_proto::DeviceId::parse("b2-7f3a").unwrap(),
+            c: hive_proto::DeviceId::parse("c7-ab12").unwrap(),
+        };
+        line.network_name = "hv-LiNe000001".into();
+        line.auth = RoadAuth::Secret {
+            network_secret: "LineSecret1".into(),
+        };
+        line.ipv4 = "10.89.3.1/29".into();
+        line.listeners = vec![];
+        let all = render_all(
+            &[main_member(), line],
+            &NodeOptions::new("b2-7f3a", false, 7443),
+        )
+        .unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].instance_name, "cline-c7-ab12");
+        assert!(all[1].toml.contains("listeners = []"));
+        assert!(
+            all[1]
+                .env
+                .iter()
+                .any(|(k, _)| k == "HIVE_ET_SECRET_CLINE_C7_AB12")
+        );
+    }
+
+    #[test]
+    fn toml_escaping() {
+        assert_eq!(q("a\"b\\c"), "\"a\\\"b\\\\c\"");
+        assert_eq!(q("line\nnext"), "\"line\\nnext\"");
+    }
+}

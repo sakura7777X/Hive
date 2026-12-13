@@ -78,6 +78,9 @@ pub enum Action {
     WebUnban,
     #[serde(rename = "relay.fallback")]
     RelayFallback,
+    /// The owner releases a high-risk operation the desk held back (rate limit, plan §5.6).
+    #[serde(rename = "held.release")]
+    HeldRelease,
 }
 
 impl Action {
@@ -105,7 +108,8 @@ impl Action {
             | Action::RolloutStart
             | Action::WebInvite
             | Action::WebUnban
-            | Action::RelayFallback => return None,
+            | Action::RelayFallback
+            | Action::HeldRelease => return None,
         })
     }
 
@@ -124,6 +128,7 @@ impl Action {
                 | Action::WebInvite
                 | Action::WebUnban
                 | Action::RelayFallback
+                | Action::HeldRelease
         )
     }
 }
@@ -215,6 +220,18 @@ impl SignedType for Reply {
     const DOMAIN: &'static str = "hive/reply/v1";
 }
 
+/// The desk's answer to a letter addressed to it (`to: "server"`). Not signed: the desk
+/// has no key, and its answers never carry authority (they only report what it did).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeskReply {
+    pub in_reply_to: Nonce,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorBody>,
+    #[serde(default)]
+    pub result: serde_json::Value,
+}
+
 /// Parameters of `meta.set` (to the front desk): edit a device's dashboard card.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetaSetParams {
@@ -242,6 +259,43 @@ pub enum FallbackMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayFallbackParams {
     pub mode: FallbackMode,
+}
+
+/// `invite.register` (A → desk): park an invite so the new device can enroll.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteRegisterParams {
+    pub invite: Signed<crate::invite::Invite>,
+}
+
+/// `web.invite` (A → desk): register a browser invitation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebInviteParams {
+    pub invite: Signed<crate::invite::WebInvite>,
+}
+
+/// `web.unban` (A → desk): lift a web-entry ban. At least one field must be set.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebUnbanParams {
+    #[serde(default)]
+    pub ip: Option<String>,
+    #[serde(default)]
+    pub pubkey: Option<crate::keys::PublicKey>,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+}
+
+/// `rollout.start` (A → desk).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolloutStartParams {
+    pub manifest: Signed<crate::release::ReleaseManifest>,
+    pub order: Signed<crate::release::RolloutOrder>,
+}
+
+/// `held.release` (X → desk): let a held high-risk operation proceed (or drop it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldReleaseParams {
+    pub held_id: u64,
+    pub release: bool,
 }
 
 #[cfg(test)]

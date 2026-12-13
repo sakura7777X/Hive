@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::badge::BadgeChain;
-use crate::envelope::{ErrorCode, Letter, Reply};
+use crate::envelope::{DeskReply, ErrorCode, Letter, Reply};
 use crate::heartbeat::Heartbeat;
 use crate::ids::{DeviceId, Nonce, Platform, Role, UnixTime};
 use crate::invite::{PendingEnrollment, PendingWebEnrollment};
@@ -111,6 +111,11 @@ pub enum ServerFrame {
     DeliverReply {
         client_ref: u64,
         reply: Signed<Reply>,
+    },
+    /// The desk's own answer to a `Send` whose letter was addressed to `"server"`.
+    DeskReply {
+        client_ref: u64,
+        reply: DeskReply,
     },
     /// The desk accepted a `Send` and queued it.
     SendAck {

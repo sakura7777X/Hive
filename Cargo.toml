@@ -90,6 +90,9 @@ windows-service = "0.8"
 ts-rs = { version = "12", features = ["serde-json-impl"] }
 rmcp = { version = "3", features = ["server", "transport-io", "macros"] }
 
+[workspace.lints.rust]
+unsafe_code = "deny"
+
 [profile.release]
 lto = "thin"
 codegen-units = 4
