@@ -230,6 +230,7 @@ pub fn directory(db: &Connection) -> Result<Vec<PeerEntry>> {
             manager: d.badge.manager,
             name: d.meta.name,
             pubkey: d.badge.pubkey,
+            enc_pubkey: d.badge.enc_pubkey,
             peer_port: PEER_API_PORT,
             revoked: d.revoked,
         })

@@ -7,7 +7,6 @@ use crate::{
     road::RoadAdmin,
 };
 use anyhow::{Result, ensure};
-use bytes::Bytes;
 use hive_crypto::{ReplayCache, RevocationSet, VerifiedChain, verify_chain};
 use hive_proto::{DeviceId, audit::AuditKind, badge::BadgeChain, ui::UiEvent, ws::ServerFrame};
 use rusqlite::Connection;
@@ -18,8 +17,7 @@ use std::{
 use tokio::sync::{broadcast, mpsc};
 
 pub type App = Arc<AppState>;
-pub type Packet = (ServerFrame, Option<Bytes>);
-pub type Channel = mpsc::Sender<Packet>;
+pub type Channel = mpsc::Sender<ServerFrame>;
 type Effect = Box<dyn FnOnce(&AppState) + Send>;
 
 pub struct AppState {
@@ -30,6 +28,7 @@ pub struct AppState {
     pub revocations: Mutex<RevocationSet>,
     pub live: Mutex<HashMap<DeviceId, Channel>>,
     pub waiting: Mutex<HashMap<u64, Waiting>>,
+    pub uploads: Arc<Mutex<HashMap<u64, String>>>,
     pub events: broadcast::Sender<UiEvent>,
     pub rates: Mutex<HashMap<String, (i64, u32)>>,
     pub pins: Arc<tokio::sync::Semaphore>,
@@ -62,6 +61,7 @@ impl AppState {
             replay: Mutex::new(ReplayCache::new(65536)),
             live: Mutex::default(),
             waiting: Mutex::default(),
+            uploads: Arc::default(),
             events: broadcast::channel(256).0,
             rates: Mutex::default(),
             pins: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -111,7 +111,7 @@ impl AppState {
         *count = count.saturating_add(1);
         *count <= max
     }
-    pub fn send(&self, id: &DeviceId, packet: Packet) -> bool {
+    pub fn send(&self, id: &DeviceId, packet: ServerFrame) -> bool {
         let mut live = self.live.lock().unwrap();
         let Some(tx) = live.get(id) else { return false };
         if tx.try_send(packet).is_err() {
@@ -138,7 +138,7 @@ impl Ctx<'_> {
     pub fn send(&mut self, id: &DeviceId, frame: ServerFrame) {
         let id = id.clone();
         self.after(move |app| {
-            app.send(&id, (frame, None));
+            app.send(&id, frame);
         });
     }
     pub fn broadcast(&mut self, frame: ServerFrame) {
@@ -146,7 +146,7 @@ impl Ctx<'_> {
             app.live
                 .lock()
                 .unwrap()
-                .retain(|_, tx| tx.try_send((frame.clone(), None)).is_ok())
+                .retain(|_, tx| tx.try_send(frame.clone()).is_ok())
         });
     }
     pub fn event(&mut self, e: UiEvent) {

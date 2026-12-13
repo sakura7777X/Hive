@@ -256,6 +256,7 @@ async fn desk(ws: &mut Socket, a: &Agent, action: Action, p: Value) -> bool {
         D::Send {
             client_ref: 1,
             letter: a.letter(Recipient::Server, action, &p),
+            body_b64: None,
         },
     )
     .await;

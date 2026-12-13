@@ -83,6 +83,7 @@ async fn signed_request_cc_and_live_grant() {
         D::Send {
             client_ref: 1,
             letter,
+            body_b64: None,
         },
     )
     .await;
@@ -108,6 +109,7 @@ async fn signed_request_cc_and_live_grant() {
         D::Send {
             client_ref: 2,
             letter,
+            body_b64: None,
         },
     )
     .await;

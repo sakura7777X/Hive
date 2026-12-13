@@ -8,6 +8,7 @@ use crate::{
     web_auth,
 };
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use hive_crypto::{Me, OpenedLetter, new_serial, open_letter, sha256_hex, verify_reply};
 use hive_proto::{
@@ -21,7 +22,7 @@ use hive_proto::{
     ws::ServerFrame,
 };
 use rusqlite::params;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 
 pub struct Answer {
@@ -34,10 +35,48 @@ pub struct Waiting {
     nonce: Nonce,
     expires: i64,
     download: bool,
-    data: Option<Bytes>,
     tx: oneshot::Sender<Answer>,
 }
 const TRANSIENT: u64 = 1 << 63;
+pub const ENCODED_MAX: usize = (RELAY_FILE_MAX as usize).div_ceil(3) * 4;
+
+fn decode(data: &str) -> Result<Bytes> {
+    ensure!(data.len() <= ENCODED_MAX, Fault(ErrorCode::TooLarge));
+    let bytes = STANDARD.decode(data).context(Fault(ErrorCode::Invalid))?;
+    ensure!(
+        bytes.len() <= RELAY_FILE_MAX as usize,
+        Fault(ErrorCode::TooLarge)
+    );
+    Ok(bytes.into())
+}
+
+#[test]
+fn relay_limit_checks_decoded_size_even_with_equal_encoded_lengths() {
+    let mut body = "A".repeat(ENCODED_MAX - 1);
+    body.push('=');
+    assert_eq!(decode(&body).unwrap().len(), RELAY_FILE_MAX as usize);
+    body.pop();
+    body.push('A');
+    assert!(matches!(
+        decode(&body).map_err(Fault::from),
+        Err(Fault(ErrorCode::TooLarge))
+    ));
+}
+
+// SQLite holds only the signed letter. Keep the opaque attachment across reconnects,
+// but never past the envelope's lifetime, even if the recipient stays offline.
+fn remember(ctx: &mut Ctx, id: u64, body: String, expires: i64) {
+    ctx.after(move |s| {
+        s.uploads.lock().unwrap().insert(id, body);
+        let uploads = Arc::downgrade(&s.uploads);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs((expires + 1 - now()).max(0) as u64)).await;
+            if let Some(map) = uploads.upgrade() {
+                map.lock().unwrap().remove(&id);
+            }
+        });
+    });
+}
 
 pub fn open(ctx: &Ctx, b: &BadgeBody, letter: &Letter) -> Result<OpenedLetter> {
     let e = hive_crypto::verify_by(&letter.envelope, &b.pubkey)?;
@@ -102,9 +141,22 @@ fn record(ctx: &mut Ctx, o: &OpenedLetter, target: &Device) -> Result<()> {
         &format!("Relay {:?}", e.action),
     )
 }
-pub fn send(ctx: &mut Ctx, b: &BadgeBody, client_ref: u64, letter: Letter) -> Result<()> {
+pub fn send(
+    ctx: &mut Ctx,
+    b: &BadgeBody,
+    client_ref: u64,
+    letter: Letter,
+    mut body_b64: Option<String>,
+) -> Result<()> {
     let o = open(ctx, b, &letter)?;
     let e = &o.envelope;
+    ensure!(
+        body_b64.is_some() == (e.action == Action::FilesPut),
+        Fault(ErrorCode::Invalid)
+    );
+    if let Some(body) = &body_b64 {
+        decode(body)?;
+    }
     let targets = match &e.to {
         Recipient::Server => {
             let reply = server_letters::execute(ctx, o)?;
@@ -136,6 +188,9 @@ pub fn send(ctx: &mut Ctx, b: &BadgeBody, client_ref: u64, letter: Letter) -> Re
             ],
         )?;
         let relay_id = ctx.db.last_insert_rowid() as u64;
+        if let Some(body) = body_b64.take() {
+            remember(ctx, relay_id, body, e.expires_at);
+        }
         ctx.send(
             &b.device_id,
             ServerFrame::SendAck {
@@ -148,6 +203,7 @@ pub fn send(ctx: &mut Ctx, b: &BadgeBody, client_ref: u64, letter: Letter) -> Re
             ServerFrame::Deliver {
                 relay_id,
                 letter: letter.clone(),
+                body_b64: None,
             },
         );
     }
@@ -166,13 +222,60 @@ pub fn pending(ctx: &mut Ctx, id: &DeviceId) -> Result<()> {
                 ServerFrame::Deliver {
                     relay_id: row.get(0)?,
                     letter,
+                    body_b64: None,
                 },
             );
         }
     }
     Ok(())
 }
-pub fn answer(ctx: &mut Ctx, b: &BadgeBody, id: u64, reply: Option<Signed<Reply>>) -> Result<()> {
+
+// Resolve queued uploads at write time, not once per connection. A restart loses
+// the attachment; never deliver the remaining header as an empty file.
+pub fn prepare(app: &App, frame: &mut ServerFrame) -> Result<bool> {
+    let ServerFrame::Deliver {
+        relay_id,
+        letter,
+        body_b64,
+    } = frame
+    else {
+        return Ok(true);
+    };
+    let e = letter.envelope.decode_unverified()?;
+    if e.expires_at < now() {
+        return Ok(false);
+    }
+    if *relay_id >= TRANSIENT {
+        return Ok(app.waiting.lock().unwrap().contains_key(relay_id));
+    }
+    if e.action == Action::FilesPut {
+        *body_b64 = app.uploads.lock().unwrap().get(relay_id).cloned();
+        return Ok(body_b64.is_some());
+    }
+    Ok(true)
+}
+
+pub fn revoke(ctx: &mut Ctx, device: &DeviceId) -> Result<()> {
+    let ids = ctx
+        .db
+        .prepare("DELETE FROM mail WHERE sender=?1 OR recipient=?1 RETURNING id")?
+        .query_map([device.as_str()], |row| row.get::<_, u64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ctx.after(move |s| {
+        let mut uploads = s.uploads.lock().unwrap();
+        for id in ids {
+            uploads.remove(&id);
+        }
+    });
+    Ok(())
+}
+pub fn answer(
+    ctx: &mut Ctx,
+    b: &BadgeBody,
+    id: u64,
+    reply: Option<Signed<Reply>>,
+    body_b64: Option<String>,
+) -> Result<()> {
     if id >= TRANSIENT {
         let mut map = ctx.app.waiting.lock().unwrap();
         let w = map.get(&id).context("not waiting")?;
@@ -180,17 +283,19 @@ pub fn answer(ctx: &mut Ctx, b: &BadgeBody, id: u64, reply: Option<Signed<Reply>
         let reply = reply.context("reply required")?;
         let r = verify_reply(&reply, &b.pubkey, &w.nonce)?;
         ensure!(r.from == b.device_id && r.to == w.sender && r.v == 1);
-        if w.download && r.ok {
-            let data = w.data.as_ref().context("no file")?;
-            ensure!(r.result["sha256"] == sha256_hex(data));
+        ensure!(body_b64.is_some() == (w.download && r.ok));
+        let data = body_b64.as_deref().map(decode).transpose()?;
+        if let Some(bytes) = &data {
+            let size = r.result.get("size");
+            let hash = r.result.get("sha256");
+            ensure!(size.is_some() || hash.is_some());
+            ensure!(size.is_none_or(|v| v == bytes.len() as u64));
+            ensure!(hash.is_none_or(|v| v == &sha256_hex(bytes)));
         }
         let w = map.remove(&id).unwrap();
         drop(map);
         ctx.after(move |_| {
-            let _ = w.tx.send(Answer {
-                reply,
-                data: w.data.filter(|_| r.ok),
-            });
+            let _ = w.tx.send(Answer { reply, data });
         });
     } else {
         let (raw, client): (String, String) = ctx.db.query_row(
@@ -203,14 +308,22 @@ pub fn answer(ctx: &mut Ctx, b: &BadgeBody, id: u64, reply: Option<Signed<Reply>
             let e = letter.envelope.decode_unverified()?;
             let r = verify_reply(&reply, &b.pubkey, &e.id)?;
             ensure!(r.from == b.device_id && r.to == e.from && r.v == 1);
+            ensure!(body_b64.is_some() == (e.action == Action::FilesGet && r.ok));
+            if let Some(body) = &body_b64 {
+                decode(body)?;
+            }
             ctx.send(
                 &e.from,
                 ServerFrame::DeliverReply {
                     client_ref: client.parse()?,
                     reply,
+                    body_b64,
                 },
             );
         }
+        ctx.after(move |s| {
+            s.uploads.lock().unwrap().remove(&id);
+        });
     }
     ctx.audit(
         AuditKind::Exec,
@@ -218,16 +331,6 @@ pub fn answer(ctx: &mut Ctx, b: &BadgeBody, id: u64, reply: Option<Signed<Reply>
         None,
         "Delivery acknowledged",
     )
-}
-// Binary companions carry an 8-byte big-endian relay id, never a filesystem path.
-pub fn binary(app: &App, id: &DeviceId, data: Bytes) -> Result<()> {
-    ensure!(data.len() >= 8 && data.len() <= RELAY_FILE_MAX as usize + 8);
-    let relay = u64::from_be_bytes(data[..8].try_into()?);
-    let mut map = app.waiting.lock().unwrap();
-    let w = map.get_mut(&relay).context("unknown transfer")?;
-    ensure!(&w.target == id && w.download && w.data.is_none() && w.expires >= now());
-    w.data = Some(data.slice(8..));
-    Ok(())
 }
 pub fn cancel(app: &crate::state::AppState, id: &DeviceId) {
     app.waiting
@@ -285,7 +388,7 @@ pub async fn browser(
                             && p.sha256 == sha256_hex(&bytes)
                             && e.body_sha256 == Some(p.sha256)
                     );
-                    Some(bytes)
+                    Some(STANDARD.encode(bytes))
                 }
                 Transfer::Download => {
                     ensure!(e.action == Action::FilesGet);
@@ -312,12 +415,18 @@ pub async fn browser(
                 nonce: e.id.clone(),
                 expires: e.expires_at,
                 download,
-                data: None,
                 tx,
             };
             ctx.app.waiting.lock().unwrap().insert(relay_id, w);
             ctx.after(move |s| {
-                if !s.send(&id, (ServerFrame::Deliver { relay_id, letter }, data)) {
+                if !s.send(
+                    &id,
+                    ServerFrame::Deliver {
+                        relay_id,
+                        letter,
+                        body_b64: data,
+                    },
+                ) {
                     s.waiting.lock().unwrap().remove(&relay_id);
                 }
             });

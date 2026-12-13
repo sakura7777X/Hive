@@ -1,4 +1,5 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use hive_crypto::{
     proofs::{new_web_key64, web_login_hash, web_login_token, web_proof},
     sha256_hex,
@@ -28,6 +29,7 @@ async fn owner_requires_matching_root_countersignature() {
         D::Send {
             client_ref: 1,
             letter: outer,
+            body_b64: None,
         },
     )
     .await;
@@ -44,6 +46,7 @@ async fn owner_requires_matching_root_countersignature() {
         D::Send {
             client_ref: 2,
             letter,
+            body_b64: None,
         },
     )
     .await;
@@ -258,20 +261,25 @@ async fn relay_files(l: &Lab, ws: &mut Socket, sk: &SigningKey, key: &PublicKey,
             }
         };
         let peer = async {
-            let S::Deliver { relay_id, .. } = until(ws, |f| matches!(f, S::Deliver { .. })).await
+            let S::Deliver {
+                relay_id, body_b64, ..
+            } = until(ws, |f| matches!(f, S::Deliver { .. })).await
             else {
                 panic!()
             };
-            let packet = [&relay_id.to_be_bytes()[..], bytes].concat();
-            if put {
-                assert_eq!(ws.next().await.unwrap().unwrap().into_data(), packet);
-            } else {
-                ws.send(Message::Binary(packet.into())).await.unwrap();
-            }
+            assert_eq!(body_b64, put.then(|| STANDARD.encode(bytes)));
             let reply =
                 l.a.writer()
-                    .reply(&id, &env.id, Ok(json!({"sha256":hash})), now());
-            send(ws, D::Reply { relay_id, reply }).await;
+                    .reply(&id, &env.id, Ok(json!({"size":bytes.len()})), now());
+            send(
+                ws,
+                D::Reply {
+                    relay_id,
+                    reply,
+                    body_b64: (!put).then(|| STANDARD.encode(bytes)),
+                },
+            )
+            .await;
         };
         let (response, ()) = tokio::join!(request, peer);
         assert_eq!(response.status(), 200);

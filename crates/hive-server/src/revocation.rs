@@ -150,10 +150,7 @@ fn apply(ctx: &mut Ctx, set: RevocationSet) -> Result<()> {
             )?;
             ctx.db
                 .execute("DELETE FROM sessions WHERE device=?", [id.as_str()])?;
-            ctx.db.execute(
-                "DELETE FROM mail WHERE sender=?1 OR recipient=?1",
-                [id.as_str()],
-            )?;
+            crate::mailbox::revoke(ctx, &id)?;
             ctx.after(move |s| {
                 s.live.lock().unwrap().remove(&id);
                 crate::mailbox::cancel(s, &id);

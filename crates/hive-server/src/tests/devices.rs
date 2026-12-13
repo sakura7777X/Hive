@@ -10,6 +10,30 @@ use hive_proto::{
 };
 
 #[tokio::test]
+async fn first_hello_registers_root_appointed_admin() {
+    let l = Lab::new().await;
+    let a = &l.a;
+    assert_eq!(a.chain.0.len(), 1);
+    let mut ws = l.hello(a, true).await;
+    let S::Welcome {
+        assignments,
+        directory,
+        ..
+    } = recv(&mut ws).await
+    else {
+        panic!()
+    };
+    let stored = l.device(a.id()).await;
+    assert!(!stored.revoked && stored.assignments() == assignments);
+    assert_eq!(assignments[0].ipv4, "10.88.0.2/24");
+    assert!(matches!(assignments[0].auth, RoadAuth::Secret { .. }));
+    assert_eq!(directory.len(), 1);
+    assert_eq!(directory[0].device_id, *a.id());
+    assert_eq!(directory[0].ipv4, stored.ip());
+    assert_eq!(directory[0].enc_pubkey, a.b.enc_pubkey);
+}
+
+#[tokio::test]
 async fn enrollment_reconnect_and_proof() {
     let l = Lab::new().await;
     let a = &l.a;
@@ -179,6 +203,7 @@ async fn offline_mail_and_signed_reply() {
             D::Send {
                 client_ref: 2,
                 letter,
+                body_b64: None,
             },
         )
         .await;
@@ -190,6 +215,7 @@ async fn offline_mail_and_signed_reply() {
         D::Send {
             client_ref: u64::MAX,
             letter: letter.clone(),
+            body_b64: None,
         },
     )
     .await;
@@ -201,6 +227,7 @@ async fn offline_mail_and_signed_reply() {
     let S::Deliver {
         relay_id: received,
         letter: actual,
+        body_b64: None,
     } = recv(&mut target).await
     else {
         panic!()
@@ -218,15 +245,95 @@ async fn offline_mail_and_signed_reply() {
         D::Reply {
             relay_id,
             reply: reply.clone(),
+            body_b64: None,
         },
     )
     .await;
     until(
         &mut ws,
-        |f| matches!(f,S::DeliverReply{client_ref:u64::MAX,reply:r} if r==&reply),
+        |f| matches!(f,S::DeliverReply{client_ref:u64::MAX,reply:r,body_b64:None} if r==&reply),
     )
     .await;
 }
+#[tokio::test]
+async fn relayed_files_survive_reconnect_and_only_live_until_ack_or_expiry() {
+    let l = Lab::new().await;
+    let a = &l.a;
+    let b = a.child("worker", Role::B);
+    let mut admin = l.connect(a).await;
+    let mut worker = l.connect(&b).await;
+    let upload = |body: &str, ttl| D::Send {
+        client_ref: 3,
+        letter: a.writer().letter(
+            Recipient::Device(b.id().clone()),
+            Action::FilesPut,
+            &(),
+            now(),
+            ttl,
+            None,
+            None,
+        ),
+        body_b64: Some(body.into()),
+    };
+    send(&mut admin, upload("not+padded", 60)).await;
+    until(&mut admin, |f| matches!(f, S::Error { .. })).await;
+    let opaque = "+/8=";
+    send(&mut admin, upload(opaque, 60)).await;
+    let S::SendAck { relay_id, .. } = until(&mut admin, |f| matches!(f, S::SendAck { .. })).await
+    else {
+        panic!()
+    };
+    let delivered = |f: &S| matches!(f,S::Deliver{relay_id:id,body_b64:Some(data),..} if *id == relay_id && data == opaque);
+    until(&mut worker, delivered).await;
+    let mut worker = l.connect(&b).await;
+    until(&mut worker, delivered).await;
+    send(&mut worker, D::Ack { relay_id }).await;
+    let letter = b.letter(Recipient::Device(a.id().clone()), Action::FilesGet, &());
+    let nonce = letter.envelope.decode_unverified().unwrap().id;
+    send(
+        &mut worker,
+        D::Send {
+            client_ref: 4,
+            letter,
+            body_b64: None,
+        },
+    )
+    .await;
+    let S::Deliver { relay_id, .. } = until(&mut admin, |f| matches!(f, S::Deliver { .. })).await
+    else {
+        panic!()
+    };
+    assert!(l.app.uploads.lock().unwrap().is_empty());
+    let reply = a
+        .writer()
+        .reply(b.id(), &nonce, Ok(json!({"size":1})), now());
+    send(
+        &mut admin,
+        D::Reply {
+            relay_id,
+            reply,
+            body_b64: Some(opaque.into()),
+        },
+    )
+    .await;
+    until(
+        &mut worker,
+        |f| matches!(f, S::DeliverReply { client_ref:4,body_b64:Some(data),.. } if data == opaque),
+    )
+    .await;
+    worker.close(None).await.unwrap();
+    send(&mut admin, upload(opaque, 1)).await;
+    until(&mut admin, |f| matches!(f, S::SendAck { .. })).await;
+    assert_eq!(l.app.uploads.lock().unwrap().len(), 1);
+    timeout(Duration::from_secs(4), async {
+        while !l.app.uploads.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn revoke_hold_release_restore() {
     let l = Lab::new().await;

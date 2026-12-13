@@ -3,7 +3,7 @@ use crate::{
     http::Fault,
     mailbox, now, revocation, rollout,
     roster::{self, Device},
-    state::{App, Channel, Packet},
+    state::{App, Channel},
 };
 use anyhow::{Result, bail, ensure};
 use axum::{
@@ -13,14 +13,12 @@ use axum::{
     },
     response::Response,
 };
-use bytes::BytesMut;
 use hive_crypto::{rand::random_secret_b64, verify_raw};
 use hive_proto::{
     PublicKey, Role,
     audit::AuditKind,
     badge::{BadgeBody, HolderKind},
     envelope::{DeskReply, ErrorCode},
-    limits::RELAY_FILE_MAX,
     ws::{DeviceFrame as D, ServerFrame as S, ws_auth_message},
 };
 use std::time::Duration;
@@ -29,22 +27,18 @@ use tokio::{
     time::{Instant, interval_at, sleep, timeout},
 };
 
+const JSON_LIMIT: usize = 2 * 1024 * 1024;
 pub async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
-    ws.max_frame_size(RELAY_FILE_MAX as usize + 8)
-        .max_message_size(RELAY_FILE_MAX as usize + 8)
+    let limit = JSON_LIMIT + mailbox::ENCODED_MAX;
+    ws.max_frame_size(limit)
+        .max_message_size(limit)
         .on_upgrade(move |socket| async move {
             let _ = run(app, socket).await;
         })
 }
-async fn write(socket: &mut WebSocket, (frame, body): Packet) -> Result<()> {
+async fn write(socket: &mut WebSocket, frame: S) -> Result<()> {
     let text = serde_json::to_string(&frame)?;
     socket.send(Message::Text(text.into())).await?;
-    if let (Some(data), S::Deliver { relay_id, .. }) = (body, frame) {
-        let mut out = BytesMut::with_capacity(8 + data.len());
-        out.extend_from_slice(&relay_id.to_be_bytes());
-        out.extend_from_slice(&data);
-        socket.send(Message::Binary(out.freeze())).await?;
-    }
     Ok(())
 }
 async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<BadgeBody> {
@@ -54,7 +48,7 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
         server_time: now(),
         server_version: env!("CARGO_PKG_VERSION").into(),
     };
-    write(socket, (challenge, None)).await?;
+    write(socket, challenge).await?;
     let Some(Ok(Message::Text(text))) = socket.recv().await else {
         bail!("hello required")
     };
@@ -103,7 +97,7 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
             drop(set);
             let key = id.clone();
             ctx.after(move |s| {
-                if tx.try_send((welcome, None)).is_ok()
+                if tx.try_send(welcome).is_ok()
                     && s.live.lock().unwrap().insert(key.clone(), tx).is_some()
                 {
                     mailbox::cancel(s, &key);
@@ -139,12 +133,13 @@ async fn run(app: App, mut socket: WebSocket) -> Result<()> {
             _=&mut silence=>break,
             _=ping.tick()=>{
                 let Some(tx)=weak.upgrade() else{break};
-                if app.current(id,&tx).is_err() || tx.try_send((S::Ping{at:now()},None)).is_err(){break}
+                if app.current(id,&tx).is_err() || tx.try_send(S::Ping{at:now()}).is_err(){break}
             }
             packet=rx.recv()=>{
-                let Some(packet)=packet else{break};
+                let Some(mut packet)=packet else{break};
                 let Some(tx)=weak.upgrade() else{break};
                 if app.current(id,&tx).is_err(){break}
+                if !mailbox::prepare(&app, &mut packet)? {continue}
                 if !matches!(timeout(Duration::from_secs(10),write(&mut socket,packet)).await,Ok(Ok(()))){break}
             }
             frame=socket.recv()=>{
@@ -154,17 +149,22 @@ async fn run(app: App, mut socket: WebSocket) -> Result<()> {
                 if app.current(id,&tx).is_err(){break}
                 let result=match msg{
                     Message::Close(_)=>break,
-                    Message::Text(text) if text.len()<=2*1024*1024=>{
+                    Message::Text(text)=>{
                         let Ok(f)=serde_json::from_str(&text) else{break};
+                        let bytes = match &f {
+                            D::Send { body_b64, .. } | D::Reply { body_b64, .. } => body_b64.as_ref().map_or(0, String::len),
+                            _ => 0,
+                        };
+                        if text.len() > JSON_LIMIT + bytes { break }
+                        drop(text);
                         dispatch(&app,&b,&tx,f).await
                     }
-                    Message::Binary(bytes)=>mailbox::binary(&app,id,bytes),
                     Message::Ping(_)|Message::Pong(_)=>continue,
                     _=>break
                 };
                 if let Err(err)=result{
                     let body=Fault::from(err).body();
-                    if tx.try_send((S::Error{code:body.code,message:body.message},None)).is_err(){break}
+                    if tx.try_send(S::Error{code:body.code,message:body.message}).is_err(){break}
                 }
             }
         }
@@ -192,7 +192,9 @@ async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()
     let id = b.device_id.clone();
     let tx = tx.clone();
     let err_ref = match &frame {
-        D::Send { client_ref, letter } => letter
+        D::Send {
+            client_ref, letter, ..
+        } => letter
             .envelope
             .decode_unverified()
             .ok()
@@ -217,13 +219,17 @@ async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()
                 match frame {
                     D::Heartbeat { hb } => heartbeat::store(ctx, d, hb),
                     D::RelayHeartbeat { hb, chain } => heartbeat::relay(ctx, &sender, chain, hb),
-                    D::Send { letter, client_ref } => {
-                        mailbox::send(ctx, &sender, client_ref, letter)
-                    }
-                    D::Reply { relay_id, reply } => {
-                        mailbox::answer(ctx, &sender, relay_id, Some(reply))
-                    }
-                    D::Ack { relay_id } => mailbox::answer(ctx, &sender, relay_id, None),
+                    D::Send {
+                        letter,
+                        client_ref,
+                        body_b64,
+                    } => mailbox::send(ctx, &sender, client_ref, letter, body_b64),
+                    D::Reply {
+                        relay_id,
+                        reply,
+                        body_b64,
+                    } => mailbox::answer(ctx, &sender, relay_id, Some(reply), body_b64),
+                    D::Ack { relay_id } => mailbox::answer(ctx, &sender, relay_id, None, None),
                     D::RejectEnrollment { invite_id, .. } => {
                         enroll::reject(ctx, &sender, invite_id)
                     }
@@ -253,7 +259,7 @@ async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()
             error: Some(error),
             result: serde_json::Value::Null,
         };
-        app.send(&b.device_id, (S::DeskReply { client_ref, reply }, None));
+        app.send(&b.device_id, S::DeskReply { client_ref, reply });
         return Ok(());
     }
     result
