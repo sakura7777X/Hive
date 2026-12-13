@@ -45,7 +45,9 @@ Then (device → desk):
   `letter.envelope.from == this device` (no forwarding of others' letters), then
   `send_ack { client_ref, relay_id }` and delivers (`deliver`) to the recipient now or when
   it connects, until the envelope expires. `request.submit` letters are additionally
-  stored in the inbox and copied to the owner's dashboard (D-05).
+  stored in the inbox and copied to the owner's dashboard (D-05). For a request,
+  `send_ack` means queued, not delivered or approved. The sender records the request ID
+  immediately; other operations still wait for an actual reply.
 - `reply { relay_id, reply }` / `ack { relay_id }` — route the reply back to the sender
   (`deliver_reply { client_ref, reply }` or to a waiting browser request).
 - `issue_badge`, `issue_web_badge`, `reject_enrollment`, `renew_badge` — issuers only (A).
@@ -84,6 +86,7 @@ Opened with `hive_crypto::open_letter(.., Me::Server, ..)`. Allowed senders per 
 
 | action | params | who |
 | --- | --- | --- |
+| `request.sync` | `{ "after": Nonce or null }` (optional cursor) | agent, own pending requests only |
 | `meta.set` | `MetaSetParams` | X (agent or browser) for any device; A for any device |
 | `invite.register` | `InviteRegisterParams` | A (the invite's issuer must equal the sender) |
 | `web.invite` | `WebInviteParams` | A |
@@ -91,6 +94,13 @@ Opened with `hive_crypto::open_letter(.., Me::Server, ..)`. Allowed senders per 
 | `rollout.start` | `RolloutStartParams` | A (manifest must verify with the update key) |
 | `relay.fallback` | `RelayFallbackParams` | A or X |
 | `held.release` | `HeldReleaseParams` | X |
+
+After reconnect, `request.sync` returns up to 16 `{ signed: Signed<AccessRequest>, chain: BadgeChain }`
+records in ascending request ID order. Use a fresh signed letter for each page with the last
+ID as `after`, until an empty array. The request's own expiry applies. The target verifies
+the chain, revocations, policy, signature, sender, recipient and times before inserting
+each ID once. An inbox record cannot execute a command or grant access. The original
+submission envelope is never extended or dispatched after expiry.
 
 The desk has no key, so it never signs answers. Over the WebSocket it answers a `send`
 whose letter is addressed to `"server"` with `desk_reply { client_ref, reply: DeskReply }`;

@@ -332,7 +332,7 @@ pub(crate) fn test_pair(dir: &std::path::Path) -> [Arc<Agent>; 2] {
     use hive_proto::ids::Role;
 
     let root = hive_crypto::RootKey::from_seed_for_tests(hive_crypto::random_bytes());
-    ["first", "second"].map(|name| {
+    let pair = ["first", "second"].map(|name| {
         let agent = Agent::open(AgentConfig {
             state_dir: Some(dir.join(name)),
             ..Default::default()
@@ -359,5 +359,20 @@ pub(crate) fn test_pair(dir: &std::path::Path) -> [Arc<Agent>; 2] {
             .unwrap();
         agent.set_identity(id);
         agent
-    })
+    });
+    for (agent, peer) in [(&pair[0], &pair[1]), (&pair[1], &pair[0])] {
+        let (_, b) = peer.me().unwrap();
+        agent.directory.set_desk(vec![hive_proto::ws::PeerEntry {
+            device_id: b.device_id,
+            name: b.name,
+            pubkey: b.pubkey,
+            enc_pubkey: b.enc_pubkey,
+            role: b.role,
+            manager: None,
+            ipv4: None,
+            peer_port: 7443,
+            revoked: false,
+        }]);
+    }
+    pair
 }

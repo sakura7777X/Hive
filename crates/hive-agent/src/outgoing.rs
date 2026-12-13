@@ -109,12 +109,14 @@ pub async fn to_desk<P: Serialize>(
     params: &P,
 ) -> anyhow::Result<hive_proto::envelope::DeskReply> {
     let letter = build(agent, Recipient::Server, action, params, 120, None, None)?;
+    let nonce = letter.envelope.decode_unverified()?.id;
     match agent
         .desk
         .letter(letter, None, Duration::from_secs(30))
         .await?
     {
-        DeskAnswer::Desk(d) => Ok(d),
+        DeskAnswer::Desk(d) if d.in_reply_to == nonce => Ok(d),
+        DeskAnswer::Desk(_) => anyhow::bail!("mismatched desk reply"),
         DeskAnswer::Reply { .. } => anyhow::bail!("unexpected device reply from the desk"),
     }
 }

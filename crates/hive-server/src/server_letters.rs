@@ -27,7 +27,16 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
     let e = opened.envelope;
     let id = &a.device_id;
     let p = e.params;
+    let mut result = serde_json::Value::Null;
     match (e.action, a.role) {
+        (Action::RequestSync, _) if a.holder == HolderKind::Agent => {
+            result = serde_json::to_value(crate::inbox::pending(
+                ctx,
+                id,
+                from_value(p)?,
+                crate::now(),
+            )?)?;
+        }
         (Action::MetaSet, Role::A | Role::X) => {
             let p: MetaSetParams = from_value(p)?;
             let mut d = Device::load(ctx.db, &p.device)?;
@@ -106,6 +115,6 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
         in_reply_to: e.id,
         ok: true,
         error: None,
-        result: serde_json::Value::Null,
+        result,
     })
 }
