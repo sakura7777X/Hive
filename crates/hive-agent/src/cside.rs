@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use hive_proto::badge::BadgeChain;
 use hive_proto::heartbeat::Heartbeat;
+use hive_proto::net::{NetKind, NetworkAssignment, RoadAuth};
 use hive_proto::revocation::{Restore, RevocationNotice};
 use hive_proto::signed::Signed;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,10 @@ use crate::agent::Agent;
 pub struct LineSyncRequest {
     pub hb: Signed<Heartbeat>,
     pub chain: BadgeChain,
+    /// Revision of the private-line config this C runs. A sync that arrives over the road
+    /// with a new revision proves the new road credential works (review F-03).
+    #[serde(default)]
+    pub road_revision: Option<u64>,
 }
 
 /// B → C.
@@ -29,11 +34,45 @@ pub struct LineSyncResponse {
     pub renewed: Option<BadgeChain>,
     /// The B's display name ("已连接到 …").
     pub manager_name: String,
+    /// A newer private-line config (a fresh road credential) to switch to.
+    #[serde(default)]
+    pub road: Option<NetworkAssignment>,
+}
+
+/// A C switched to a new line config and has not reached its B with it yet.
+struct Switch {
+    previous: NetworkAssignment,
+    at: tokio::time::Instant,
+}
+
+/// After switching, a C that cannot reach its B for this long goes back to the previous
+/// config (whose credential the B keeps valid until the new one is confirmed).
+const SWITCH_BACK_AFTER: Duration = Duration::from_secs(90);
+
+/// The private-line config this C runs.
+fn line_assignment(agent: &Agent) -> Option<NetworkAssignment> {
+    agent
+        .road
+        .assignments()
+        .into_iter()
+        .find(|a| matches!(a.kind, NetKind::CLine { .. }))
+}
+
+/// Accept only a renewal of the same line from our own B: same network, same address, a
+/// credential, a higher revision. Everything else about the line is the B's to decide.
+fn acceptable_update(current: &NetworkAssignment, new: &NetworkAssignment) -> bool {
+    new.id == current.id
+        && new.kind == current.kind
+        && new.network_name == current.network_name
+        && new.ipv4 == current.ipv4
+        && matches!(new.auth, RoadAuth::Credential { .. })
+        && new.revision > current.revision
 }
 
 pub async fn run(agent: Arc<Agent>) {
     let mut sampler = crate::heartbeat::Sampler::new(&agent.paths.shelves);
     let mut tick = tokio::time::interval(Duration::from_secs(hive_proto::limits::HEARTBEAT_SECS));
+    let mut switch: Option<Switch> = None;
     loop {
         tick.tick().await;
         let Some(id) = agent.identity() else { continue };
@@ -49,13 +88,42 @@ pub async fn run(agent: Arc<Agent>) {
         let req = LineSyncRequest {
             hb: id.key.sign(&hb),
             chain,
+            road_revision: line_assignment(&agent).map(|a| a.revision),
         };
         match pc
             .line_post::<_, LineSyncResponse>(ip, link.b_port, "/peer/v1/line/sync", &req)
             .await
         {
-            Ok(resp) => apply(&agent, resp),
-            Err(e) => tracing::info!("managing device unreachable: {e}"),
+            Ok(resp) => {
+                switch = None; // whatever we run now reaches the B
+                if let Some(new) = resp.road.clone()
+                    && let Some(current) = line_assignment(&agent)
+                    && acceptable_update(&current, &new)
+                {
+                    match agent.road.apply(id.device_id.as_str(), vec![new]).await {
+                        Ok(_) => {
+                            switch = Some(Switch {
+                                previous: current,
+                                at: tokio::time::Instant::now(),
+                            })
+                        }
+                        Err(e) => tracing::warn!("new private-line config refused: {e}"),
+                    }
+                }
+                apply(&agent, resp);
+            }
+            Err(e) => {
+                tracing::info!("managing device unreachable: {e}");
+                if let Some(s) = switch.take_if(|s| s.at.elapsed() >= SWITCH_BACK_AFTER) {
+                    tracing::warn!(
+                        "the new private-line config does not reach the B: switching back"
+                    );
+                    let _ = agent
+                        .road
+                        .apply(id.device_id.as_str(), vec![s.previous])
+                        .await;
+                }
+            }
         }
     }
 }
@@ -89,4 +157,58 @@ fn apply(agent: &Agent, resp: LineSyncResponse) {
         }
     }
     let _ = agent.store.kv_set("manager_name", &resp.manager_name);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hive_proto::net::{AssignmentPhase, RelayData};
+
+    fn line(revision: u64) -> NetworkAssignment {
+        NetworkAssignment {
+            id: "cline:c7-ab12".into(),
+            kind: NetKind::CLine {
+                b: hive_proto::DeviceId::parse("b2-7f3a").unwrap(),
+                c: hive_proto::DeviceId::parse("c7-ab12").unwrap(),
+            },
+            network_name: "hv-Line1".into(),
+            auth: RoadAuth::Credential {
+                credential: "OLD".into(),
+            },
+            ipv4: "10.89.3.2/29".into(),
+            peers: vec![],
+            listeners: vec![],
+            relay_data: RelayData::Normal,
+            private_mode: true,
+            secure_mode: true,
+            relay_network_whitelist: None,
+            revision,
+            phase: AssignmentPhase::Active,
+        }
+    }
+
+    #[test]
+    fn only_a_renewal_of_the_same_line_is_accepted() {
+        let current = line(1);
+        let mut renewed = line(2);
+        renewed.auth = RoadAuth::Credential {
+            credential: "NEW".into(),
+        };
+        assert!(acceptable_update(&current, &renewed));
+        assert!(!acceptable_update(&current, &line(1)), "not newer");
+        let mut other_net = renewed.clone();
+        other_net.network_name = "hv-Elsewhere".into();
+        assert!(!acceptable_update(&current, &other_net));
+        let mut other_ip = renewed.clone();
+        other_ip.ipv4 = "10.89.4.2/29".into();
+        assert!(!acceptable_update(&current, &other_ip));
+        let mut secret = renewed.clone();
+        secret.auth = RoadAuth::Secret {
+            network_secret: "abc".into(),
+        };
+        assert!(
+            !acceptable_update(&current, &secret),
+            "a C never holds the secret"
+        );
+    }
 }

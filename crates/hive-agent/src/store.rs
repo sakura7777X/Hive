@@ -90,6 +90,11 @@ const MIGRATIONS: &[&str] = &[
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );",
+    // 2 — private-line road credentials are renewed like the main network's (review F-03)
+    "ALTER TABLE clines ADD COLUMN credential_expires INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE clines ADD COLUMN pending_credential_id TEXT;
+    ALTER TABLE clines ADD COLUMN c_revision INTEGER NOT NULL DEFAULT 1;
+    UPDATE clines SET credential_expires = created_at + 2592000 WHERE credential_expires = 0;",
 ];
 
 /// Thread-safe handle to the database.
