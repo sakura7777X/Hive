@@ -29,6 +29,14 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
     let p = e.params;
     let mut result = serde_json::Value::Null;
     match (e.action, a.role) {
+        (Action::ExecResult, _) if a.holder == HolderKind::Agent => {
+            result = serde_json::to_value(crate::mailbox::lookup(
+                ctx,
+                id,
+                from_value(p)?,
+                crate::now(),
+            )?)?;
+        }
         (Action::RequestSync, _) if a.holder == HolderKind::Agent => {
             result = serde_json::to_value(crate::inbox::pending(
                 ctx,

@@ -68,6 +68,54 @@ fn sealed_file_at_plaintext_limit_fits_both_directions() {
 }
 
 #[tokio::test]
+async fn exec_reply_survives_expired_delivery_without_reviving_it() {
+    let (app, a, b) = Lab::offline().await;
+    let (a, b, nonce, signed) = app
+        .tx(move |ctx| {
+            let t = now();
+            let letter = a.writer().letter(
+                Recipient::Device(b.id().clone()),
+                Action::ExecRun,
+                &json!({"argv":["test"]}),
+                t,
+                120,
+                None,
+                None,
+            );
+            let nonce = letter.envelope.decode_unverified()?.id;
+            crate::mailbox::send(ctx, &a.b, 7, letter, None)?;
+            let relay_id = ctx.db.query_row("SELECT id FROM mail", [], |r| r.get(0))?;
+            assert_eq!(
+                ctx.db
+                    .execute("DELETE FROM mail WHERE expires<?", [t + 180])?,
+                1
+            );
+            let signed = b
+                .writer()
+                .reply(a.id(), &nonce, Ok(json!({"exit_code":0})), t + 180);
+            crate::mailbox::answer(ctx, &b.b, relay_id, Some(signed.clone()), None)?;
+            Ok((a, b, nonce, signed))
+        })
+        .await
+        .unwrap();
+    app.tx(move |ctx| {
+        let p = json!({"exec_id":nonce});
+        let fetch = |ctx: &mut crate::state::Ctx, sender: &Agent| -> anyhow::Result<Value> {
+            let letter = sender.letter(Recipient::Server, Action::ExecResult, &p);
+            let opened = crate::mailbox::open(ctx, &sender.b, &letter)?;
+            Ok(crate::server_letters::execute(ctx, opened)?.result)
+        };
+        assert!(fetch(ctx, &b).is_err());
+        assert!(fetch(ctx, &a)? == serde_json::to_value(signed)?);
+        ctx.app.completions.lock().unwrap().expire(now() + 301);
+        assert!(fetch(ctx, &a).is_err());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn first_hello_registers_root_appointed_admin() {
     let l = Lab::new().await;
     let a = &l.a;

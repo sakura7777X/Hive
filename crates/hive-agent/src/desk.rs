@@ -574,7 +574,109 @@ fn reach_signature(road: &hive_proto::heartbeat::RoadStatus) -> String {
 mod tests {
     use super::*;
     use hive_proto::envelope::Action;
+    use hive_proto::exec::{ExecEvent, ExecParams, ExecResult};
     use hive_proto::grant::{AccessRequest, PendingRequest, RequestKind};
+
+    #[tokio::test(start_paused = true)]
+    async fn relayed_exec_recovers_signed_result_without_resubmission() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = crate::agent::test_pair(dir.path());
+        let target = b.identity().unwrap();
+        for seconds in [44, 60, 180, 1000] {
+            let (tx, mut rx) = mpsc::channel(8);
+            a.desk.set_tx(Some(tx));
+            let mut params: ExecParams =
+                serde_json::from_value(serde_json::json!({"argv":["test"]})).unwrap();
+            if seconds == 1000 {
+                params.timeout_secs = Some(1100);
+            }
+            let mut exits = 0;
+            let call = crate::ops::exec(&a, &target.device_id, params, |ev| {
+                if matches!(ev, ExecEvent::Exit { .. }) {
+                    exits += 1;
+                }
+            });
+            let desk = async {
+                let Some(DeviceFrame::Send {
+                    client_ref, letter, ..
+                }) = rx.recv().await
+                else {
+                    panic!()
+                };
+                let e = letter.envelope.decode_unverified().unwrap();
+                assert_eq!(e.action, Action::ExecRun);
+                assert!(e.expires_at - e.issued_at <= 900);
+                let result = ExecResult {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    duration_ms: seconds * 1000,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    truncated: false,
+                    stdout_bytes: 0,
+                    stderr_bytes: 0,
+                    output_sha256: hive_crypto::sha256_hex(&[]),
+                };
+                let reply = target.letters().unwrap().reply(
+                    &e.from,
+                    &e.id,
+                    Ok(serde_json::to_value(result).unwrap()),
+                    crate::now(),
+                );
+                let start = tokio::time::Instant::now();
+                if seconds == 44 {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    a.desk
+                        .resolve_letter(client_ref, DeskAnswer::Reply { reply, body: None });
+                    return;
+                }
+                loop {
+                    let Some(DeviceFrame::Send {
+                        client_ref, letter, ..
+                    }) = rx.recv().await
+                    else {
+                        panic!()
+                    };
+                    let q = hive_crypto::verify_by(
+                        &letter.envelope,
+                        &a.identity().unwrap().key.public(),
+                    )
+                    .unwrap();
+                    assert_eq!(serde_json::to_value(q.action).unwrap(), "exec.result");
+                    assert_ne!(q.id, e.id);
+                    assert_eq!(q.params["exec_id"], e.id.as_str());
+                    let done = start.elapsed().as_secs() >= seconds;
+                    a.desk.resolve_letter(
+                        client_ref,
+                        DeskAnswer::Desk(DeskReply {
+                            in_reply_to: q.id,
+                            ok: true,
+                            error: None,
+                            result: if done {
+                                serde_json::to_value(&reply).unwrap()
+                            } else {
+                                serde_json::Value::Null
+                            },
+                        }),
+                    );
+                    if done {
+                        break;
+                    }
+                }
+            };
+            let (_, result) = tokio::try_join!(
+                async {
+                    desk.await;
+                    Ok(())
+                },
+                call
+            )
+            .unwrap();
+            assert_eq!(result.duration_ms, seconds * 1000);
+            assert_eq!(exits, 1);
+        }
+    }
 
     #[tokio::test]
     async fn sync_after_an_hour_imports_only_live_signed_requests_once() {

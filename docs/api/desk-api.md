@@ -87,6 +87,7 @@ Opened with `hive_crypto::open_letter(.., Me::Server, ..)`. Allowed senders per 
 | action | params | who |
 | --- | --- | --- |
 | `request.sync` | `{ "after": Nonce or null }` (optional cursor) | agent, own pending requests only |
+| `exec.result` | `{ "exec_id": Nonce }` (original `exec.run` letter ID) | original submitting agent only |
 | `meta.set` | `MetaSetParams` | X (agent or browser) for any device; A for any device |
 | `invite.register` | `InviteRegisterParams` | A (the invite's issuer must equal the sender) |
 | `web.invite` | `WebInviteParams` | A |
@@ -101,6 +102,15 @@ ID as `after`, until an empty array. The request's own expiry applies. The targe
 the chain, revocations, policy, signature, sender, recipient and times before inserting
 each ID once. An inbox record cannot execute a command or grant access. The original
 submission envelope is never extended or dispatched after expiry.
+
+For relayed device commands the original envelope only authorizes **starting** the job.
+The desk keeps a separate reply route until its expiry plus the requested execution
+timeout (default 600 s) and 60 s for cleanup and delivery. It still sends `deliver_reply`.
+If that live wait ends without a reply, the caller uses fresh `exec.result` letters:
+`result` is null while pending or the target's `Signed<Reply>` on completion. The caller
+checks its signature, both device IDs and the original command ID. Unknown, unauthorized
+or expired IDs return an error. The desk keeps the latest 64 signed completions in memory
+for up to five minutes, not in backups. Restarting the desk clears this cache.
 
 The desk has no key, so it never signs answers. Over the WebSocket it answers a `send`
 whose letter is addressed to `"server"` with `desk_reply { client_ref, reply: DeskReply }`;

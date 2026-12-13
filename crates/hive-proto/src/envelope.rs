@@ -66,6 +66,8 @@ pub enum Action {
     #[serde(rename = "net.reconnect")]
     NetReconnect,
     // --- addressed to the front desk (`to: "server"`) ---
+    #[serde(rename = "exec.result")]
+    ExecResult,
     #[serde(rename = "request.sync")]
     RequestSync,
     #[serde(rename = "meta.set")]
@@ -105,7 +107,8 @@ impl Action {
             // (see `grant` module), not by the matrix.
             Action::RequestDecide | Action::GrantDeliver => return None,
             // Server-addressed actions are checked by the front desk.
-            Action::RequestSync
+            Action::ExecResult
+            | Action::RequestSync
             | Action::MetaSet
             | Action::InviteRegister
             | Action::RolloutStart
@@ -125,7 +128,8 @@ impl Action {
     pub fn is_server_action(self) -> bool {
         matches!(
             self,
-            Action::RequestSync
+            Action::ExecResult
+                | Action::RequestSync
                 | Action::MetaSet
                 | Action::InviteRegister
                 | Action::RolloutStart

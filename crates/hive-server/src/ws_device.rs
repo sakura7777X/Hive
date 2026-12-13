@@ -21,7 +21,7 @@ use hive_proto::{
     PublicKey, Recipient, Role,
     audit::AuditKind,
     badge::{BadgeBody, HolderKind},
-    envelope::{DeskReply, ErrorCode},
+    envelope::{Action, DeskReply, ErrorCode},
     limits::{DESK_FRAME_MAX, DESK_JSON_MAX},
     ws::{DeviceFrame as D, ServerFrame as S, ws_auth_message},
 };
@@ -219,7 +219,10 @@ async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()
             .envelope
             .decode_unverified()
             .ok()
-            .filter(|e| matches!(e.to, Recipient::Server | Recipient::Broadcast))
+            .filter(|e| {
+                e.action == Action::ExecRun
+                    || matches!(e.to, Recipient::Server | Recipient::Broadcast)
+            })
             .map(|e| (*client_ref, e.id)),
         _ => None,
     };

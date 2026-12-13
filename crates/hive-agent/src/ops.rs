@@ -291,7 +291,10 @@ pub async fn exec(
     let grant = grant_for(agent, to, Capability::Exec);
     let ttl = params
         .timeout_secs
-        .map(|s| (s as i64 + 60).min(hive_proto::limits::ENVELOPE_MAX_TTL_SECS))
+        .map(|s| {
+            s.saturating_add(60)
+                .min(hive_proto::limits::ENVELOPE_MAX_TTL_SECS as u64) as i64
+        })
         .unwrap_or(120);
     let letter = build(
         agent,
@@ -313,12 +316,12 @@ pub async fn exec(
             })
             .await;
         match (res, result) {
-            (Ok(()), Some(r)) => return Ok(r),
+            (_, Some(r)) => return Ok(r),
             (Ok(()), None) => anyhow::bail!("the command ended without a result"),
             (Err(e), _) => tracing::info!("road exec on {to} failed ({e}); using the front desk"),
         }
     }
-    let v = into_result(outgoing::send(agent, &t, letter).await?)?;
+    let v = into_result(outgoing::relay_exec(agent, &t, letter, &params).await?)?;
     let r: ExecResult = serde_json::from_value(v)?;
     on_event(ExecEvent::Exit { result: r.clone() });
     Ok(r)

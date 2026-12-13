@@ -18,11 +18,13 @@ fn tick(ctx: &mut Ctx) -> Result<()> {
     for sql in [
         "DELETE FROM replay WHERE expires<?",
         "DELETE FROM mail WHERE expires<?",
+        "DELETE FROM exec_wait WHERE expires<?",
         "DELETE FROM sessions WHERE expires<?",
         "DELETE FROM challenges WHERE expires<?",
     ] {
         ctx.db.execute(sql, [now()])?;
     }
+    ctx.app.completions.lock().unwrap().expire(now());
     Ok(())
 }
 async fn hourly(app: &App) -> Result<()> {

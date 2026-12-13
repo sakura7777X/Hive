@@ -1,3 +1,8 @@
+mod jobs;
+
+pub use jobs::Completions;
+pub(crate) use jobs::lookup;
+
 use crate::{
     db::json,
     http::Fault,
@@ -177,6 +182,9 @@ pub fn send(
             let target = Device::load(ctx.db, id)?;
             record(ctx, &o, &target)?;
             let relay_id = enqueue(ctx, &o, id, client_ref, &letter)?;
+            if e.action == Action::ExecRun {
+                jobs::track(ctx, relay_id, e, id, client_ref)?;
+            }
             if let Some(body) = body_b64 {
                 remember(ctx, relay_id, body, e.expires_at);
             }
@@ -327,6 +335,7 @@ pub fn prepare(app: &App, frame: &mut ServerFrame) -> Result<bool> {
 }
 
 pub fn revoke(ctx: &mut Ctx, device: &DeviceId) -> Result<()> {
+    jobs::revoke(ctx, device)?;
     let ids = ctx
         .db
         .prepare("DELETE FROM mail WHERE sender=?1 OR recipient=?1 RETURNING id")?
@@ -371,7 +380,7 @@ pub fn answer(
         ctx.after(move |_| {
             let _ = w.tx.send(Answer { reply, data });
         });
-    } else {
+    } else if !jobs::complete(ctx, b, id, reply.as_ref(), body_b64.is_some(), now())? {
         let (raw, client): (String, String) = ctx.db.query_row(
             "DELETE FROM mail WHERE id=? AND recipient=? AND expires>=? RETURNING letter,client",
             params![id, b.device_id.as_str(), now()],

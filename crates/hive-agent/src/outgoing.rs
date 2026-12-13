@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use hive_proto::envelope::{Action, Letter, Reply};
+use hive_proto::exec::{ExecParams, ExecResultParams};
 use hive_proto::grant::Grant;
 use hive_proto::ids::{DeviceId, Recipient};
 use hive_proto::keys::PublicKey;
@@ -100,6 +101,48 @@ pub async fn send(agent: &Agent, t: &Target, letter: Letter) -> anyhow::Result<R
                 .unwrap_or_else(|| "no answer".into())
         ),
     }
+}
+
+/// Submit once. If the live reply is lost, only query the original job; never
+/// send another execution instruction or use the old envelope for a lookup.
+pub(crate) async fn relay_exec(
+    agent: &Agent,
+    t: &Target,
+    letter: Letter,
+    params: &ExecParams,
+) -> anyhow::Result<Reply> {
+    anyhow::ensure!(agent.desk.is_connected(), "front desk unreachable");
+    let e = letter.envelope.decode_unverified()?;
+    let query = ExecResultParams { exec_id: e.id };
+    let remaining = (e.expires_at - crate::now()).max(0) as u64;
+    let budget = Duration::from_secs(remaining.saturating_add(params.reply_window_secs()));
+    let start = tokio::time::Instant::now();
+    let signed = match agent
+        .desk
+        .letter(letter, None, Duration::from_secs(45))
+        .await
+    {
+        Ok(DeskAnswer::Reply { reply, .. }) => reply,
+        Ok(DeskAnswer::Desk(_)) => anyhow::bail!("command submission refused"),
+        Err(_) => loop {
+            anyhow::ensure!(start.elapsed() < budget, "command result timed out");
+            if agent.desk.is_connected()
+                && let Ok(d) = to_desk(agent, Action::ExecResult, &query).await
+            {
+                anyhow::ensure!(d.ok, "command result unavailable");
+                if !d.result.is_null() {
+                    break serde_json::from_value(d.result)?;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        },
+    };
+    let r = hive_crypto::verify_reply(&signed, &t.pubkey, &query.exec_id)?;
+    anyhow::ensure!(
+        r.v == hive_proto::PROTO_VERSION && r.from == t.id && r.to == e.from,
+        "mismatched command reply"
+    );
+    Ok(r)
 }
 
 /// Letters to the desk itself (`to: "server"`).
