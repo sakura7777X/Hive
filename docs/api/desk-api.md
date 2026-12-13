@@ -63,6 +63,19 @@ Then (device → desk):
 Desk → device additionally: `assignments` (changed road config), `directory` (roster
 changes), `rollout`, `badge_renewed`, `notify`, `ping` every 25 s.
 
+Relayed file bytes ride in the optional `body_b64` field of `send` / `deliver` / `reply` /
+`deliver_reply` (≤ 50 MB). Device ↔ device bytes are sealed with `hive_crypto::seal`
+(the `files.put` letter's `body_sha256` is the hash of the plaintext).
+
+Desktop app reads: a device may send `ui_query { query_ref, path }` (read-only `/ui/v1/...`
+GET paths) and gets `ui_answer { query_ref, status, body }`, computed as if that device were
+the viewer; `ui_subscribe { on }` turns on `ui_event` pushes. This lets the desktop app show
+the dashboard without a separate login.
+
+Unknown devices: a `hello` with a valid chain (root-anchored, not revoked) from a device the
+roster does not know is accepted and registered (IP + assignment). This covers appointing an
+A with the root key, and rebuilding the roster after losing the database (D-13).
+
 ## 3. Letters addressed to the desk (`to: "server"`)
 
 Opened with `hive_crypto::open_letter(.., Me::Server, ..)`. Allowed senders per action:

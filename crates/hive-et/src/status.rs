@@ -59,10 +59,11 @@ pub fn net_status(
 }
 
 fn classify(r: &RouteRow, peer: Option<&PeerRow>, hints: &PathHints) -> PathKind {
-    if let (Some(vps), Some(hop)) = (&hints.vps_hostname, &r.next_hop_hostname) {
-        if hop == vps && r.hostname != *vps {
-            return PathKind::Fallback;
-        }
+    if let (Some(vps), Some(hop)) = (&hints.vps_hostname, &r.next_hop_hostname)
+        && hop == vps
+        && r.hostname != *vps
+    {
+        return PathKind::Fallback;
     }
     match (&r.next_hop_hostname, r.path_len) {
         (None, _) | (_, 0 | 1) => {

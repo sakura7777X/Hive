@@ -40,6 +40,12 @@ impl DeviceKey {
         Signed::from_parts(&bytes, self.public(), sig)
     }
 
+    /// The raw 32-byte seed, for building TLS key material in-process (`hive-agent::tls`).
+    /// Never write it anywhere except the agent's own key file.
+    pub fn expose_seed(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.0.to_bytes())
+    }
+
     /// `ed25519-seed:<b64url>` — store only in a file readable by the agent.
     pub fn to_secret_string(&self) -> Zeroizing<String> {
         let seed = Zeroizing::new(self.0.to_bytes());

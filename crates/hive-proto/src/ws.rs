@@ -36,6 +36,9 @@ pub struct PeerEntry {
     pub manager: Option<DeviceId>,
     pub name: String,
     pub pubkey: PublicKey,
+    /// X25519 key from the badge (to seal files relayed through the desk).
+    #[serde(default)]
+    pub enc_pubkey: Option<crate::keys::EncPublicKey>,
     /// Address on the main network, if any.
     pub ipv4: Option<String>,
     pub peer_port: u16,
@@ -76,6 +79,7 @@ pub struct Notification {
 }
 
 /// Front desk → device.
+#[allow(clippy::large_enum_variant)] // short-lived frames; boxing would only add noise
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerFrame {
@@ -103,14 +107,29 @@ pub enum ServerFrame {
         restores: Vec<Signed<Restore>>,
     },
     /// A letter for this device from the mailbox. Answer with `Reply` or `Ack`.
+    /// `body_b64` carries the bytes of a relayed `files.put` (≤ `limits::RELAY_FILE_MAX`).
     Deliver {
         relay_id: u64,
         letter: Letter,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_b64: Option<String>,
     },
-    /// The answer to a letter this device sent with `Send`.
+    /// The answer to a letter this device sent with `Send` (`body_b64`: bytes of a relayed `files.get`).
     DeliverReply {
         client_ref: u64,
         reply: Signed<Reply>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_b64: Option<String>,
+    },
+    /// Answer to a `UiQuery` (the desktop app reading dashboard data through its agent).
+    UiAnswer {
+        query_ref: u64,
+        status: u16,
+        body: serde_json::Value,
+    },
+    /// Live dashboard event for a device that sent `UiSubscribe { on: true }`.
+    UiEvent {
+        event: crate::ui::UiEvent,
     },
     /// The desk's own answer to a `Send` whose letter was addressed to `"server"`.
     DeskReply {
@@ -153,6 +172,7 @@ pub enum ServerFrame {
 }
 
 /// Device → front desk.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum DeviceFrame {
@@ -175,11 +195,26 @@ pub enum DeviceFrame {
     Send {
         client_ref: u64,
         letter: Letter,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_b64: Option<String>,
     },
     /// Answer to a `Deliver`.
     Reply {
         relay_id: u64,
         reply: Signed<Reply>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body_b64: Option<String>,
+    },
+    /// Read-only UI API request on behalf of this device's own desktop app
+    /// (`method` is always `GET`; `path` like `/ui/v1/devices`). The desk answers with
+    /// `UiAnswer`, computing `viewer_capabilities` for this device.
+    UiQuery {
+        query_ref: u64,
+        path: String,
+    },
+    /// Start/stop receiving `UiEvent` frames (desktop app open/closed).
+    UiSubscribe {
+        on: bool,
     },
     Ack {
         relay_id: u64,

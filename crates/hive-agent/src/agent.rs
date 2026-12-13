@@ -1,0 +1,297 @@
+//! Shared state of the running agent and its main loop.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use hive_crypto::{ReplayCache, RevocationSet};
+use hive_proto::badge::BadgeBody;
+use hive_proto::heartbeat::{Busy, Heartbeat, Metrics};
+use hive_proto::ids::{DeviceId, Platform};
+use hive_proto::ui::{LocalSettings, UiEvent};
+use hive_proto::ws::Notification;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+use crate::audit::Audit;
+use crate::config::AgentConfig;
+use crate::desk::DeskLink;
+use crate::directory::Directory;
+use crate::files::Shelves;
+use crate::grants::Grants;
+use crate::identity::Identity;
+use crate::paths::Paths;
+use crate::peer_client::PeerClient;
+use crate::road::Road;
+use crate::store::Store;
+use crate::tls::PinStore;
+
+pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Work in progress (for heartbeats and idle detection).
+#[derive(Default)]
+pub struct BusyCounters {
+    pub transfers: AtomicU32,
+    pub execs: AtomicU32,
+    pub shells: AtomicU32,
+}
+
+impl BusyCounters {
+    pub fn snapshot(&self) -> Busy {
+        Busy {
+            transfers: self.transfers.load(Ordering::Relaxed),
+            execs: self.execs.load(Ordering::Relaxed),
+            shells: self.shells.load(Ordering::Relaxed),
+            user_idle_secs: None,
+        }
+    }
+}
+
+/// RAII guard for one busy unit.
+pub struct BusyGuard<'a>(&'a AtomicU32);
+
+impl<'a> BusyGuard<'a> {
+    pub fn new(c: &'a AtomicU32) -> Self {
+        c.fetch_add(1, Ordering::Relaxed);
+        Self(c)
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub struct Agent {
+    pub cfg: AgentConfig,
+    pub paths: Paths,
+    pub store: Store,
+    pub audit: Audit,
+    pub shelves: Shelves,
+    pub grants: Grants,
+    pub directory: Directory,
+    pub road: Road,
+    pub desk: DeskLink,
+    pub revocations: RwLock<RevocationSet>,
+    pub replay: Mutex<ReplayCache>,
+    pub busy: BusyCounters,
+    pub execs: Mutex<HashMap<String, (DeviceId, CancellationToken)>>,
+    pub ui_events: broadcast::Sender<UiEvent>,
+    pub notifications: Mutex<VecDeque<Notification>>,
+    pub clock_skew: AtomicI64,
+    pub hb_seq: AtomicU64,
+    pub last_metrics: Mutex<Option<Metrics>>,
+    pub local_token: String,
+    identity: RwLock<Option<Identity>>,
+    peers: RwLock<Option<PeerClient>>,
+    settings: RwLock<LocalSettings>,
+    next_note: AtomicU64,
+}
+
+impl Agent {
+    pub fn open(cfg: AgentConfig) -> anyhow::Result<Arc<Self>> {
+        crate::tls::install_provider();
+        let paths = Paths::resolve(&cfg);
+        paths.prepare()?;
+        let store = Store::open(&paths.database())?;
+        let identity = Identity::load(&paths)?;
+        let revocations = std::fs::read_to_string(paths.revocations())
+            .ok()
+            .and_then(|t| RevocationSet::from_json(&t).ok())
+            .unwrap_or_default();
+        let pins = Arc::new(PinStore::default());
+        let directory = Directory::new(pins);
+        if let Ok(t) = std::fs::read_to_string(paths.directory()) {
+            directory.load_json(&t);
+        }
+        let settings = store
+            .kv_get("settings")?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(LocalSettings {
+                public_shelf_open: true,
+                update_window: Some((3, 5)),
+                notify_file_arrived: true,
+            });
+        let local_token = load_or_create_token(&paths)?;
+        let (ui_events, _) = broadcast::channel(256);
+        let agent = Arc::new(Agent {
+            road: Road::new(paths.clone(), cfg.clone()),
+            audit: Audit::new(store.clone()),
+            shelves: Shelves::new(paths.clone(), store.clone()),
+            grants: Grants::new(store.clone()),
+            desk: DeskLink::new(),
+            directory,
+            revocations: RwLock::new(revocations),
+            replay: Mutex::new(ReplayCache::new(100_000)),
+            busy: BusyCounters::default(),
+            execs: Mutex::new(HashMap::new()),
+            ui_events,
+            notifications: Mutex::new(VecDeque::new()),
+            clock_skew: AtomicI64::new(0),
+            hb_seq: AtomicU64::new(0),
+            last_metrics: Mutex::new(None),
+            local_token,
+            identity: RwLock::new(None),
+            peers: RwLock::new(None),
+            settings: RwLock::new(settings),
+            next_note: AtomicU64::new(1),
+            cfg,
+            paths,
+            store,
+        });
+        if let Some(id) = identity {
+            agent.set_identity(id);
+        }
+        Ok(agent)
+    }
+
+    pub fn identity(&self) -> Option<Identity> {
+        self.identity.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Install a (new) identity: saves it, refreshes the peer client and folders.
+    pub fn set_identity(&self, id: Identity) {
+        if let Err(e) = id.save(&self.paths) {
+            tracing::error!("saving identity failed: {e}");
+        }
+        if let Some(role) = id.role() {
+            self.shelves.ensure_layout(role);
+        }
+        match PeerClient::new(
+            &id.key,
+            self.directory.pins(),
+            self.road.no_tun().then_some(self.cfg.peer_port + 3),
+        ) {
+            Ok(pc) => {
+                if let Ok(mut p) = self.peers.write() {
+                    *p = Some(pc);
+                }
+            }
+            Err(e) => tracing::error!("peer client: {e}"),
+        }
+        if let Ok(mut g) = self.identity.write() {
+            *g = Some(id);
+        }
+    }
+
+    /// Identity and badge, or an error if this device has no badge yet.
+    pub fn me(&self) -> anyhow::Result<(Identity, BadgeBody)> {
+        let id = self
+            .identity()
+            .ok_or_else(|| anyhow::anyhow!("this device is not set up yet"))?;
+        let badge = id
+            .badge
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("this device has no badge yet"))?;
+        Ok((id, badge))
+    }
+
+    pub fn peers(&self) -> Option<PeerClient> {
+        self.peers.read().ok().and_then(|p| p.clone())
+    }
+
+    pub fn settings(&self) -> LocalSettings {
+        self.settings
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or(LocalSettings {
+                public_shelf_open: true,
+                update_window: None,
+                notify_file_arrived: true,
+            })
+    }
+
+    pub fn set_settings(&self, s: LocalSettings) -> anyhow::Result<()> {
+        self.store.kv_set("settings", &serde_json::to_string(&s)?)?;
+        if let Ok(mut g) = self.settings.write() {
+            *g = s;
+        }
+        Ok(())
+    }
+
+    pub fn policy_settings(&self) -> hive_proto::policy::TargetSettings {
+        hive_proto::policy::TargetSettings {
+            x_public_open: self.settings().public_shelf_open,
+        }
+    }
+
+    pub fn save_revocations(&self) {
+        if let Ok(set) = self.revocations.read() {
+            let _ =
+                crate::paths::write_private(&self.paths.revocations(), set.to_json().as_bytes());
+        }
+    }
+
+    pub fn save_directory(&self) {
+        let _ = crate::paths::write_private(
+            &self.paths.directory(),
+            self.directory.to_json().as_bytes(),
+        );
+    }
+
+    /// Local notification (shown by the desktop app; never contains secrets).
+    pub fn notify(
+        &self,
+        level: hive_proto::ws::NotifyLevel,
+        kind: &str,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) {
+        let n = Notification {
+            id: self.next_note.fetch_add(1, Ordering::Relaxed),
+            at: crate::now(),
+            level,
+            title: title.into(),
+            body: body.into(),
+            device: self.identity().map(|i| i.device_id),
+            kind: kind.into(),
+        };
+        if let Ok(mut q) = self.notifications.lock() {
+            if q.len() >= 200 {
+                q.pop_front();
+            }
+            q.push_back(n.clone());
+        }
+        let _ = self
+            .ui_events
+            .send(UiEvent::Notification { notification: n });
+    }
+
+    /// Build this device's heartbeat.
+    pub async fn heartbeat(&self, metrics: Metrics) -> Option<Heartbeat> {
+        let id = self.identity()?;
+        let road = self.road.status().await;
+        if let Ok(mut m) = self.last_metrics.lock() {
+            *m = Some(metrics.clone());
+        }
+        let skew = self.clock_skew.load(Ordering::Relaxed);
+        Some(Heartbeat {
+            v: hive_proto::PROTO_VERSION,
+            device_id: id.device_id,
+            seq: self.hb_seq.fetch_add(1, Ordering::Relaxed),
+            at: crate::now(),
+            agent_version: AGENT_VERSION.into(),
+            platform: Platform::current(),
+            hostname: crate::heartbeat::hostname(),
+            metrics,
+            road,
+            busy: self.busy.snapshot(),
+            clock_skew_secs: Some(skew),
+        })
+    }
+}
+
+fn load_or_create_token(paths: &Paths) -> anyhow::Result<String> {
+    let p = paths.local_token();
+    if let Ok(t) = std::fs::read_to_string(&p) {
+        let t = t.trim().to_string();
+        if t.len() >= 32 {
+            return Ok(t);
+        }
+    }
+    let t = hive_crypto::rand::random_hex(64);
+    crate::paths::write_private(&p, t.as_bytes())?;
+    crate::paths::share_with_local_users(&p);
+    Ok(t)
+}

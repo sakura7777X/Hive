@@ -1,0 +1,133 @@
+//! Sending letters to other devices: over the road when possible, through the desk
+//! otherwise. Replies are verified against the target's key from the roster.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use hive_proto::envelope::{Action, Letter, Reply};
+use hive_proto::grant::Grant;
+use hive_proto::ids::{DeviceId, Recipient};
+use hive_proto::keys::PublicKey;
+use hive_proto::signed::Signed;
+use serde::Serialize;
+
+use crate::agent::Agent;
+use crate::desk::DeskAnswer;
+
+/// Where a target can be reached.
+pub struct Target {
+    pub id: DeviceId,
+    pub pubkey: PublicKey,
+    pub ip: Option<IpAddr>,
+    pub port: u16,
+}
+
+pub fn target(agent: &Agent, id: &DeviceId) -> anyhow::Result<Target> {
+    let p = agent
+        .directory
+        .get(id)
+        .ok_or_else(|| anyhow::anyhow!("unknown device {id}"))?;
+    anyhow::ensure!(!p.revoked, "{id} has been revoked");
+    Ok(Target {
+        id: p.device_id,
+        pubkey: p.pubkey,
+        ip: p
+            .ipv4
+            .as_deref()
+            .and_then(|s| s.split('/').next())
+            .and_then(|s| s.parse().ok()),
+        port: p.peer_port,
+    })
+}
+
+/// Build and sign a letter from this device.
+pub fn build<P: Serialize>(
+    agent: &Agent,
+    to: Recipient,
+    action: Action,
+    params: &P,
+    ttl: i64,
+    grant: Option<Signed<Grant>>,
+    body_sha256: Option<String>,
+) -> anyhow::Result<Letter> {
+    let id = agent
+        .identity()
+        .ok_or_else(|| anyhow::anyhow!("not set up"))?;
+    let b = id
+        .letters()
+        .ok_or_else(|| anyhow::anyhow!("this device has no badge yet"))?;
+    Ok(b.letter(to, action, params, crate::now(), ttl, grant, body_sha256))
+}
+
+/// A grant we hold from `to` covering `cap`, if any.
+pub fn grant_for(
+    agent: &Agent,
+    to: &DeviceId,
+    cap: hive_proto::policy::Capability,
+) -> Option<Signed<Grant>> {
+    let me = agent.identity()?.device_id;
+    agent.grants.held_for(&me, to, cap, crate::now())
+}
+
+fn road_up(agent: &Agent, t: &Target) -> Option<IpAddr> {
+    if agent.road.is_stopped() {
+        return None;
+    }
+    t.ip
+}
+
+/// Send a plain letter and wait for the verified reply (road first, desk second).
+pub async fn send(agent: &Agent, t: &Target, letter: Letter) -> anyhow::Result<Reply> {
+    let letter_id = letter.envelope.decode_unverified()?.id;
+    if let (Some(ip), Some(pc)) = (road_up(agent, t), agent.peers()) {
+        match pc.letter(ip, t.port, &letter).await {
+            Ok(r) => return Ok(hive_crypto::verify_reply(&r, &t.pubkey, &letter_id)?),
+            Err(e) => tracing::info!("road to {} failed ({e}); trying the front desk", t.id),
+        }
+    }
+    match agent
+        .desk
+        .letter(letter, None, Duration::from_secs(45))
+        .await?
+    {
+        DeskAnswer::Reply { reply, .. } => {
+            Ok(hive_crypto::verify_reply(&reply, &t.pubkey, &letter_id)?)
+        }
+        DeskAnswer::Desk(d) => anyhow::bail!(
+            "front desk: {}",
+            d.error
+                .map(|e| e.message)
+                .unwrap_or_else(|| "no answer".into())
+        ),
+    }
+}
+
+/// Letters to the desk itself (`to: "server"`).
+pub async fn to_desk<P: Serialize>(
+    agent: &Agent,
+    action: Action,
+    params: &P,
+) -> anyhow::Result<hive_proto::envelope::DeskReply> {
+    let letter = build(agent, Recipient::Server, action, params, 120, None, None)?;
+    match agent
+        .desk
+        .letter(letter, None, Duration::from_secs(30))
+        .await?
+    {
+        DeskAnswer::Desk(d) => Ok(d),
+        DeskAnswer::Reply { .. } => anyhow::bail!("unexpected device reply from the desk"),
+    }
+}
+
+/// Turn a reply into `Ok(result)` or an error with the remote message.
+pub fn into_result(r: Reply) -> anyhow::Result<serde_json::Value> {
+    if r.ok {
+        Ok(r.result)
+    } else {
+        let e = r
+            .error
+            .map(|e| format!("{:?}: {}", e.code, e.message))
+            .unwrap_or_else(|| "failed".into());
+        anyhow::bail!(e)
+    }
+}

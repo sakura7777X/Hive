@@ -1,0 +1,494 @@
+//! The out-of-band line to the front desk (WSS). Plan §8.2–8.3:
+//! reconnect with 1, 2, 4 … 60 s backoff plus jitter; never "give up" or delete anything.
+//! While disconnected the road keeps running on the last configuration.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use futures::{SinkExt, StreamExt};
+use hive_proto::envelope::{DeskReply, Letter, Reply};
+use hive_proto::ids::Platform;
+use hive_proto::signed::Signed;
+use hive_proto::ws::{DeviceFrame, ServerFrame, ws_auth_message};
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::agent::{AGENT_VERSION, Agent};
+
+/// What came back for a letter sent through the desk.
+#[derive(Debug)]
+pub enum DeskAnswer {
+    Reply {
+        reply: Signed<Reply>,
+        body: Option<Vec<u8>>,
+    },
+    Desk(DeskReply),
+}
+
+enum Waiter {
+    Letter(oneshot::Sender<DeskAnswer>),
+    Ui(oneshot::Sender<(u16, serde_json::Value)>),
+}
+
+/// Handle used by the rest of the agent to talk to the desk.
+pub struct DeskLink {
+    tx: Mutex<Option<mpsc::Sender<DeviceFrame>>>,
+    waiters: Mutex<HashMap<u64, Waiter>>,
+    next_ref: AtomicU64,
+    connected: AtomicBool,
+}
+
+impl Default for DeskLink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeskLink {
+    pub fn new() -> Self {
+        Self {
+            tx: Mutex::new(None),
+            waiters: Mutex::new(HashMap::new()),
+            next_ref: AtomicU64::new(1),
+            connected: AtomicBool::new(false),
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    fn sender(&self) -> Option<mpsc::Sender<DeviceFrame>> {
+        self.tx.lock().ok().and_then(|t| t.clone())
+    }
+
+    /// Fire-and-forget frame (heartbeats, reports). Dropped while disconnected.
+    pub fn send(&self, f: DeviceFrame) -> bool {
+        match self.sender() {
+            Some(tx) => tx.try_send(f).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Send a letter via the desk and wait for the answer.
+    pub async fn letter(
+        &self,
+        letter: Letter,
+        body: Option<Vec<u8>>,
+        wait: Duration,
+    ) -> anyhow::Result<DeskAnswer> {
+        let tx = self
+            .sender()
+            .ok_or_else(|| anyhow::anyhow!("front desk unreachable"))?;
+        let client_ref = self.next_ref.fetch_add(1, Ordering::Relaxed);
+        let (otx, orx) = oneshot::channel();
+        if let Ok(mut w) = self.waiters.lock() {
+            w.insert(client_ref, Waiter::Letter(otx));
+        }
+        let body_b64 = body.map(|b| STANDARD.encode(b));
+        tx.send(DeviceFrame::Send {
+            client_ref,
+            letter,
+            body_b64,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("front desk unreachable"))?;
+        let res = tokio::time::timeout(wait, orx).await;
+        if let Ok(mut w) = self.waiters.lock() {
+            w.remove(&client_ref);
+        }
+        match res {
+            Ok(Ok(a)) => Ok(a),
+            Ok(Err(_)) => anyhow::bail!("connection to the front desk dropped"),
+            Err(_) => anyhow::bail!("no answer in time"),
+        }
+    }
+
+    /// Read-only UI API request on behalf of the local desktop app.
+    pub async fn ui_query(&self, path: &str) -> anyhow::Result<(u16, serde_json::Value)> {
+        let tx = self
+            .sender()
+            .ok_or_else(|| anyhow::anyhow!("front desk unreachable"))?;
+        let query_ref = self.next_ref.fetch_add(1, Ordering::Relaxed);
+        let (otx, orx) = oneshot::channel();
+        if let Ok(mut w) = self.waiters.lock() {
+            w.insert(query_ref, Waiter::Ui(otx));
+        }
+        tx.send(DeviceFrame::UiQuery {
+            query_ref,
+            path: path.to_string(),
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("front desk unreachable"))?;
+        let res = tokio::time::timeout(Duration::from_secs(15), orx).await;
+        if let Ok(mut w) = self.waiters.lock() {
+            w.remove(&query_ref);
+        }
+        match res {
+            Ok(Ok(a)) => Ok(a),
+            _ => anyhow::bail!("no answer from the front desk"),
+        }
+    }
+
+    fn resolve_letter(&self, r: u64, a: DeskAnswer) {
+        if let Some(Waiter::Letter(tx)) = self.waiters.lock().ok().and_then(|mut w| w.remove(&r)) {
+            let _ = tx.send(a);
+        }
+    }
+
+    fn resolve_ui(&self, r: u64, status: u16, body: serde_json::Value) {
+        if let Some(Waiter::Ui(tx)) = self.waiters.lock().ok().and_then(|mut w| w.remove(&r)) {
+            let _ = tx.send((status, body));
+        }
+    }
+
+    fn set_tx(&self, tx: Option<mpsc::Sender<DeviceFrame>>) {
+        self.connected.store(tx.is_some(), Ordering::Relaxed);
+        if let Ok(mut g) = self.tx.lock() {
+            *g = tx;
+        }
+        if !self.is_connected()
+            && let Ok(mut w) = self.waiters.lock()
+        {
+            w.clear(); // dropping senders wakes every waiter with an error
+        }
+    }
+}
+
+/// `https://x` → `wss://x/api/v1/device/ws` (`http` → `ws` for local testing).
+pub fn ws_url(server: &str) -> String {
+    let base = server.trim_end_matches('/');
+    let base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_string()
+    };
+    format!("{base}/api/v1/device/ws")
+}
+
+/// Keep the desk line up forever.
+pub async fn run(agent: Arc<Agent>) {
+    let mut backoff = 1u64;
+    loop {
+        let ready = agent
+            .identity()
+            .filter(|i| i.is_ready())
+            .and_then(|i| i.server.clone().map(|s| (i, s)));
+        let Some((id, server)) = ready else {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        };
+        match session(&agent, &id, &server).await {
+            Ok(()) => backoff = 1,
+            Err(e) => tracing::info!("front desk: {e}"),
+        }
+        agent.desk.set_tx(None);
+        let jitter = (hive_crypto::new_serial() % 1000) as u64;
+        tokio::time::sleep(Duration::from_millis(backoff * 1000 + jitter)).await;
+        backoff = (backoff * 2).min(hive_proto::limits::RECONNECT_MAX_SECS);
+    }
+}
+
+async fn session(
+    agent: &Arc<Agent>,
+    id: &crate::identity::Identity,
+    server: &str,
+) -> anyhow::Result<()> {
+    let url = ws_url(server);
+    let (ws, _) = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio_tungstenite::connect_async(url.as_str()),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect timeout"))??;
+    let (mut sink, mut stream) = ws.split();
+
+    // --- handshake
+    let challenge = tokio::time::timeout(Duration::from_secs(10), next_frame(&mut stream))
+        .await
+        .map_err(|_| anyhow::anyhow!("no challenge"))??;
+    let ServerFrame::Challenge {
+        nonce, server_time, ..
+    } = challenge
+    else {
+        anyhow::bail!("unexpected first frame");
+    };
+    agent
+        .clock_skew
+        .store(crate::now() - server_time, Ordering::Relaxed);
+    let chain = id
+        .chain
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("no badge"))?;
+    let hello = DeviceFrame::Hello {
+        chain,
+        sig: id.key.sign_raw(&ws_auth_message(&nonce, &id.device_id)),
+        agent_version: AGENT_VERSION.into(),
+        platform: Platform::current(),
+        hostname: crate::heartbeat::hostname(),
+    };
+    sink.send(Message::text(serde_json::to_string(&hello)?))
+        .await?;
+    let welcome = tokio::time::timeout(Duration::from_secs(10), next_frame(&mut stream))
+        .await
+        .map_err(|_| anyhow::anyhow!("no welcome"))??;
+    match welcome {
+        ServerFrame::Welcome {
+            assignments,
+            directory,
+            revocations,
+            restores,
+            ..
+        } => {
+            apply_revocations(agent, &revocations, &restores);
+            agent.directory.set_desk(directory);
+            agent.save_directory();
+            if !assignments.is_empty() {
+                let all = crate::merged_assignments(agent, assignments);
+                if let Err(e) = agent.road.apply(id.device_id.as_str(), all).await {
+                    tracing::warn!("road config from the desk was refused: {e}");
+                }
+            }
+            #[cfg(feature = "manage")]
+            if id.role() == Some(hive_proto::ids::Role::B) {
+                crate::lines::refresh(agent);
+            }
+        }
+        ServerFrame::Error { code, message } => {
+            anyhow::bail!("desk refused us: {code:?} {message}")
+        }
+        _ => anyhow::bail!("unexpected handshake frame"),
+    }
+    tracing::info!("connected to the front desk");
+
+    // --- running session
+    let (tx, mut rx) = mpsc::channel::<DeviceFrame>(256);
+    agent.desk.set_tx(Some(tx.clone()));
+    let mut last_seen = tokio::time::Instant::now();
+    let mut watchdog = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        tokio::select! {
+            out = rx.recv() => {
+                let Some(f) = out else { break };
+                sink.send(Message::text(serde_json::to_string(&f)?)).await?;
+            }
+            msg = stream.next() => {
+                let Some(msg) = msg else { break };
+                let msg = msg?;
+                last_seen = tokio::time::Instant::now();
+                let text = match msg {
+                    Message::Text(t) => t.to_string(),
+                    Message::Ping(p) => { sink.send(Message::Pong(p)).await?; continue; }
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
+                match serde_json::from_str::<ServerFrame>(&text) {
+                    Ok(frame) => {
+                        let agent = agent.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move { handle_frame(agent, tx, frame).await });
+                    }
+                    Err(e) => tracing::debug!("unknown desk frame: {e}"),
+                }
+            }
+            _ = watchdog.tick() => {
+                if last_seen.elapsed() > Duration::from_secs(70) {
+                    anyhow::bail!("front desk went silent");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn next_frame<S>(stream: &mut S) -> anyhow::Result<ServerFrame>
+where
+    S: futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    while let Some(m) = stream.next().await {
+        if let Message::Text(t) = m? {
+            return Ok(serde_json::from_str(&t)?);
+        }
+    }
+    anyhow::bail!("connection closed")
+}
+
+fn apply_revocations(
+    agent: &Agent,
+    notices: &[hive_proto::revocation::RevocationNotice],
+    restores: &[Signed<hive_proto::revocation::Restore>],
+) {
+    let Some(root) = agent.identity().and_then(|i| i.root) else {
+        return;
+    };
+    let now = crate::now();
+    let mut changed = false;
+    if let Ok(mut set) = agent.revocations.write() {
+        for n in notices {
+            match set.add_notice(n, &root, now) {
+                Ok(new) => changed |= new,
+                Err(e) => tracing::warn!("ignored a revocation: {e}"),
+            }
+        }
+        for r in restores {
+            if let Ok(new) = set.add_restore(r, &root) {
+                changed |= new;
+            }
+        }
+    }
+    if changed {
+        agent.save_revocations();
+    }
+}
+
+async fn handle_frame(agent: Arc<Agent>, tx: mpsc::Sender<DeviceFrame>, frame: ServerFrame) {
+    match frame {
+        ServerFrame::Assignments { assignments } => {
+            if let Some(id) = agent.identity() {
+                let revs: Vec<(String, u64)> = assignments
+                    .iter()
+                    .map(|a| (a.id.clone(), a.revision))
+                    .collect();
+                let all = crate::merged_assignments(&agent, assignments);
+                match agent.road.apply(id.device_id.as_str(), all).await {
+                    Ok(_) => {
+                        for (id, revision) in revs {
+                            let _ = tx
+                                .send(DeviceFrame::AssignmentApplied { id, revision })
+                                .await;
+                        }
+                    }
+                    Err(e) => tracing::warn!("road config refused: {e}"),
+                }
+            }
+        }
+        ServerFrame::Directory { peers } => {
+            agent.directory.set_desk(peers);
+            agent.save_directory();
+        }
+        ServerFrame::Revocations {
+            revocations,
+            restores,
+        } => apply_revocations(&agent, &revocations, &restores),
+        ServerFrame::Deliver {
+            relay_id,
+            letter,
+            body_b64,
+        } => {
+            let body = body_b64.and_then(|b| STANDARD.decode(b).ok());
+            let out =
+                crate::dispatch::handle(&agent, letter, crate::dispatch::Via::Desk, body).await;
+            let body_b64 = out.body.map(|b| STANDARD.encode(b));
+            let _ = tx
+                .send(DeviceFrame::Reply {
+                    relay_id,
+                    reply: out.reply,
+                    body_b64,
+                })
+                .await;
+        }
+        ServerFrame::DeliverReply {
+            client_ref,
+            reply,
+            body_b64,
+        } => {
+            let body = body_b64.and_then(|b| STANDARD.decode(b).ok());
+            agent
+                .desk
+                .resolve_letter(client_ref, DeskAnswer::Reply { reply, body });
+        }
+        ServerFrame::DeskReply { client_ref, reply } => agent
+            .desk
+            .resolve_letter(client_ref, DeskAnswer::Desk(reply)),
+        ServerFrame::SendAck { .. } => {}
+        ServerFrame::UiAnswer {
+            query_ref,
+            status,
+            body,
+        } => agent.desk.resolve_ui(query_ref, status, body),
+        ServerFrame::UiEvent { event } => {
+            let _ = agent.ui_events.send(event);
+        }
+        ServerFrame::EnrollPending { devices, browsers } => {
+            #[cfg(feature = "manage")]
+            crate::issuer::handle_pending(&agent, &tx, devices, browsers).await;
+            #[cfg(not(feature = "manage"))]
+            let _ = (devices, browsers);
+        }
+        ServerFrame::RenewPending { chains } => {
+            #[cfg(feature = "manage")]
+            crate::issuer::handle_renewals(&agent, &tx, chains).await;
+            #[cfg(not(feature = "manage"))]
+            let _ = chains;
+        }
+        ServerFrame::BadgeRenewed { chain } => {
+            if let Some(mut id) = agent.identity() {
+                let res = {
+                    let set = agent
+                        .revocations
+                        .read()
+                        .map(|s| s.clone())
+                        .unwrap_or_default();
+                    id.install_chain(chain, &set, crate::now())
+                };
+                match res {
+                    Ok(()) => {
+                        agent.set_identity(id);
+                        tracing::info!("badge renewed");
+                    }
+                    Err(e) => tracing::warn!("renewed badge refused: {e}"),
+                }
+            }
+        }
+        ServerFrame::Rollout { manifest, order } => {
+            crate::update::offer(&agent, manifest, order).await
+        }
+        ServerFrame::Notify { notification } => {
+            let _ = agent
+                .ui_events
+                .send(hive_proto::ui::UiEvent::Notification { notification });
+        }
+        ServerFrame::Ping { at } => {
+            agent.clock_skew.store(crate::now() - at, Ordering::Relaxed);
+            let _ = tx.send(DeviceFrame::Pong { at: crate::now() }).await;
+        }
+        ServerFrame::Error { code, message } => tracing::warn!("desk error: {code:?} {message}"),
+        ServerFrame::Challenge { .. } | ServerFrame::Welcome { .. } => {}
+    }
+}
+
+/// Heartbeats every 30 s, also forwarded by a B for its Cs (see `lines`).
+pub async fn heartbeat_loop(agent: Arc<Agent>) {
+    let mut sampler = crate::heartbeat::Sampler::new(&agent.paths.shelves);
+    let mut tick = tokio::time::interval(Duration::from_secs(hive_proto::limits::HEARTBEAT_SECS));
+    loop {
+        tick.tick().await;
+        let metrics = tokio::task::block_in_place(|| sampler.sample());
+        if let Some(hb) = agent.heartbeat(metrics).await {
+            agent.desk.send(DeviceFrame::Heartbeat { hb });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        assert_eq!(
+            ws_url("https://hive.example.com/"),
+            "wss://hive.example.com/api/v1/device/ws"
+        );
+        assert_eq!(
+            ws_url("http://127.0.0.1:8080"),
+            "ws://127.0.0.1:8080/api/v1/device/ws"
+        );
+    }
+}

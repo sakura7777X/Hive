@@ -1,0 +1,816 @@
+//! Local API on 127.0.0.1 for the desktop app (`/ui/v1`, same shapes as the desk's web
+//! API) and the `hive` CLI (`/cli/v1`). Every request needs the bearer token from the
+//! token file — "only listening on 127.0.0.1" is not enough on no-TUN machines (D-19).
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use hive_proto::envelope::{Action, MetaSetParams};
+use hive_proto::exec::ExecParams;
+use hive_proto::files::Folder;
+use hive_proto::grant::{ApprovalDecision, GrantsCreateParams, RequestKind};
+use hive_proto::ids::{DeviceId, Nonce, Recipient, Role};
+use hive_proto::policy::Capability;
+use hive_proto::ui::{Feature, LocalEnrollBody, LocalSettings, LocalStatus, Viewer, ViewerVia};
+use serde::Deserialize;
+use subtle::ConstantTimeEq;
+
+use crate::agent::{AGENT_VERSION, Agent};
+
+type AppState = Arc<Agent>;
+
+struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            Json(serde_json::json!({ "code": "error", "message": self.1 })),
+        )
+            .into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError(StatusCode::BAD_GATEWAY, e.to_string())
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+fn bad_request(msg: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg.into())
+}
+
+pub fn router(agent: Arc<Agent>) -> Router {
+    let ui = Router::new()
+        .route("/me", get(me))
+        .route("/summary", get(desk_proxy))
+        .route("/devices", get(devices))
+        .route("/devices/{id}", get(desk_proxy))
+        .route("/devices/{id}/metrics", get(desk_proxy))
+        .route("/activity", get(activity))
+        .route("/inbox", get(inbox))
+        .route("/inbox/{id}/decide", post(decide))
+        .route("/events", get(events))
+        .route("/devices/{id}/meta", post(meta))
+        .route("/devices/{id}/ps", post(ps))
+        .route("/devices/{id}/files", get(files_list))
+        .route(
+            "/devices/{id}/files/content",
+            get(file_get).put(file_put).delete(file_delete),
+        )
+        .route("/grants", get(grants_list).post(grants_create))
+        .route("/grants/{id}", delete(grants_revoke))
+        .route("/requests", post(request_submit))
+        .route("/local", get(local_status))
+        .route("/local/enroll", post(local_enroll))
+        .route("/local/settings", get(settings_get).put(settings_put))
+        .route("/local/update/apply", post(update_apply))
+        .route("/local/road/{what}", post(road_switch));
+    let cli = Router::new()
+        .route("/directory", get(directory))
+        .route("/status/{id}", get(remote_status))
+        .route("/exec", post(exec))
+        .route("/audit", get(audit))
+        .route("/appoint-request", post(appoint_request))
+        .route("/desk", post(desk_letter))
+        .route("/broadcast", post(broadcast));
+    #[cfg(feature = "manage")]
+    let cli = cli
+        .route("/invite", post(invite))
+        .route("/web-invite", post(web_invite))
+        .route("/revoke", post(revoke))
+        .route("/c", get(lines_list))
+        .route("/c/add", post(lines_add))
+        .route("/c/remove", post(lines_remove));
+    Router::new()
+        .nest("/ui/v1", ui)
+        .nest("/cli/v1", cli)
+        .layer(middleware::from_fn_with_state(agent.clone(), auth))
+        .layer(middleware::from_fn(cors))
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024 * 1024))
+        .with_state(agent)
+}
+
+/// Bearer token check (constant time). EventSource cannot send headers, so `/events`
+/// also accepts `?token=`.
+async fn auth(State(agent): State<AppState>, req: Request, next: Next) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    let from_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string);
+    let from_query = req
+        .uri()
+        .query()
+        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")))
+        .map(str::to_string);
+    let given = from_header.or(from_query).unwrap_or_default();
+    if given.len() == agent.local_token.len()
+        && bool::from(given.as_bytes().ct_eq(agent.local_token.as_bytes()))
+    {
+        next.run(req).await
+    } else {
+        ApiError(
+            StatusCode::UNAUTHORIZED,
+            "missing or wrong local token".into(),
+        )
+        .into_response()
+    }
+}
+
+/// The desktop shell (Tauri) and its dev server may call us; nothing else needs CORS.
+async fn cors(req: Request, next: Next) -> Response {
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    let allowed = origin
+        .as_ref()
+        .and_then(|o| o.to_str().ok())
+        .is_some_and(|o| {
+            matches!(
+                o,
+                "tauri://localhost"
+                    | "http://tauri.localhost"
+                    | "https://tauri.localhost"
+                    | "http://localhost:1420"
+            )
+        });
+    let mut resp = if req.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    if allowed {
+        let h = resp.headers_mut();
+        if let Some(o) = origin {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        }
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, content-type, x-hive-sha256"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+        );
+    }
+    resp
+}
+
+fn resolve_id(agent: &Agent, id: &str) -> ApiResult<DeviceId> {
+    if id == "me" {
+        return agent
+            .identity()
+            .map(|i| i.device_id)
+            .ok_or_else(|| ApiError(StatusCode::CONFLICT, "not set up".into()));
+    }
+    DeviceId::parse(id).map_err(|e| bad_request(e.to_string()))
+}
+
+fn features_for(role: Option<Role>) -> Vec<Feature> {
+    use Feature::*;
+    match role {
+        Some(Role::C) => vec![Connection, Files, Requests, Settings],
+        Some(Role::X) => vec![
+            Dashboard, Map, Files, Inbox, Activity, Grants, Settings, Security,
+        ],
+        Some(_) => vec![Dashboard, Map, Files, Inbox, Activity, Settings],
+        None => vec![Settings],
+    }
+}
+
+async fn me(State(agent): State<AppState>) -> ApiResult<Json<Viewer>> {
+    let id = agent
+        .identity()
+        .ok_or_else(|| ApiError(StatusCode::CONFLICT, "not set up".into()))?;
+    Ok(Json(Viewer {
+        device_id: id.device_id.clone(),
+        role: id.role().unwrap_or(Role::X),
+        name: id.name.clone(),
+        via: ViewerVia::Agent,
+        can_sign: id.is_ready(),
+        features: features_for(id.role()),
+    }))
+}
+
+/// Read-only dashboard data comes from the desk, through our own authenticated line.
+async fn desk_proxy(State(agent): State<AppState>, req: Request) -> ApiResult<Response> {
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_default();
+    let (status, body) = agent
+        .desk
+        .ui_query(&path)
+        .await
+        .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    Ok((
+        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+        Json(body),
+    )
+        .into_response())
+}
+
+/// Devices: from the desk when connected, else from our cached roster (unknown status).
+async fn devices(State(agent): State<AppState>, req: Request) -> ApiResult<Response> {
+    if agent.desk.is_connected() {
+        return desk_proxy(State(agent), req).await;
+    }
+    Ok(Json(agent.directory.all()).into_response())
+}
+
+#[derive(Deserialize)]
+struct LimitQ {
+    limit: Option<u32>,
+    before: Option<u64>,
+}
+
+async fn activity(
+    State(agent): State<AppState>,
+    Query(q): Query<LimitQ>,
+    req: Request,
+) -> ApiResult<Response> {
+    if agent.desk.is_connected() {
+        return desk_proxy(State(agent), req).await;
+    }
+    let events = agent
+        .audit
+        .recent(q.limit.unwrap_or(100).min(500), q.before);
+    let next = events.last().map(|e| e.seq);
+    Ok(Json(hive_proto::ui::ActivityPage {
+        events,
+        next_before: next,
+    })
+    .into_response())
+}
+
+async fn audit(State(agent): State<AppState>, Query(q): Query<LimitQ>) -> Json<serde_json::Value> {
+    let events = agent
+        .audit
+        .recent(q.limit.unwrap_or(50).min(1000), q.before);
+    Json(serde_json::json!({ "events": events, "chain_ok": agent.audit.verify().is_ok() }))
+}
+
+async fn inbox(State(agent): State<AppState>, req: Request) -> ApiResult<Response> {
+    let role = agent.identity().and_then(|i| i.role());
+    if role == Some(Role::X) && agent.desk.is_connected() {
+        return desk_proxy(State(agent), req).await;
+    }
+    Ok(Json(crate::requests::inbox(&agent)).into_response())
+}
+
+#[derive(Deserialize)]
+struct DecideBody {
+    approve: bool,
+    #[serde(default)]
+    scopes: Vec<Capability>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    note: String,
+    /// Required when deciding for another device (owner's approval, D-05).
+    #[serde(default)]
+    target: Option<DeviceId>,
+    #[serde(default)]
+    requester: Option<DeviceId>,
+}
+
+async fn decide(
+    State(agent): State<AppState>,
+    Path(id): Path<String>,
+    Json(b): Json<DecideBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let request_id = Nonce::parse(&id).map_err(|e| bad_request(e.to_string()))?;
+    let decision = if b.approve {
+        ApprovalDecision::Approve {
+            scopes: b.scopes.clone(),
+            ttl_secs: b.ttl_secs.unwrap_or(3600),
+        }
+    } else {
+        ApprovalDecision::Deny {
+            note: b.note.clone(),
+        }
+    };
+    let (me_id, _) = agent.me()?;
+    match &b.target {
+        Some(t) if t != &me_id.device_id => {
+            // The owner approving a request addressed to another device.
+            let requester = b
+                .requester
+                .clone()
+                .ok_or_else(|| bad_request("requester is required"))?;
+            let approval = hive_proto::grant::Approval {
+                v: hive_proto::PROTO_VERSION,
+                id: hive_crypto::new_nonce(),
+                request_id,
+                target: t.clone(),
+                requester,
+                approver: me_id.device_id.clone(),
+                decision,
+                issued_at: crate::now(),
+                expires_at: crate::now() + hive_proto::limits::APPROVAL_TTL_SECS,
+            };
+            let signed = me_id.key.sign(&approval);
+            let v = crate::ops::simple(
+                &agent,
+                t,
+                Action::RequestDecide,
+                serde_json::to_value(&signed).map_err(|e| bad_request(e.to_string()))?,
+                None,
+            )
+            .await?;
+            Ok(Json(v))
+        }
+        _ => Ok(Json(
+            crate::requests::decide_local(&agent, &request_id, decision).await?,
+        )),
+    }
+}
+
+async fn events(
+    State(agent): State<AppState>,
+) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+    agent
+        .desk
+        .send(hive_proto::ws::DeviceFrame::UiSubscribe { on: true });
+    let rx = agent.ui_events.subscribe();
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let data = serde_json::to_string(&ev).unwrap_or_default();
+                    return Some((Ok(Event::default().data(data)), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+async fn meta(
+    State(agent): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut p): Json<MetaSetParams>,
+) -> ApiResult<Json<serde_json::Value>> {
+    p.device = resolve_id(&agent, &id)?;
+    Ok(Json(crate::ops::meta(&agent, p).await?))
+}
+
+#[derive(Deserialize)]
+struct PsBody {
+    limit: Option<u32>,
+}
+
+async fn ps(
+    State(agent): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<PsBody>>,
+) -> ApiResult<Response> {
+    let to = resolve_id(&agent, &id)?;
+    let limit = body.and_then(|b| b.limit);
+    if Some(&to) == agent.identity().map(|i| i.device_id).as_ref() {
+        let list = tokio::task::spawn_blocking(move || {
+            crate::exec::process_list(limit.unwrap_or(50) as usize)
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        return Ok(Json(list).into_response());
+    }
+    Ok(Json(crate::ops::ps(&agent, &to, limit).await?).into_response())
+}
+
+#[derive(Deserialize)]
+struct FileQ {
+    folder: String,
+    #[serde(default)]
+    c: Option<String>,
+    #[serde(default)]
+    path: String,
+}
+
+fn folder_of(q: &FileQ) -> ApiResult<Folder> {
+    Ok(match q.folder.as_str() {
+        "public" => Folder::Public,
+        "depot" => Folder::Depot,
+        "inbox" => Folder::Inbox,
+        "path" => Folder::Path,
+        "client" => Folder::Client {
+            c: DeviceId::parse(q.c.as_deref().unwrap_or_default())
+                .map_err(|e| bad_request(e.to_string()))?,
+        },
+        other => return Err(bad_request(format!("unknown folder {other}"))),
+    })
+}
+
+async fn files_list(
+    State(agent): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<FileQ>,
+) -> ApiResult<Response> {
+    let to = resolve_id(&agent, &id)?;
+    Ok(Json(crate::ops::list(&agent, &to, folder_of(&q)?, q.path.clone()).await?).into_response())
+}
+
+async fn file_get(
+    State(agent): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<FileQ>,
+) -> ApiResult<Response> {
+    let to = resolve_id(&agent, &id)?;
+    let data = crate::ops::get(&agent, &to, folder_of(&q)?, q.path.clone()).await?;
+    let name = q.path.rsplit('/').next().unwrap_or("file").replace('"', "");
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+        )
+        .body(Body::from(data))
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn file_put(
+    State(agent): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<FileQ>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let to = resolve_id(&agent, &id)?;
+    Ok(
+        Json(crate::ops::put(&agent, &to, folder_of(&q)?, q.path.clone(), body.to_vec()).await?)
+            .into_response(),
+    )
+}
+
+async fn file_delete(
+    State(agent): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<FileQ>,
+) -> ApiResult<StatusCode> {
+    let to = resolve_id(&agent, &id)?;
+    crate::ops::delete(&agent, &to, folder_of(&q)?, q.path.clone()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn grants_list(State(agent): State<AppState>) -> ApiResult<Json<hive_proto::ui::GrantList>> {
+    let (id, _) = agent.me()?;
+    Ok(Json(hive_proto::ui::GrantList {
+        device: id.device_id,
+        grants: agent.grants.list(200),
+    }))
+}
+
+async fn grants_create(
+    State(agent): State<AppState>,
+    Json(p): Json<GrantsCreateParams>,
+) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(crate::requests::create_grant(&agent, p).await?))
+}
+
+async fn grants_revoke(
+    State(agent): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let gid = if id == "all" {
+        None
+    } else {
+        Some(Nonce::parse(&id).map_err(|e| bad_request(e.to_string()))?)
+    };
+    let n = crate::requests::revoke_grants(&agent, gid.as_ref(), None)?;
+    Ok(Json(serde_json::json!({ "revoked": n })))
+}
+
+#[derive(Deserialize)]
+struct RequestBody {
+    to: DeviceId,
+    kind: RequestKind,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    ttl_secs: Option<i64>,
+}
+
+async fn request_submit(
+    State(agent): State<AppState>,
+    Json(b): Json<RequestBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let req = crate::requests::submit_request(
+        &agent,
+        &b.to,
+        b.kind,
+        b.reason,
+        b.ttl_secs
+            .unwrap_or(hive_proto::limits::REQUEST_DEFAULT_TTL_SECS),
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(req).unwrap_or_default()))
+}
+
+async fn local_status(State(agent): State<AppState>) -> Json<LocalStatus> {
+    let id = agent.identity();
+    let pending_since = id.as_ref().and_then(|i| match &i.pending {
+        Some(crate::identity::Pending::Main { since, .. })
+        | Some(crate::identity::Pending::Line { since, .. })
+        | Some(crate::identity::Pending::Appoint { since }) => Some(*since),
+        None => None,
+    });
+    let update =
+        agent
+            .store
+            .kv_get("update_offer")
+            .ok()
+            .flatten()
+            .and_then(|t| {
+                serde_json::from_str::<
+                    hive_proto::signed::Signed<hive_proto::release::ReleaseManifest>,
+                >(&t)
+                .ok()
+            })
+            .and_then(|m| m.decode_unverified().ok())
+            .map(|m| hive_proto::ui::LocalUpdate {
+                version: m.version,
+                notes: m.notes,
+                downloaded: false,
+            });
+    let manager_name = id.as_ref().and_then(|i| i.manager_link.as_ref()).map(|l| {
+        agent
+            .store
+            .kv_get("manager_name")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| l.b.to_string())
+    });
+    Json(LocalStatus {
+        enrolled: id.as_ref().is_some_and(|i| i.is_ready()),
+        device_id: id.as_ref().map(|i| i.device_id.clone()),
+        server: id.as_ref().and_then(|i| i.server.clone()),
+        desk_connected: agent.desk.is_connected(),
+        road: Some(agent.road.status().await),
+        manager_name,
+        agent_version: AGENT_VERSION.into(),
+        pending_since,
+        update,
+    })
+}
+
+async fn local_enroll(
+    State(agent): State<AppState>,
+    Json(b): Json<LocalEnrollBody>,
+) -> ApiResult<Json<LocalStatus>> {
+    crate::enroll::enroll(&agent, &b.code).await?;
+    let a2 = agent.clone();
+    tokio::spawn(async move { crate::enroll::resume(a2).await });
+    Ok(local_status(State(agent)).await)
+}
+
+async fn settings_get(State(agent): State<AppState>) -> Json<LocalSettings> {
+    Json(agent.settings())
+}
+
+async fn settings_put(
+    State(agent): State<AppState>,
+    Json(s): Json<LocalSettings>,
+) -> ApiResult<Json<LocalSettings>> {
+    agent.set_settings(s)?;
+    Ok(Json(agent.settings()))
+}
+
+async fn update_apply(State(agent): State<AppState>) -> ApiResult<StatusCode> {
+    let a = agent.clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::update::install_offered(&a).await {
+            a.notify(
+                hive_proto::ws::NotifyLevel::Warning,
+                "update_failed",
+                "更新失败",
+                e.to_string(),
+            );
+        }
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn road_switch(
+    State(agent): State<AppState>,
+    Path(what): Path<String>,
+) -> ApiResult<StatusCode> {
+    match what.as_str() {
+        "stop" => agent.road.stop().await,
+        "start" => agent.road.start().await,
+        _ => return Err(bad_request("stop or start")),
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn directory(State(agent): State<AppState>) -> Json<Vec<hive_proto::ws::PeerEntry>> {
+    Json(agent.directory.all())
+}
+
+async fn remote_status(
+    State(agent): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let to = resolve_id(&agent, &id)?;
+    Ok(Json(crate::ops::status(&agent, &to).await?))
+}
+
+#[derive(Deserialize)]
+struct ExecBody {
+    target: String,
+    params: ExecParams,
+}
+
+/// Streams NDJSON `ExecEvent`s.
+async fn exec(State(agent): State<AppState>, Json(b): Json<ExecBody>) -> ApiResult<Response> {
+    let to = resolve_id(&agent, &b.target)?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let tx2 = tx.clone();
+        let res = crate::ops::exec(&agent, &to, b.params, move |ev| {
+            let _ = tx2.send(serde_json::to_string(&ev).unwrap_or_default());
+        })
+        .await;
+        if let Err(e) = res {
+            let _ =
+                tx.send(serde_json::json!({ "t": "error", "message": e.to_string() }).to_string());
+        }
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|l| (Ok::<_, Infallible>(Bytes::from(format!("{l}\n"))), rx))
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .body(Body::from_stream(stream))
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+async fn appoint_request(
+    State(agent): State<AppState>,
+    Json(b): Json<NameBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(
+        serde_json::json!({ "code": crate::enroll::appoint_request(&agent, &b.name)? }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct DeskBody {
+    action: Action,
+    params: serde_json::Value,
+}
+
+/// Generic letter to the desk (relay.fallback, web.unban, rollout.start, held.release).
+async fn desk_letter(
+    State(agent): State<AppState>,
+    Json(b): Json<DeskBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !b.action.is_server_action()
+        || matches!(b.action, Action::InviteRegister | Action::WebInvite)
+    {
+        return Err(bad_request("not a desk action"));
+    }
+    let d = crate::outgoing::to_desk(&agent, b.action, &b.params).await?;
+    Ok(Json(serde_json::to_value(d).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct BroadcastBody {
+    action: Action,
+}
+
+/// 一键断开 / 恢复 (A only; receivers enforce it anyway).
+async fn broadcast(
+    State(agent): State<AppState>,
+    Json(b): Json<BroadcastBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let role = agent.identity().and_then(|i| i.role());
+    if role.is_none_or(|r| !b.action.broadcast_allowed(r)) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "not allowed".into()));
+    }
+    let letter = crate::outgoing::build(
+        &agent,
+        Recipient::Broadcast,
+        b.action,
+        &serde_json::json!({}),
+        300,
+        None,
+        None,
+    )?;
+    let a = agent
+        .desk
+        .letter(letter, None, Duration::from_secs(30))
+        .await?;
+    Ok(Json(
+        serde_json::json!({ "sent": true, "answer": format!("{a:?}").chars().take(200).collect::<String>() }),
+    ))
+}
+
+#[cfg(feature = "manage")]
+#[derive(Deserialize)]
+struct InviteBody {
+    role: Role,
+    name: String,
+    #[serde(default)]
+    ttl_hours: Option<i64>,
+}
+
+#[cfg(feature = "manage")]
+async fn invite(
+    State(agent): State<AppState>,
+    Json(b): Json<InviteBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let code =
+        crate::issuer::create_invite(&agent, b.role, &b.name, b.ttl_hours.unwrap_or(24) * 3600)
+            .await?;
+    Ok(Json(serde_json::json!({ "code": code })))
+}
+
+#[cfg(feature = "manage")]
+async fn web_invite(
+    State(agent): State<AppState>,
+    Json(b): Json<NameBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let key = crate::issuer::create_web_invite(&agent, &b.name, 24 * 3600).await?;
+    Ok(Json(serde_json::json!({ "key": key })))
+}
+
+#[cfg(feature = "manage")]
+#[derive(Deserialize)]
+struct RevokeBody {
+    device: DeviceId,
+    #[serde(default)]
+    reason: String,
+}
+
+#[cfg(feature = "manage")]
+async fn revoke(State(agent): State<AppState>, Json(b): Json<RevokeBody>) -> ApiResult<StatusCode> {
+    crate::issuer::revoke(&agent, &b.device, &b.reason).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(feature = "manage")]
+async fn lines_list(State(agent): State<AppState>) -> Json<serde_json::Value> {
+    let lines: Vec<serde_json::Value> = crate::lines::list(&agent)
+        .into_iter()
+        .map(|l| serde_json::json!({ "c": l.c, "name": l.name, "state": l.state, "b_ip": l.b_ip, "c_ip": l.c_ip }))
+        .collect();
+    Json(serde_json::Value::Array(lines))
+}
+
+#[cfg(feature = "manage")]
+async fn lines_add(
+    State(agent): State<AppState>,
+    Json(b): Json<NameBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    Ok(Json(
+        serde_json::json!({ "code": crate::lines::add(&agent, &b.name).await? }),
+    ))
+}
+
+#[cfg(feature = "manage")]
+#[derive(Deserialize)]
+struct CBody {
+    c: DeviceId,
+}
+
+#[cfg(feature = "manage")]
+async fn lines_remove(
+    State(agent): State<AppState>,
+    Json(b): Json<CBody>,
+) -> ApiResult<StatusCode> {
+    crate::lines::remove(&agent, &b.c).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Serve on 127.0.0.1:<local_port>.
+pub async fn serve(agent: Arc<Agent>) -> anyhow::Result<()> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], agent.cfg.local_port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("local API on http://{addr}");
+    axum::serve(listener, router(agent)).await?;
+    Ok(())
+}

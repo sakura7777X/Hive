@@ -1,0 +1,347 @@
+//! Joining Hive (decision D-01): invite codes from an A, badge codes from the owner's root
+//! tool, and private-line codes from a B.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use hive_crypto::{RevocationSet, verify_by, verify_chain};
+use hive_proto::badge::BadgeChain;
+use hive_proto::ids::{DeviceId, Platform, Role};
+use hive_proto::invite::{
+    APPOINT_REQUEST_PREFIX, AppointRequest, BADGE_CODE_PREFIX, BadgeCode, C_INVITE_CODE_PREFIX,
+    CInviteCode, EnrollRequest, EnrollState, INVITE_CODE_PREFIX, Invite, InviteCode,
+};
+use hive_proto::signed::{decode_code, encode_code};
+use hive_proto::ws::PeerEntry;
+
+use crate::agent::{AGENT_VERSION, Agent};
+use crate::identity::{Identity, ManagerLink, Pending};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EnrollOutcome {
+    /// Badge installed; the device is a member now.
+    Done,
+    /// Waiting for the issuer (A's machine may be asleep; it signs automatically on wake).
+    Pending,
+}
+
+fn refuse_if_set_up(agent: &Agent) -> anyhow::Result<()> {
+    if agent.identity().is_some_and(|i| i.is_ready()) {
+        anyhow::bail!("this device already has a badge; uninstall/reset it first");
+    }
+    Ok(())
+}
+
+/// Accept any of the three code kinds.
+pub async fn enroll(agent: &Arc<Agent>, code: &str) -> anyhow::Result<EnrollOutcome> {
+    let code = code.trim();
+    if code.starts_with(&format!("{C_INVITE_CODE_PREFIX}-")) {
+        line_invite(agent, decode_code(C_INVITE_CODE_PREFIX, code)?).await
+    } else if code.starts_with(&format!("{BADGE_CODE_PREFIX}-")) {
+        install_badge_code(agent, decode_code(BADGE_CODE_PREFIX, code)?).await
+    } else if code.starts_with(&format!("{INVITE_CODE_PREFIX}-")) {
+        main_invite(agent, decode_code(INVITE_CODE_PREFIX, code)?).await
+    } else {
+        anyhow::bail!("this is not a Hive invite code")
+    }
+}
+
+fn http() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?)
+}
+
+/// Main network: verify the invite, make keys, ask the desk, then wait for the badge.
+async fn main_invite(agent: &Arc<Agent>, code: InviteCode) -> anyhow::Result<EnrollOutcome> {
+    refuse_if_set_up(agent)?;
+    let now = crate::now();
+    let issuer = verify_chain(&code.issuer_chain, &code.root, now, &RevocationSet::new())?;
+    anyhow::ensure!(
+        issuer.role() == Role::A,
+        "the invite was not issued by a chief agent"
+    );
+    let invite: Invite = verify_by(&code.invite, issuer.pubkey())?;
+    anyhow::ensure!(invite.expires_at >= now, "the invite has expired");
+    anyhow::ensure!(
+        matches!(invite.role, Role::X | Role::B | Role::D | Role::S),
+        "unsupported role in invite"
+    );
+
+    let mut id = Identity::create(&agent.paths, invite.device_id.clone(), invite.name.clone())?;
+    id.root = Some(code.root.clone());
+    id.server = Some(code.server.trim_end_matches('/').to_string());
+    let proof = hive_crypto::proofs::enroll_proof(
+        &code.secret,
+        &invite.id,
+        &id.key.public(),
+        &id.enc.public(),
+    )
+    .ok_or_else(|| anyhow::anyhow!("damaged invite code"))?;
+    let req = EnrollRequest {
+        v: hive_proto::PROTO_VERSION,
+        invite_id: invite.id.clone(),
+        device_id: invite.device_id.clone(),
+        pubkey: id.key.public(),
+        enc_pubkey: id.enc.public(),
+        proof: proof.clone(),
+        hostname: crate::heartbeat::hostname(),
+        platform: Platform::current(),
+        agent_version: AGENT_VERSION.into(),
+    };
+    let url = format!("{}/api/v1/enroll", id.server.as_deref().unwrap_or_default());
+    let resp = http()?.post(&url).json(&req).send().await?;
+    anyhow::ensure!(
+        resp.status().is_success(),
+        "front desk refused the enrollment: {}",
+        resp.status()
+    );
+    id.pending = Some(Pending::Main {
+        invite_id: invite.id,
+        proof,
+        since: now,
+    });
+    agent.set_identity(id);
+    poll_pending(agent, Some(Duration::from_secs(20))).await
+}
+
+/// Poll the desk for a pending main enrollment. `limit = None` polls forever (daemon).
+pub async fn poll_pending(
+    agent: &Arc<Agent>,
+    limit: Option<Duration>,
+) -> anyhow::Result<EnrollOutcome> {
+    let started = tokio::time::Instant::now();
+    let mut wait = 2u64;
+    loop {
+        let Some(id) = agent.identity() else {
+            anyhow::bail!("not set up")
+        };
+        let Some(Pending::Main {
+            invite_id, proof, ..
+        }) = id.pending.clone()
+        else {
+            return Ok(if id.is_ready() {
+                EnrollOutcome::Done
+            } else {
+                EnrollOutcome::Pending
+            });
+        };
+        let server = id.server.clone().unwrap_or_default();
+        // proof is base64url: safe in a query string as-is
+        let url = format!("{server}/api/v1/enroll/{invite_id}?proof={proof}");
+        match http()?.get(&url).send().await {
+            Ok(r) if r.status().is_success() => match r.json::<EnrollState>().await {
+                Ok(EnrollState::Issued { chain, assignments }) => {
+                    finish_main(agent, id, chain, assignments).await?;
+                    return Ok(EnrollOutcome::Done);
+                }
+                Ok(EnrollState::Rejected { reason }) => {
+                    anyhow::bail!("enrollment rejected: {reason}")
+                }
+                Ok(EnrollState::Expired) => {
+                    anyhow::bail!("the invite expired before it was approved")
+                }
+                Ok(EnrollState::Pending) => {}
+                Err(e) => tracing::warn!("odd answer from the desk: {e}"),
+            },
+            Ok(r) => tracing::info!("desk answered {} while waiting for the badge", r.status()),
+            Err(e) => tracing::info!("desk unreachable while waiting for the badge: {e}"),
+        }
+        if limit.is_some_and(|l| started.elapsed() >= l) {
+            return Ok(EnrollOutcome::Pending);
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        wait = (wait * 2).min(60);
+    }
+}
+
+async fn finish_main(
+    agent: &Arc<Agent>,
+    mut id: Identity,
+    chain: BadgeChain,
+    assignments: Vec<hive_proto::net::NetworkAssignment>,
+) -> anyhow::Result<()> {
+    let set = agent
+        .revocations
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    id.install_chain(chain, &set, crate::now())?;
+    let device = id.device_id.clone();
+    agent.set_identity(id);
+    agent.audit.record(
+        hive_proto::audit::AuditKind::Enroll,
+        Some(&device),
+        Some(&device),
+        "joined the network",
+        serde_json::Value::Null,
+    );
+    if !assignments.is_empty() {
+        agent.road.apply(device.as_str(), assignments).await?;
+    }
+    Ok(())
+}
+
+/// A machine that wants to become a chief agent prints this; the owner signs it with the root.
+pub fn appoint_request(agent: &Arc<Agent>, name: &str) -> anyhow::Result<String> {
+    refuse_if_set_up(agent)?;
+    let id = match agent.identity() {
+        Some(i) => i,
+        None => Identity::create(
+            &agent.paths,
+            hive_crypto::rand::device_id_from_hint(name),
+            name.to_string(),
+        )?,
+    };
+    let req = AppointRequest {
+        v: hive_proto::PROTO_VERSION,
+        device_id: id.device_id.clone(),
+        name: name.to_string(),
+        pubkey: id.key.public(),
+        enc_pubkey: id.enc.public(),
+        hostname: crate::heartbeat::hostname(),
+        created_at: crate::now(),
+    };
+    let mut id = id;
+    id.pending = Some(Pending::Appoint {
+        since: crate::now(),
+    });
+    agent.set_identity(id);
+    Ok(encode_code(APPOINT_REQUEST_PREFIX, &req))
+}
+
+/// Install a finished badge (from the owner's root tool).
+async fn install_badge_code(agent: &Arc<Agent>, code: BadgeCode) -> anyhow::Result<EnrollOutcome> {
+    let mut id = agent
+        .identity()
+        .ok_or_else(|| anyhow::anyhow!("run `hive-agent appoint-request` on this machine first"))?;
+    id.root = Some(code.root.clone());
+    id.server = Some(code.server.trim_end_matches('/').to_string());
+    let set = agent
+        .revocations
+        .read()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    id.install_chain(code.chain, &set, crate::now())?;
+    agent.set_identity(id);
+    Ok(EnrollOutcome::Done)
+}
+
+/// A C joins its B's private line and asks the B directly (D-12: never the desk).
+async fn line_invite(agent: &Arc<Agent>, code: CInviteCode) -> anyhow::Result<EnrollOutcome> {
+    refuse_if_set_up(agent)?;
+    let now = crate::now();
+    anyhow::ensure!(code.expires_at >= now, "this code has expired");
+    let b = verify_chain(&code.b_chain, &code.root, now, &RevocationSet::new())?;
+    anyhow::ensure!(
+        b.role() == Role::B,
+        "the code did not come from a managing device"
+    );
+
+    let mut id = Identity::create(&agent.paths, code.device_id.clone(), code.name.clone())?;
+    id.root = Some(code.root.clone());
+    id.server = None;
+    id.manager_link = Some(ManagerLink {
+        b: b.device_id().clone(),
+        b_pubkey: b.pubkey().clone(),
+        b_ip: code.b_line_ip.clone(),
+        b_port: code.b_peer_port,
+    });
+    let proof = hive_crypto::proofs::enroll_proof(
+        &code.secret,
+        &code.invite_id,
+        &id.key.public(),
+        &id.enc.public(),
+    )
+    .ok_or_else(|| anyhow::anyhow!("damaged code"))?;
+    id.pending = Some(Pending::Line {
+        invite_id: code.invite_id.clone(),
+        proof: proof.clone(),
+        since: now,
+    });
+    let device = id.device_id.clone();
+    agent.set_identity(id);
+    pin_manager(agent);
+    agent
+        .road
+        .apply(device.as_str(), vec![code.line.clone()])
+        .await?;
+
+    let req = EnrollRequest {
+        v: hive_proto::PROTO_VERSION,
+        invite_id: code.invite_id,
+        device_id: code.device_id,
+        pubkey: agent
+            .identity()
+            .map(|i| i.key.public())
+            .ok_or_else(|| anyhow::anyhow!("identity lost"))?,
+        enc_pubkey: agent
+            .identity()
+            .map(|i| i.enc.public())
+            .ok_or_else(|| anyhow::anyhow!("identity lost"))?,
+        proof,
+        hostname: crate::heartbeat::hostname(),
+        platform: Platform::current(),
+        agent_version: AGENT_VERSION.into(),
+    };
+    let ip: std::net::IpAddr = code.b_line_ip.parse()?;
+    // The line may take a while to come up (hole punching / relay).
+    let mut last = None;
+    for _ in 0..60 {
+        let Some(pc) = agent.peers() else { break };
+        match pc
+            .line_post::<_, BadgeChain>(ip, code.b_peer_port, "/peer/v1/line/enroll", &req)
+            .await
+        {
+            Ok(chain) => {
+                let mut id = agent
+                    .identity()
+                    .ok_or_else(|| anyhow::anyhow!("identity lost"))?;
+                let set = agent
+                    .revocations
+                    .read()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                id.install_chain(chain, &set, crate::now())?;
+                agent.set_identity(id);
+                return Ok(EnrollOutcome::Done);
+            }
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("could not reach the managing device")))
+}
+
+/// C: pin our B's key at its line address (so TLS to it is checked).
+pub fn pin_manager(agent: &Agent) {
+    let Some(id) = agent.identity() else { return };
+    let Some(link) = id.manager_link else { return };
+    agent.directory.set_lines(vec![PeerEntry {
+        device_id: link.b.clone(),
+        role: Role::B,
+        manager: None,
+        name: link.b.to_string(),
+        pubkey: link.b_pubkey,
+        enc_pubkey: None,
+        ipv4: Some(link.b_ip),
+        peer_port: link.b_port,
+        revoked: false,
+    }]);
+}
+
+/// Resume an unfinished main enrollment in the background (daemon start).
+pub async fn resume(agent: Arc<Agent>) {
+    if agent
+        .identity()
+        .is_some_and(|i| matches!(i.pending, Some(Pending::Main { .. })))
+        && let Err(e) = poll_pending(&agent, None).await
+    {
+        tracing::warn!("enrollment: {e}");
+    }
+}
+
+/// Used by tests and the root tool: make a device id from a name.
+pub fn id_from_name(name: &str) -> DeviceId {
+    hive_crypto::rand::device_id_from_hint(name)
+}

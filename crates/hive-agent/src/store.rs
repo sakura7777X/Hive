@@ -1,0 +1,178 @@
+//! The agent's local database (`agent.db`): shelf ownership, grants, inbox, invites,
+//! private lines, audit. Small, fast queries; called inline under a mutex.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+const MIGRATIONS: &[&str] = &[
+    // 1
+    "CREATE TABLE files (
+        folder TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER,
+        PRIMARY KEY (folder, rel_path)
+    );
+    CREATE TABLE uploads (
+        upload_id TEXT PRIMARY KEY,
+        folder TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        received INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE grants (
+        id TEXT PRIMARY KEY,
+        grantee TEXT NOT NULL,
+        signed TEXT NOT NULL,
+        expires_at INTEGER,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE held_grants (
+        id TEXT PRIMARY KEY,
+        grantor TEXT NOT NULL,
+        signed TEXT NOT NULL,
+        expires_at INTEGER,
+        received_at INTEGER NOT NULL
+    );
+    CREATE TABLE inbox (
+        id TEXT PRIMARY KEY,
+        from_dev TEXT NOT NULL,
+        signed TEXT NOT NULL,
+        state TEXT NOT NULL,
+        received_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE outbox (
+        id TEXT PRIMARY KEY,
+        to_dev TEXT NOT NULL,
+        signed TEXT NOT NULL,
+        state TEXT NOT NULL,
+        sent_at INTEGER NOT NULL
+    );
+    CREATE TABLE invites (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        name TEXT NOT NULL,
+        secret TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE clines (
+        c TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        assignment TEXT NOT NULL,
+        b_ip TEXT NOT NULL,
+        c_ip TEXT NOT NULL,
+        slot INTEGER NOT NULL,
+        credential_id TEXT NOT NULL,
+        invite_id TEXT NOT NULL,
+        c_chain TEXT,
+        state TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE audit (
+        seq INTEGER PRIMARY KEY,
+        json TEXT NOT NULL
+    );
+    CREATE TABLE kv (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );",
+];
+
+/// Thread-safe handle to the database.
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> anyhow::Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> anyhow::Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
+             CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL);",
+        )?;
+        let v: i64 = conn
+            .query_row("SELECT v FROM schema_version", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        for (i, m) in MIGRATIONS.iter().enumerate().skip(v as usize) {
+            conn.execute_batch(m)?;
+            conn.execute("DELETE FROM schema_version", [])?;
+            conn.execute(
+                "INSERT INTO schema_version (v) VALUES (?1)",
+                params![i as i64 + 1],
+            )?;
+        }
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Run `f` with the connection.
+    pub fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> anyhow::Result<T> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+        Ok(f(&guard)?)
+    }
+
+    pub fn kv_get(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.with(|c| {
+            c.query_row("SELECT value FROM kv WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()
+        })
+    }
+
+    pub fn kv_set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map(|_| ())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_and_kv() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.kv_get("a").unwrap(), None);
+        s.kv_set("a", "1").unwrap();
+        s.kv_set("a", "2").unwrap();
+        assert_eq!(s.kv_get("a").unwrap().as_deref(), Some("2"));
+        let n: i64 = s
+            .with(|c| c.query_row("SELECT count(*) FROM files", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+}

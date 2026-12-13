@@ -56,10 +56,10 @@ impl ReplayCache {
             }
         }
         let key = (from.clone(), id.clone());
-        if let Some(until) = self.seen.get(&key) {
-            if *until >= now {
-                return Err(CryptoError::Replay);
-            }
+        if let Some(until) = self.seen.get(&key)
+            && *until >= now
+        {
+            return Err(CryptoError::Replay);
         }
         self.seen.insert(key, forget_after);
         Ok(())
@@ -216,10 +216,10 @@ pub fn check_approval(
     if a.issued_at > now + MAX_CLOCK_SKEW_SECS || now > a.expires_at + MAX_CLOCK_SKEW_SECS {
         return Err(CryptoError::BadApproval("expired".into()));
     }
-    if let ApprovalDecision::Approve { scopes, .. } = &a.decision {
-        if scopes.iter().any(|s| !s.grantable()) {
-            return Err(CryptoError::BadApproval("scope cannot be granted".into()));
-        }
+    if let ApprovalDecision::Approve { scopes, .. } = &a.decision
+        && scopes.iter().any(|s| !s.grantable())
+    {
+        return Err(CryptoError::BadApproval("scope cannot be granted".into()));
     }
     Ok(a)
 }

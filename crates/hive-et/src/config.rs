@@ -207,10 +207,8 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
         let _ = writeln!(t, "stun_servers = {}", q_list(s.iter().cloned()));
     }
     let admin = matches!(a.auth, RoadAuth::Secret { .. });
-    if admin {
-        if let Some(cf) = &o.credential_file {
-            let _ = writeln!(t, "credential_file = {}", q(&cf.to_string_lossy()));
-        }
+    if admin && let Some(cf) = &o.credential_file {
+        let _ = writeln!(t, "credential_file = {}", q(&cf.to_string_lossy()));
     }
 
     // ---- identity
