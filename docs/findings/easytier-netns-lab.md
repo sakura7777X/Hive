@@ -121,3 +121,33 @@
 - "管理节点离线时成员照通"**只能撑约 2 分钟**。凭证成员的入网完全依赖"至少有一个握密钥的节点在线，并且和它们连在同一张图里"。
 - Hive 的设计里 VPS 的 S1 永远在线并握密钥，所以 A 睡觉没关系；但 **VPS 宕机（或 S1 和公益节点断开）超过约 2 分钟，全网凭证成员互相断开**，而且重启的设备进不来。这与铁律 1"前台坏了道路照通"有冲突：VPS 是道路上唯一常驻的管理节点。缓解办法：让 A（或一台常开的 B/D）也一直连着公益节点；或者接受"VPS 是道路的单点"并写进方案。
 - 需要用户知道并拍板。
+
+## 7. 实验 5：备用中继开关（D-07 修订版，手工复现；实测，`exp5-standby-relay.sh`）
+
+**怎么测的**（完全照 `roster.rs` / `hive-et/src/config.rs` 生成的配置手写）：
+
+- vps 命名空间里的 S1：握密钥、安全模式、`[flags] disable_relay_data = true`、`relay_network_whitelist = ""`、`relay_all_peer_rpc = true`、`private_mode = false`，监听 tcp/udp 11010，对端 p1、p2。
+- 成员 b1、b2（凭证，私有模式）的对端列表一开始就有 p1、p2、`tcp://hive.test:11010`（S1）和 `tcp://hive.test:11020`（S2，还没开）。b1、b2 之间不能直连。
+- S2：另一个 `easytier-core` 进程，同网络名 + 密钥、安全模式、没有 ipv4、`no_tun = true`、`bind_device = false`、监听 `tcp://0.0.0.0:11020`、对端 `tcp://127.0.0.1:11010`、hostname `hive-relay`、允许转发数据、`relay_all_peer_rpc = true`。
+- `relay_network_whitelist` 两种写法各跑一遍：**hive**（和 Hive 现在生成的一样：只列 C 专线名，这里没有专线 → `""`）和 **fixed**（再加上主网自己的网络名）。
+
+**结果**：
+
+| 步骤 | hive 写法（`""`） | fixed 写法（含主网名） |
+| --- | --- | --- |
+| A. 全部正常，S2 关 | b1 → b2 经 `PublicServer_p1`（`path_len 2`），启动后 1.6 秒通 | 同左 |
+| B. 切断 b1、b2 到 p1、p2 | 1.0 秒后不通。路由表：`b2 len=2 via=s1`，`PublicServer_p1/p2 len=2 via=s1` —— **路由照样指向 S1，数据被 S1 丢掉（黑洞）**；b1 → S1 本身能 ping 通 | 同左 |
+| C. 启动 S2 | 1.6 秒后 b1 直连上 `hive-relay`（`cost p2p, tcp`），**但 60 秒内 b1 → b2 一直不通**，路由仍是 `b2 via=s1` | 1.6 秒连上 `hive-relay`，**2.4–2.8 秒数据恢复**；路由 `b2 len=2 via=hive-relay` |
+| D. 恢复 p1、p2，再停 S2 | – | S2 开着时路由一直留在 `via=hive-relay`（不会自己回到公益节点）；停 S2 时用 0.1 秒间隔 ping 连测 3 次，**最长间隔 0.11 秒，没有丢包**，路由马上换回 `via=PublicServer_p1` |
+| E. "b1 只连得上 p1、b2 只连得上 p2" | – | 不通（路由 `via=s1`，黑洞）。加一个用 `--allow-relay` 卡、同时连 p1 和 p2 的成员 m3：13.2 秒后通（`b2 len=4 via=PublicServer_p1`，经 p1 → m3 → p2）；停 m3 后 1.0 秒断；开 S2 后 1.2 秒通（`via=hive-relay`） |
+
+- **为什么 hive 写法不行**（读源码 `peers/peer_manager.rs` 约 261 行）：节点自己的网络名**不在**自己的 `relay_network_whitelist` 里时，它会给本网络打上 `avoid_relay_data`（"有别的路就别走我"）。实测 S2 的 `node info` 里 `avoid_relay_data`：hive 写法 = `true`，fixed 写法 = `false`。于是 S1、S2 都是"别走我"，两条路一样差，路由选了 S1 → 继续黑洞。
+- S2 启动后成员能接受它：S2 自己握密钥，凭证名单经 S1 学到（成员的凭证是在 S2 启动前签发的，照样能连上、能转发）。
+- 关着的 S2 有多吵：成员每秒重连一次 `:11020`，每次一行 WARN `reconn_tasks done, reconn result: … Connection refused`（**60 秒 60 行**），CPU 60 秒约 0.6 秒（含全部后台活动，不只是重连）。但另有一种 WARN 更吵：`easytier::peers::encrypt::ring: packet is already encrypted zc_packet=ZCPacket { inner: b"…" }`，b1 上**每秒约 50 行**，每行带一整个包的原始字节；它和 S2 无关（实验 1 里也有），见第 9 节。
+
+**对方案 / 代码的影响**：
+
+1. **bug 2（`roster.rs` 约 226 行）**：备用中继的 `relay_network_whitelist` 只有 C 专线名，没有主网名 → S2 广播 `avoid_relay_data`，**开了备用中继也救不回主网的黑洞**。修法：白名单里加上主网自己的网络名（精确名）。
+2. 修好后切换本身很快：S2 启动到数据恢复约 **2.5 秒**，关 S2 时（公益节点已恢复）**没有中断**。符合 D-07 修订版"谁都不用重启"。
+3. S2 开着时，即使公益节点回来了，流量也一直走 VPS（路由不会主动换），直到关掉 S2 —— 这正是"10 分钟后试着关"的意义，但也意味着这 10 分钟 VPS 承担全部流量。
+4. "只有 S1 一条路"时，成员路由表里对方**照样存在**，只是 `next_hop_hostname = <S1 的 hostname>`。见第 10 节 bug 3：Hive 把这种路径当成"能到达（经兜底）"，所以**前台根本不会发现不通**。
