@@ -14,6 +14,7 @@ use std::sync::Arc;
 use hive_proto::ids::Role;
 use hive_proto::release::{Artifact, Package, ReleaseManifest, RolloutOrder, UpdateApplyParams};
 use hive_proto::signed::Signed;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -75,9 +76,15 @@ fn pick(m: &ReleaseManifest) -> Option<Artifact> {
 }
 
 fn newer(candidate: &str) -> bool {
-    let parse =
-        |s: &str| -> Vec<u64> { s.split(['.', '-']).filter_map(|p| p.parse().ok()).collect() };
-    parse(candidate) > parse(AGENT_VERSION)
+    newer_than(candidate, AGENT_VERSION)
+}
+
+fn newer_than(candidate: &str, current: &str) -> bool {
+    let (Ok(next), Ok(running)) = (Version::parse(candidate), Version::parse(current)) else {
+        return false;
+    };
+    // A stable installation never opts into prereleases. Build metadata has no precedence.
+    (next.pre.is_empty() || !running.pre.is_empty()) && next.cmp_precedence(&running).is_gt()
 }
 
 /// The desk says an update is available for us.
@@ -308,5 +315,21 @@ mod tests {
         assert!(newer("99.0.0"));
         assert!(!newer("0.0.1"));
         assert!(!newer(AGENT_VERSION));
+    }
+
+    #[test]
+    fn stable_channel_respects_semver_precedence() {
+        for candidate in [
+            "0.1.0-rc.1",
+            "1.0.0-beta",
+            "0.1.0+build.2",
+            "99.x.0",
+            "02.0.0",
+        ] {
+            assert!(!newer_than(candidate, "0.1.0"));
+        }
+        assert!(newer_than("0.1.0-rc.10", "0.1.0-rc.2"));
+        assert!(newer_than("0.1.0", "0.1.0-rc.10"));
+        assert!(!newer_than("1.0.0", "invalid"));
     }
 }

@@ -26,6 +26,7 @@ hive-et = { path = "crates/hive-et" }
 
 # --- basics ---
 anyhow = "1"
+semver = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

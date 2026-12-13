@@ -26,6 +26,7 @@ hive-proto.workspace = true
 hive-crypto.workspace = true
 hive-et.workspace = true
 anyhow.workspace = true
+semver.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
