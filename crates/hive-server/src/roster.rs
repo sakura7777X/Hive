@@ -42,6 +42,9 @@ pub struct Device {
     /// The S device's standby relay while the fallback is on (decision D-07, revised).
     #[serde(default)]
     pub relay: Option<NetworkAssignment>,
+    /// The port its peer API listens on, as it said in its hello (review F-21).
+    #[serde(default)]
+    pub peer_port: Option<u16>,
 }
 
 impl Device {
@@ -110,6 +113,7 @@ impl Device {
             revision: 0,
             red_alert: false,
             relay: None,
+            peer_port: None,
         })
     }
     pub fn ip(&self) -> Option<String> {
@@ -285,7 +289,7 @@ pub fn directory(db: &Connection) -> Result<Vec<PeerEntry>> {
             name: d.meta.name,
             pubkey: d.badge.pubkey,
             enc_pubkey: d.badge.enc_pubkey,
-            peer_port: PEER_API_PORT,
+            peer_port: d.peer_port.unwrap_or(PEER_API_PORT),
             revoked: d.revoked,
         })
         .collect())

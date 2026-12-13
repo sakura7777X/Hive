@@ -20,10 +20,12 @@ pub struct PeerClient {
 }
 
 impl PeerClient {
+    /// `socks5_base`: on a no-TUN device, our peer port; each network has its own local
+    /// proxy and the destination's address picks it (`hive_et::config::socks5_port`).
     pub fn new(
         key: &DeviceKey,
         pins: Arc<PinStore>,
-        socks5_port: Option<u16>,
+        socks5_base: Option<u16>,
     ) -> anyhow::Result<Self> {
         let tls = crate::tls::client_config(key, pins)?;
         let mut b = reqwest::Client::builder()
@@ -31,8 +33,14 @@ impl PeerClient {
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(60))
             .no_proxy();
-        if let Some(port) = socks5_port {
-            b = b.proxy(reqwest::Proxy::all(format!("socks5h://127.0.0.1:{port}"))?);
+        if let Some(base) = socks5_base {
+            b = b.proxy(reqwest::Proxy::custom(move |url| {
+                let host = url.host_str()?;
+                let port = hive_et::config::socks5_port(base, host);
+                format!("socks5h://127.0.0.1:{port}")
+                    .parse::<reqwest::Url>()
+                    .ok()
+            }));
         }
         Ok(Self { http: b.build()? })
     }

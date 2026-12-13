@@ -26,8 +26,9 @@ pub struct NodeOptions {
     pub hostname: String,
     /// Run without a virtual adapter (containers without root).
     pub no_tun: bool,
-    /// Local SOCKS5 port (bound to 127.0.0.1) — how no-TUN nodes reach peers.
-    pub socks5_port: Option<u16>,
+    /// No-TUN nodes reach peers through a local SOCKS5 proxy (bound to 127.0.0.1), one per
+    /// network: [`socks5_port`] of this base (the agent's peer port) and the network's address.
+    pub socks5_base: Option<u16>,
     /// Inbound TCP ports the road may reach. `None` = EasyTier default (all).
     pub tcp_whitelist: Option<Vec<u16>>,
     /// Inbound UDP ports the road may reach. `None` = EasyTier default (all).
@@ -50,7 +51,7 @@ impl NodeOptions {
         Self {
             hostname: hostname.into(),
             no_tun,
-            socks5_port: no_tun.then_some(hive_proto::limits::PEER_API_PORT + 3),
+            socks5_base: no_tun.then_some(peer_port),
             // D-19: on no-TUN nodes every localhost service would be reachable; allow only the agent.
             tcp_whitelist: no_tun.then(|| vec![peer_port]),
             // Port 9 (discard) effectively closes UDP while keeping the list non-empty.
@@ -69,7 +70,7 @@ impl NodeOptions {
         Self {
             hostname: RELAY_HOSTNAME.into(),
             no_tun: true,
-            socks5_port: None,
+            socks5_base: None,
             tcp_whitelist: None,
             udp_whitelist: None,
             disable_upnp: true,
@@ -78,6 +79,19 @@ impl NodeOptions {
             disable_p2p: false,
             stun_servers: None,
         }
+    }
+}
+
+/// The local SOCKS5 port through which a no-TUN device reaches the network that `ipv4`
+/// belongs to (lab §6.5). Each EasyTier instance runs its own proxy, so a B's private lines
+/// (10.89.<slot>.0/29) get `peer_port + 100 + slot`; the main network gets `peer_port + 3`.
+/// The renderer (with the network's own address) and the agent's peer client (with the
+/// destination's address) both use this, so they always agree (review F-21, F-30).
+pub fn socks5_port(peer_port: u16, ipv4: &str) -> u16 {
+    let ip = ipv4.split('/').next().unwrap_or_default();
+    match ip.parse::<std::net::Ipv4Addr>().map(|a| a.octets()) {
+        Ok([10, 89, slot, _]) => peer_port.saturating_add(100 + u16::from(slot)),
+        _ => peer_port.saturating_add(3),
     }
 }
 
@@ -214,7 +228,8 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
     }
     let _ = writeln!(t, "dhcp = false");
     let _ = writeln!(t, "listeners = {}", q_list(a.listeners.iter().cloned()));
-    if let Some(p) = o.socks5_port {
+    if let Some(base) = o.socks5_base.filter(|_| !relay) {
+        let p = socks5_port(base, &a.ipv4);
         let _ = writeln!(
             t,
             "socks5_proxy = {}",
@@ -538,6 +553,28 @@ mod tests {
         assert_eq!(render(&a, &o).unwrap(), first);
         a.ipv4 = "10.88.0.6/24".into();
         assert_ne!(render(&a, &o).unwrap(), first);
+    }
+
+    #[test]
+    fn each_network_gets_its_own_proxy_port() {
+        assert_eq!(socks5_port(7443, "10.88.0.5/24"), 7446);
+        assert_eq!(socks5_port(7443, "10.88.0.9"), 7446);
+        assert_eq!(socks5_port(7443, "10.89.3.1/29"), 7546);
+        assert_eq!(
+            socks5_port(7443, "10.89.3.2"),
+            7546,
+            "B's side and C's address agree"
+        );
+        assert_ne!(socks5_port(7443, "10.89.4.1/29"), 7546);
+        let mut line = main_member();
+        line.id = "cline:c7-ab12".into();
+        line.ipv4 = "10.89.3.1/29".into();
+        line.auth = RoadAuth::Secret {
+            network_secret: "LineSecret1".into(),
+        };
+        let all = render_all(&[main_member(), line], &NodeOptions::new("b2", true, 7443)).unwrap();
+        assert!(all[0].toml.contains("socks5://127.0.0.1:7446"));
+        assert!(all[1].toml.contains("socks5://127.0.0.1:7546"));
     }
 
     #[test]

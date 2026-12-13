@@ -77,6 +77,7 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
         agent_version,
         platform,
         hostname,
+        peer_port,
     } = serde_json::from_str(&text)?
     else {
         bail!("hello required")
@@ -99,6 +100,7 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
             d.assign(ctx, card)?;
             d.version = Some(agent_version);
             d.hostname = Some(hostname);
+            d.peer_port = peer_port.filter(|p| *p != 0);
             d.platform = platform;
             d.since = Some(now());
             d.save(ctx)?;

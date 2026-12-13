@@ -164,7 +164,7 @@ impl Agent {
         match PeerClient::new(
             &id.key,
             self.directory.pins(),
-            self.road.no_tun().then_some(self.cfg.peer_port + 3),
+            self.road.no_tun().then_some(self.cfg.peer_port),
         ) {
             Ok(pc) => {
                 if let Ok(mut p) = self.peers.write() {

@@ -182,6 +182,10 @@ pub enum DeviceFrame {
         agent_version: String,
         platform: Platform,
         hostname: String,
+        /// The port this agent's peer API listens on (others reach it there over the road).
+        /// Absent from old agents: the default.
+        #[serde(default)]
+        peer_port: Option<u16>,
     },
     Heartbeat {
         hb: Heartbeat,

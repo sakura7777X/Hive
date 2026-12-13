@@ -184,6 +184,7 @@ impl Lab {
                 agent_version: "1".into(),
                 platform: Platform::Linux,
                 hostname: "test".into(),
+                peer_port: None,
             },
         )
         .await;
