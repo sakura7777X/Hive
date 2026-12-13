@@ -183,6 +183,9 @@ async fn exercise(dir: &Path) {
     let (status, inbox) = a.desk.ui_query("/ui/v1/inbox").await.unwrap();
     assert_eq!(status, 200);
     assert_eq!(inbox[0]["id"], request.id.as_str());
+    let (status, summary) = a.desk.ui_query("/ui/v1/summary").await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(summary["pending_inbox"], 1);
     requests::decide_local(
         &a,
         &request.id,
@@ -199,6 +202,9 @@ async fn exercise(dir: &Path) {
             .is_some()
     })
     .await;
+    let (status, summary) = a.desk.ui_query("/ui/v1/summary").await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(summary["pending_inbox"], 0);
     let result = ops::exec(&b, &a_id, echo(), |_| {}).await.unwrap();
     assert_eq!(result.exit_code, Some(0));
     assert_eq!(result.stdout.trim(), "hi");

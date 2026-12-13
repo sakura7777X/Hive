@@ -9,7 +9,7 @@ use hive_crypto::{OpenedLetter, check_approval, verify_by};
 use hive_proto::{
     DeviceId, Role, Signed,
     envelope::Action,
-    grant::{AccessRequest, Approval, ApprovalDecision, Grant},
+    grant::{AccessRequest, Approval, ApprovalDecision, Grant, GrantOrigin},
     ui::{InboxItem, InboxState, UiEvent},
     ws::NotifyLevel,
 };
@@ -87,7 +87,23 @@ pub fn record(ctx: &mut Ctx, o: &OpenedLetter, to: &Device) -> Result<()> {
                     && &g.grantee == to.id()
                     && g.scopes.iter().all(|s| s.grantable())
             );
-            return put(ctx.db, "grant", g.id.as_str(), &g);
+            put(ctx.db, "grant", g.id.as_str(), &g)?;
+            // A local approval sends a signed grant, not a separate request.decide.
+            // Only the target can resolve the desk's copy of that same request.
+            let GrantOrigin::Approval { request_id, .. } = &g.origin else {
+                return Ok(());
+            };
+            let Some(mut i) = get::<InboxItem>(ctx.db, "inbox", request_id.as_str())? else {
+                return Ok(());
+            };
+            if i.state != InboxState::Pending
+                || i.request.to != g.grantor
+                || i.request.from != g.grantee
+            {
+                return Ok(());
+            }
+            i.state = InboxState::Approved;
+            i
         }
         _ => return Ok(()),
     };
