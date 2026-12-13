@@ -6,7 +6,9 @@
 //! delete (except where the policy says otherwise), per-sender quotas, Windows files get
 //! the "from the internet" mark.
 
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use hive_proto::DeviceId;
 use hive_proto::files::{FileEntry, FileOwner, Folder, PutResult, Quota};
@@ -70,6 +72,8 @@ pub struct FolderSpec {
 pub struct Shelves {
     paths: Paths,
     store: Store,
+    hash: RandomState,
+    paths_in_use: [Mutex<()>; 64],
 }
 
 /// (owner, sha256, expires_at) from the ownership table.
@@ -144,7 +148,17 @@ pub fn numbered(name: &str, n: u32) -> String {
 
 impl Shelves {
     pub fn new(paths: Paths, store: Store) -> Self {
-        Self { paths, store }
+        Self {
+            paths,
+            store,
+            hash: RandomState::new(),
+            paths_in_use: std::array::from_fn(|_| Mutex::new(())),
+        }
+    }
+
+    // Fixed stripes keep lock memory bounded. Never lock while streaming an upload.
+    fn path_lock(&self, path: &Path) -> &Mutex<()> {
+        &self.paths_in_use[self.hash.hash_one(path) as usize % self.paths_in_use.len()]
     }
 
     /// Map a wire folder to a directory on this machine (only folders this role has).
@@ -414,7 +428,8 @@ impl Shelves {
                 return Err(e);
             }
         };
-        tokio::fs::rename(&tmp, &abs).await?;
+        let _guard = self.path_lock(&abs).lock().unwrap();
+        std::fs::rename(&tmp, &abs)?;
         if mark_from_network {
             mark_from_internet(&abs);
         }
@@ -422,10 +437,11 @@ impl Shelves {
             let expires = spec.retention.map(|r| now + r);
             self.store.with(|c| {
                 c.execute(
-                    "INSERT INTO files (folder, rel_path, owner, size, sha256, created_at, expires_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "INSERT INTO files (folder, rel_path, owner, size, sha256, created_at, expires_at, generation)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, random())
                      ON CONFLICT(folder, rel_path) DO UPDATE SET owner = excluded.owner, size = excluded.size,
-                       sha256 = excluded.sha256, created_at = excluded.created_at, expires_at = excluded.expires_at",
+                       sha256 = excluded.sha256, created_at = excluded.created_at, expires_at = excluded.expires_at,
+                       generation = excluded.generation",
                     params![spec.key, final_rel, owner.as_str(), size as i64, got, now, expires],
                 )
                 .map(|_| ())
@@ -454,6 +470,7 @@ impl Shelves {
                 "cannot delete the folder itself".into(),
             ));
         }
+        let _guard = self.path_lock(&abs).lock().unwrap();
         if !any_owner {
             match self.owner_of(&spec.key, &clean)? {
                 Some((o, _, _)) if o == caller.as_str() => {}
@@ -488,27 +505,46 @@ impl Shelves {
 
     /// Remove expired depot files (plan §10.5).
     pub fn clean_expired(&self, now: i64) -> usize {
-        let expired: Vec<(String, String)> = self
+        self.remove_expired(self.expired(now), now)
+    }
+
+    fn expired(&self, now: i64) -> Vec<(String, i64)> {
+        self
             .store
             .with(|c| {
-                let mut st = c.prepare("SELECT folder, rel_path FROM files WHERE expires_at IS NOT NULL AND expires_at < ?1")?;
+                let mut st = c.prepare("SELECT rel_path, generation FROM files WHERE folder='depot' AND expires_at < ?1")?;
                 let rows = st.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 Ok(rows.filter_map(|r| r.ok()).collect())
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    fn remove_expired(&self, expired: Vec<(String, i64)>, now: i64) -> usize {
         let mut n = 0;
-        for (folder, rel) in expired {
-            if folder == "depot" {
-                let _ = std::fs::remove_file(self.paths.depot.join(&rel));
-            }
-            let _ = self.store.with(|c| {
-                c.execute(
-                    "DELETE FROM files WHERE folder = ?1 AND rel_path = ?2",
-                    params![folder, rel],
-                )
-                .map(|_| ())
+        for (rel, generation) in expired {
+            let path = self.paths.depot.join(&rel);
+            let _guard = self.path_lock(&path).lock().unwrap();
+            let current = self.store.with(|c| {
+                c.query_row("SELECT generation FROM files WHERE folder='depot' AND rel_path=? AND expires_at < ?",
+                    params![rel, now], |row| row.get::<_, i64>(0)).optional()
             });
-            n += 1;
+            if !matches!(current, Ok(Some(g)) if g == generation) {
+                continue;
+            }
+            let removed = match std::fs::remove_file(path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => continue,
+            };
+            let deleted = self.store.with(|c| {
+                c.execute(
+                    "DELETE FROM files WHERE folder='depot' AND rel_path=? AND generation=?",
+                    params![rel, generation],
+                )
+            });
+            if removed && matches!(deleted, Ok(1)) {
+                n += 1;
+            }
         }
         n
     }
@@ -556,6 +592,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = AgentConfig {
             state_dir: Some(dir.path().to_path_buf()),
+            depot_dir: Some(dir.path().join("depot")),
             ..Default::default()
         };
         let paths = Paths::resolve(&cfg);
@@ -727,6 +764,34 @@ mod tests {
             .await,
             Err(FileError::Quota { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn expiry_skips_replacement_and_retries_failed_removal() {
+        let (_dir, s) = shelves();
+        let spec = s.folder(&Folder::Depot, Role::D).unwrap();
+        let a = DeviceId::parse("alice-01").unwrap();
+        let now = limits::DEPOT_RETENTION_SECS + 1;
+        let path = spec.root.join("daily");
+        s.put(&spec, "daily", 1, &sha(b"x"), &a, &b"x"[..], false, 0)
+            .await
+            .unwrap();
+        let selected = s.expired(now);
+        assert_eq!(selected.len(), 1);
+        s.put(&spec, "daily", 1, &sha(b"y"), &a, &b"y"[..], false, now)
+            .await
+            .unwrap();
+        assert_eq!(s.remove_expired(selected, now), 0);
+        assert!(path.is_file() && s.is_owner(&spec, "daily", &a));
+
+        let later = now * 2;
+        std::fs::rename(&path, spec.root.join("saved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(s.clean_expired(later), 0);
+        assert!(s.is_owner(&spec, "daily", &a));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(spec.root.join("saved"), &path).unwrap();
+        assert_eq!(s.clean_expired(later), 1);
     }
 
     #[tokio::test]

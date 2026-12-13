@@ -90,6 +90,7 @@ const MIGRATIONS: &[&str] = &[
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );",
+    "ALTER TABLE files ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Thread-safe handle to the database.
