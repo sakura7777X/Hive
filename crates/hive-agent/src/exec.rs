@@ -11,7 +11,7 @@ use hive_proto::exec::{ExecEvent, ExecParams, ExecResult, ProcessInfo};
 use hive_proto::limits::{EXEC_DEFAULT_TIMEOUT_SECS, EXEC_OUTPUT_CAP};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -150,9 +150,6 @@ pub async fn run(
             .unwrap_or(EXEC_DEFAULT_TIMEOUT_SECS)
             .max(1),
     );
-    let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
-
     let mut so = Collect {
         buf: Vec::new(),
         total: 0,
@@ -165,48 +162,33 @@ pub async fn run(
     let mut truncated = false;
     let (mut out_open, mut err_open) = (true, true);
     let (mut bo, mut be) = (vec![0u8; 16 * 1024], vec![0u8; 16 * 1024]);
-    let mut timed_out = false;
-    let mut cancelled = false;
-
-    while out_open || err_open {
-        tokio::select! {
-            n = out.read(&mut bo), if out_open => match n {
-                Ok(0) | Err(_) => out_open = false,
-                Ok(n) => {
-                    hasher.update(&bo[..n]);
-                    truncated |= so.push(&bo[..n]);
-                    if let Some(tx) = &events {
-                        let _ = tx.send(ExecEvent::Stdout { data: String::from_utf8_lossy(&bo[..n]).into_owned() }).await;
+    let drain = async {
+        while out_open || err_open {
+            tokio::select! {
+                n = out.read(&mut bo), if out_open => match n {
+                    Ok(0) | Err(_) => out_open = false,
+                    Ok(n) => {
+                        hasher.update(&bo[..n]);
+                        truncated |= so.push(&bo[..n]);
+                        if let Some(tx) = &events {
+                            let _ = tx.send(ExecEvent::Stdout { data: String::from_utf8_lossy(&bo[..n]).into_owned() }).await;
+                        }
                     }
-                }
-            },
-            n = err.read(&mut be), if err_open => match n {
-                Ok(0) | Err(_) => err_open = false,
-                Ok(n) => {
-                    hasher.update(&be[..n]);
-                    truncated |= se.push(&be[..n]);
-                    if let Some(tx) = &events {
-                        let _ = tx.send(ExecEvent::Stderr { data: String::from_utf8_lossy(&be[..n]).into_owned() }).await;
+                },
+                n = err.read(&mut be), if err_open => match n {
+                    Ok(0) | Err(_) => err_open = false,
+                    Ok(n) => {
+                        hasher.update(&be[..n]);
+                        truncated |= se.push(&be[..n]);
+                        if let Some(tx) = &events {
+                            let _ = tx.send(ExecEvent::Stderr { data: String::from_utf8_lossy(&be[..n]).into_owned() }).await;
+                        }
                     }
-                }
-            },
-            _ = &mut deadline => { timed_out = true; break; }
-            _ = cancel.cancelled() => { cancelled = true; break; }
-        }
-    }
-    let exit_code = if timed_out || cancelled {
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-        None
-    } else {
-        match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
-            Ok(Ok(st)) => st.code(),
-            _ => {
-                let _ = child.start_kill();
-                None
+                },
             }
         }
     };
+    let (exit_code, timed_out, cancelled) = supervise(&mut child, drain, timeout, cancel).await;
     let result = ExecResult {
         exit_code,
         timed_out,
@@ -227,6 +209,25 @@ pub async fn run(
             .await;
     }
     result
+}
+
+async fn supervise(
+    child: &mut Child,
+    drain: impl Future<Output = ()>,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> (Option<i32>, bool, bool) {
+    // EOF and child exit can arrive in either order. One deadline covers both.
+    let (timed_out, cancelled) = tokio::select! {
+        ((), status) = async { tokio::join!(drain, child.wait()) } => {
+            return (status.ok().and_then(|st| st.code()), false, false);
+        }
+        _ = tokio::time::sleep(timeout) => (true, false),
+        _ = cancel.cancelled() => (false, true),
+    };
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    (None, timed_out, cancelled)
 }
 
 /// Top processes by CPU (the read-only task manager, plan §12.2).
@@ -314,6 +315,40 @@ mod tests {
             }
         }
         assert!(saw_exit);
+    }
+
+    #[tokio::test]
+    async fn deadline_and_cancel_survive_pipe_eof() {
+        for cancel_first in [false, true] {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "exec::tests::sleeping_child"])
+                .env("HIVE_TEST_SLEEP", "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let cancel = CancellationToken::new();
+            let signal = cancel.clone();
+            let eof = async move {
+                if cancel_first {
+                    tokio::spawn(async move {
+                        tokio::task::yield_now().await;
+                        signal.cancel();
+                    });
+                }
+            };
+            let outcome = supervise(&mut child, eof, Duration::from_millis(100), cancel).await;
+            assert_eq!(outcome, (None, !cancel_first, cancel_first));
+            assert!(child.try_wait().unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn sleeping_child() {
+        if std::env::var_os("HIVE_TEST_SLEEP").is_some() {
+            std::thread::sleep(Duration::from_secs(2));
+        }
     }
 
     #[tokio::test]
