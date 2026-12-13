@@ -9,13 +9,14 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use hive_crypto::OpenedLetter;
+use hive_crypto::{OpenedLetter, verify_by};
 use hive_proto::{
-    Role,
+    Role, Signed,
     audit::AuditKind,
+    badge::HolderKind,
     envelope::{
-        Action, DeskReply, ErrorCode, InviteRegisterParams, MetaSetParams, RelayFallbackParams,
-        WebInviteParams,
+        Action, DeskReply, Envelope, ErrorCode, InviteRegisterParams, MetaSetParams,
+        RelayFallbackParams, WebInviteParams,
     },
     limits::AVATAR_MAX,
 };
@@ -54,6 +55,9 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
                 d.meta.avatar = (!url.is_empty()).then_some(url);
             }
             d.save(ctx)?;
+            ctx.event(hive_proto::ui::UiEvent::Device {
+                device: crate::lights::view(&d),
+            });
             roster::changed(ctx)?;
             ctx.audit(
                 AuditKind::MetaSet,
@@ -73,6 +77,24 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
             Ticket::Web(from_value::<WebInviteParams>(p)?.invite),
         )?,
         (Action::WebUnban, Role::A) => web_auth::unban(ctx, Some(id), from_value(p)?)?,
+        // Root is not a DeviceId. An owner agent can carry a root-signed envelope
+        // inside its ordinary, replay-checked letter. Only the params differ.
+        (Action::WebUnban, Role::X) if a.holder == HolderKind::Agent => {
+            let signed: Signed<Envelope> = from_value(p)?;
+            let root = verify_by(&signed, &ctx.app.config.root_pubkey)?;
+            ensure!(
+                root.v == e.v
+                    && root.id == e.id
+                    && root.from == *id
+                    && root.to == e.to
+                    && root.action == e.action
+                    && root.issued_at == e.issued_at
+                    && root.expires_at == e.expires_at
+                    && root.body_sha256.is_none()
+                    && root.grant.is_none()
+            );
+            web_auth::unban(ctx, None, from_value(root.params)?)?;
+        }
         (Action::RolloutStart, Role::A) => rollout::start(ctx, &a, from_value(p)?)?,
         (Action::RelayFallback, Role::A | Role::X) => {
             fallback::tick(ctx, Some((id, from_value::<RelayFallbackParams>(p)?.mode)))?

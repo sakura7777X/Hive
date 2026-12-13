@@ -59,7 +59,12 @@ fn failed(ctx: &mut Ctx, address: &str, other: &str, max: u32) -> Result<()> {
         if subject.is_empty() {
             continue;
         }
-        let count:u32=ctx.db.query_row("INSERT INTO failures VALUES(?,1,0) ON CONFLICT(subject) DO UPDATE SET attempts=attempts+1 RETURNING attempts",[subject],|r|r.get(0))?;
+        let count: u32 = ctx.db.query_row(
+            "INSERT INTO failures VALUES(?,1,0)
+             ON CONFLICT(subject) DO UPDATE SET attempts=attempts+1 RETURNING attempts",
+            [subject],
+            |r| r.get(0),
+        )?;
         ban |= count >= max && !banned(ctx.db, subject)?;
     }
     ctx.audit(AuditKind::LoginFailed, None, None, "Login failed")?;
@@ -272,6 +277,14 @@ pub async fn challenge(
         app.tx(move |ctx| {
             let key = key_id(&body.pubkey);
             ensure!(!banned(ctx.db, &key)?, Fault(ErrorCode::Banned));
+            if banned(ctx.db, &format!("ip:{}", ip(&headers)))? {
+                ensure!(
+                    all::<Browser>(ctx.db, "browser")?
+                        .iter()
+                        .any(|b| b.key == body.pubkey),
+                    Fault(ErrorCode::Banned)
+                );
+            }
             let nonce = random_secret_b64();
             let expires_at = now() + 120;
             ctx.db.execute(
@@ -311,6 +324,10 @@ pub async fn login(
         .is_ok_and(|sig| verify_raw(&body.pubkey, &web_login_message(&body.nonce), &sig).is_ok());
     app.tx(move |ctx| {
         ensure!(!banned(ctx.db, &key)?, Fault(ErrorCode::Banned));
+        ensure!(
+            browser.is_some() || !banned(ctx.db, &addr)?,
+            Fault(ErrorCode::Banned)
+        );
         let fresh = ctx.db.execute(
             "DELETE FROM challenges WHERE nonce=? AND key=? AND expires>?",
             params![body.nonce, key, now()],
