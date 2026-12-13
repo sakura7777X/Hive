@@ -5,7 +5,107 @@ use hive_proto::{
     heartbeat::{Heartbeat, RoadMode, RoadStatus},
     policy::Capability,
     release::{ReleaseManifest, RolloutOrder, RolloutStage},
+    ui::UiEvent,
 };
+
+async fn query(ws: &mut Socket, path: &str, expected: u16) -> Value {
+    send(
+        ws,
+        D::UiQuery {
+            query_ref: 71,
+            path: path.into(),
+        },
+    )
+    .await;
+    let S::UiAnswer {
+        query_ref: 71,
+        status,
+        body,
+    } = until(ws, |f| matches!(f, S::UiAnswer { .. })).await
+    else {
+        panic!()
+    };
+    assert_eq!(status, expected, "{path}");
+    body
+}
+
+#[tokio::test]
+async fn desktop_get_routes_and_live_capabilities() {
+    let l = Lab::new().await;
+    let mut admin = l.connect(&l.a).await;
+    let worker = l.a.child("worker", Role::B);
+    let mut ws = l.connect(&worker).await;
+    for path in [
+        "auth/session",
+        "auth/login",
+        "events",
+        "letters",
+        "upload",
+        "download",
+        "unknown",
+    ] {
+        query(&mut ws, &format!("/ui/v1/{path}?x=1"), 404).await;
+    }
+    query(&mut ws, "/api/v1/enroll", 404).await;
+    let me = query(&mut ws, "/ui/v1/me", 200).await;
+    assert_eq!(me["device_id"], "worker");
+    assert_eq!(me["via"], "agent");
+    assert_eq!(me["role"], json!(Role::B));
+    query(&mut ws, "/ui/v1/devices/admin/metrics?range=24h", 200).await;
+    query(&mut ws, "/ui/v1/devices/admin/metrics?range=bad", 422).await;
+    assert_eq!(
+        query(&mut ws, "/ui/v1/activity?limit=1", 200).await["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let detail = query(&mut ws, "/ui/v1/devices/admin", 200).await;
+    let caps = &detail["device"]["viewer_capabilities"];
+    assert!(caps.as_array().unwrap().contains(&json!("view")));
+    assert!(caps.as_array().unwrap().contains(&json!("request")));
+    assert!(!caps.as_array().unwrap().contains(&json!("exec")));
+    send(&mut ws, D::UiSubscribe { on: true }).await;
+    until(&mut ws, |f| {
+        matches!(
+            f,
+            S::UiEvent {
+                event: UiEvent::Summary { .. }
+            }
+        )
+    })
+    .await;
+    send(&mut admin, D::Heartbeat { hb: hb(&l.a) }).await;
+    let S::UiEvent {
+        event: UiEvent::Device { device },
+    } = until(&mut ws, |f| {
+        matches!(
+            f,
+            S::UiEvent {
+                event: UiEvent::Device { .. }
+            }
+        )
+    })
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(json!(device.viewer_capabilities), *caps);
+    send(&mut ws, D::UiSubscribe { on: false }).await;
+    query(&mut ws, "/ui/v1/summary", 200).await;
+    assert!(
+        desk(
+            &mut admin,
+            &l.a,
+            Action::MetaSet,
+            json!({"device":"admin","name":"new"})
+        )
+        .await
+    );
+    let detail = query(&mut ws, "/ui/v1/devices/admin", 200).await;
+    assert_eq!(detail["device"]["meta"]["name"], "new");
+    assert_eq!(l.app.events.receiver_count(), 0);
+}
 
 fn hb(agent: &Agent) -> Heartbeat {
     Heartbeat {
@@ -60,6 +160,19 @@ async fn signed_request_cc_and_live_grant() {
     let x = l.a.child("owner", Role::X);
     let mut ws = l.connect(&b).await;
     let mut admin = l.connect(&l.a).await;
+    let mut owner = l.connect(&x).await;
+    for socket in [&mut admin, &mut ws] {
+        send(socket, D::UiSubscribe { on: true }).await;
+        until(socket, |f| {
+            matches!(
+                f,
+                S::UiEvent {
+                    event: UiEvent::Summary { .. }
+                }
+            )
+        })
+        .await;
+    }
     let request = AccessRequest {
         v: 1,
         id: new_nonce(),
@@ -87,7 +200,39 @@ async fn signed_request_cc_and_live_grant() {
         },
     )
     .await;
-    until(&mut ws, |f| matches!(f, S::SendAck { .. })).await;
+    until(
+        &mut admin,
+        |f| matches!(f, S::UiEvent {event: UiEvent::Inbox {item}} if item.id == request.id),
+    )
+    .await;
+    until(&mut ws, |f| {
+        assert!(!matches!(
+            f,
+            S::UiEvent {
+                event: UiEvent::Inbox { .. }
+            }
+        ));
+        matches!(
+            f,
+            S::UiEvent {
+                event: UiEvent::Activity { .. }
+            }
+        )
+    })
+    .await;
+    assert_eq!(query(&mut ws, "/ui/v1/inbox", 200).await, json!([]));
+    assert_eq!(
+        query(&mut ws, "/ui/v1/summary", 200).await["pending_inbox"],
+        0
+    );
+    assert_eq!(
+        query(&mut owner, "/ui/v1/inbox", 200).await[0]["id"],
+        json!(request.id)
+    );
+    assert_eq!(
+        query(&mut admin, "/ui/v1/summary", 200).await["pending_inbox"],
+        1
+    );
     let g = Grant {
         v: 1,
         id: new_nonce(),

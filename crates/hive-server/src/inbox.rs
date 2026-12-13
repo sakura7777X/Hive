@@ -15,9 +15,12 @@ use hive_proto::{
 };
 use rusqlite::Connection;
 
+pub fn visible(item: &InboxItem, id: &DeviceId, role: Role) -> bool {
+    &item.request.to == id || role == Role::X
+}
 pub fn items(db: &Connection, id: &DeviceId, role: Role) -> Result<Vec<InboxItem>> {
     let mut items = all::<InboxItem>(db, "inbox")?;
-    items.retain(|i| &i.request.to == id || role == Role::X);
+    items.retain(|i| visible(i, id, role));
     for i in &mut items {
         if i.state == InboxState::Pending && i.request.expires_at < now() {
             i.state = InboxState::Expired;

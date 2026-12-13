@@ -1,9 +1,9 @@
 use crate::{
     http::Api,
-    lights,
+    inbox, lights,
     roster::Device,
     state::App,
-    ui_api::overview,
+    ui_api::{Reader, overview},
     web_auth::{cookie, session},
 };
 use axum::{
@@ -14,7 +14,10 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use futures::stream;
+use futures::{
+    StreamExt,
+    stream::{self, BoxStream},
+};
 use hive_proto::ui::UiEvent;
 use std::{convert::Infallible, time::Duration};
 
@@ -22,44 +25,52 @@ pub async fn events(State(app): State<App>, headers: HeaderMap) -> Api<impl Into
     let hash = cookie(&headers)?;
     let initial = hash.clone();
     app.tx(move |ctx| session(ctx, &initial)).await?;
+    let events = feed(app, Reader::Browser(hash)).map(|event| {
+        Ok::<_, Infallible>(Event::default().json_data(event).expect("UI event JSON"))
+    });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+}
+
+pub fn feed(app: App, reader: Reader) -> BoxStream<'static, UiEvent> {
     let rx = app.events.subscribe();
     let timer = tokio::time::interval(Duration::from_secs(30));
-    let events = stream::unfold(
-        (app, rx, hash, timer),
-        |(app, mut rx, hash, mut timer)| async move {
-            let event = tokio::select! {
-                e=rx.recv()=>Some(e.ok()?),
-                _=timer.tick()=>None,
-            };
-            let token = hash.clone();
-            let value = app
-                .tx(move |ctx| {
-                    let s = session(ctx, &token)?;
-                    Ok(match event {
-                        Some(UiEvent::Device { device }) => {
-                            let d = Device::load(ctx.db, &device.device_id)?;
-                            UiEvent::Device {
-                                device: lights::for_viewer(
-                                    ctx.db,
-                                    &d,
-                                    &s.device_id,
-                                    s.chain.is_some(),
-                                )?,
+    stream::unfold(
+        (app, rx, reader, timer),
+        |(app, mut rx, reader, mut timer)| async move {
+            loop {
+                let event = tokio::select! {
+                    e=rx.recv()=>Some(e.ok()?),
+                    _=timer.tick()=>None,
+                };
+                let identity = reader.clone();
+                let value = app
+                    .tx(move |ctx| {
+                        let v = identity.viewer(ctx)?;
+                        Ok(Some(match event {
+                            Some(UiEvent::Device { device }) => {
+                                let d = Device::load(ctx.db, &device.device_id)?;
+                                UiEvent::Device {
+                                    device: lights::for_viewer(ctx.db, &d, &v)?,
+                                }
                             }
-                        }
-                        Some(e) => e,
-                        None => UiEvent::Summary {
-                            summary: overview(ctx)?,
-                        },
+                            Some(UiEvent::Inbox { ref item })
+                                if !inbox::visible(item, &v.device_id, v.role) =>
+                            {
+                                return Ok(None);
+                            }
+                            None | Some(UiEvent::Summary { .. }) => UiEvent::Summary {
+                                summary: overview(ctx, &v)?,
+                            },
+                            Some(e) => e,
+                        }))
                     })
-                })
-                .await
-                .ok()?;
-            Some((
-                Ok::<_, Infallible>(Event::default().json_data(value).ok()?),
-                (app, rx, hash, timer),
-            ))
+                    .await
+                    .ok()?;
+                if let Some(event) = value {
+                    return Some((event, (app, rx, reader, timer)));
+                }
+            }
         },
-    );
-    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+    )
+    .boxed()
 }

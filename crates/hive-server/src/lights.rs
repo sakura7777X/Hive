@@ -8,6 +8,7 @@ use hive_proto::{
     heartbeat::RoadMode,
     net::PathKind,
     policy::{Capability, Decision, PolicyInput, decide},
+    ui::Viewer,
 };
 use rusqlite::Connection;
 
@@ -103,15 +104,10 @@ pub fn view(d: &Device) -> DeviceView {
         viewer_capabilities: vec![],
     }
 }
-pub fn for_viewer(
-    db: &Connection,
-    d: &Device,
-    id: &DeviceId,
-    can_sign: bool,
-) -> Result<DeviceView> {
+pub fn for_viewer(db: &Connection, d: &Device, viewer: &Viewer) -> Result<DeviceView> {
     let mut v = view(d);
-    if can_sign {
-        v.viewer_capabilities = capabilities(id, Role::X, d, &all(db, "grant")?);
+    if viewer.can_sign {
+        v.viewer_capabilities = capabilities(&viewer.device_id, viewer.role, d, &all(db, "grant")?);
     }
     Ok(v)
 }

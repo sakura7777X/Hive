@@ -3,7 +3,9 @@ use crate::{
     http::Fault,
     mailbox, now, revocation, rollout,
     roster::{self, Device},
+    sse,
     state::{App, Channel},
+    ui_api::{self, Reader},
 };
 use anyhow::{Result, bail, ensure};
 use axum::{
@@ -13,6 +15,7 @@ use axum::{
     },
     response::Response,
 };
+use futures::{StreamExt, stream};
 use hive_crypto::{rand::random_secret_b64, verify_raw};
 use hive_proto::{
     PublicKey, Role,
@@ -128,9 +131,16 @@ async fn run(app: App, mut socket: WebSocket) -> Result<()> {
     );
     let silence = sleep(Duration::from_secs(60));
     tokio::pin!(silence);
+    let mut events = stream::pending().boxed();
     loop {
         tokio::select! {
             _=&mut silence=>break,
+            event=events.next()=>{
+                let Some(event) = event else { break };
+                let Some(tx) = weak.upgrade() else { break };
+                if app.current(id,&tx).is_err() { break }
+                if !matches!(timeout(Duration::from_secs(10),write(&mut socket,S::UiEvent{event})).await,Ok(Ok(()))){break}
+            }
             _=ping.tick()=>{
                 let Some(tx)=weak.upgrade() else{break};
                 if app.current(id,&tx).is_err() || tx.try_send(S::Ping{at:now()}).is_err(){break}
@@ -157,6 +167,10 @@ async fn run(app: App, mut socket: WebSocket) -> Result<()> {
                         };
                         if text.len() > JSON_LIMIT + bytes { break }
                         drop(text);
+                        if let D::UiSubscribe { on } = f {
+                            events = if on { sse::feed(app.clone(), Reader::Device(id.clone())) } else { stream::pending().boxed() };
+                            continue;
+                        }
                         dispatch(&app,&b,&tx,f).await
                     }
                     Message::Ping(_)|Message::Pong(_)=>continue,
@@ -204,6 +218,11 @@ async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()
     };
     let sender = b.clone();
     let result = match frame {
+        D::UiQuery { query_ref, path } => {
+            let answer = ui_api::query(app, id, query_ref, path).await;
+            tx.try_send(answer).map_err(|_| Fault(ErrorCode::Busy))?;
+            Ok(())
+        }
         D::IssueBadge { invite_id, chain } => {
             enroll::issue(app, sender, tx, invite_id, chain, false).await
         }
