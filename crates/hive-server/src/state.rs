@@ -34,6 +34,9 @@ pub struct AppState {
     pub rates: Mutex<HashMap<String, (i64, u32)>>,
     pub pins: Arc<tokio::sync::Semaphore>,
     pub cleanup: tokio::sync::Notify,
+    // Windows must close the SQLite handle before removing its temporary directory.
+    #[cfg(test)]
+    pub test_dir: Option<tempfile::TempDir>,
 }
 pub struct Ctx<'a> {
     pub db: &'a Connection,
@@ -63,6 +66,8 @@ impl AppState {
             rates: Mutex::default(),
             pins: Arc::new(tokio::sync::Semaphore::new(2)),
             cleanup: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            test_dir: None,
         }))
     }
     // Commit before publishing anything. Keep the connection lock until all nonblocking

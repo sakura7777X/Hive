@@ -33,7 +33,6 @@ use hive_proto::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use tempfile::TempDir;
 use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
@@ -119,7 +118,6 @@ fn badge(id: &str, role: Role, pubkey: PublicKey, issuer: Issuer) -> BadgeBody {
 struct Lab {
     app: App,
     router: Router,
-    _tmp: TempDir,
     root: RootKey,
     a: Agent,
     update: DeviceKey,
@@ -151,7 +149,8 @@ impl Lab {
         let update = DeviceKey::generate();
         c.update_pubkey = Some(update.public());
         let road = Arc::new(MockRoadAdmin::default());
-        let app = AppState::new(c, road.clone()).await.unwrap();
+        let mut app = AppState::new(c, road.clone()).await.unwrap();
+        Arc::get_mut(&mut app).unwrap().test_dir = Some(tmp);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/api/v1/device/ws", listener.local_addr().unwrap());
         let router = router(app.clone());
@@ -160,7 +159,6 @@ impl Lab {
         Self {
             app,
             router,
-            _tmp: tmp,
             root,
             a,
             update,
