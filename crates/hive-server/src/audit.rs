@@ -1,12 +1,12 @@
 use crate::{
-    db::{json, query},
+    db::{get, json, put, query},
     now,
 };
 use anyhow::{Result, ensure};
 use hive_crypto::audit::{seal_event, verify_audit_chain};
 use hive_proto::{
     DeviceId,
-    audit::{AuditEvent, AuditKind},
+    audit::{AUDIT_GENESIS, AuditEvent, AuditKind},
     ui::ActivityPage,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -27,6 +27,7 @@ pub fn append(
         )
         .optional()?;
     let (seq, hash) = last.unzip();
+    check_head(db, seq.unwrap_or(0), hash.as_deref())?;
     let e = seal_event(
         AuditEvent {
             seq: seq.unwrap_or(0) + 1,
@@ -42,7 +43,14 @@ pub fn append(
         hash.as_deref(),
     );
     db.execute("INSERT INTO audit VALUES(?,?)", params![e.seq, json(&e)?])?;
+    put(db, "system", "audit_head", &(e.seq, &e.hash))?;
     Ok(e)
+}
+
+fn check_head(db: &Connection, seq: u64, hash: Option<&str>) -> Result<()> {
+    let head: Option<(u64, String)> = get(db, "system", "audit_head")?;
+    ensure!(head.is_some_and(|(n, h)| n == seq && h == hash.unwrap_or(AUDIT_GENESIS)));
+    Ok(())
 }
 
 #[derive(Default, Deserialize)]
@@ -90,5 +98,5 @@ pub fn check(db: &mut Connection) -> Result<()> {
         );
         prev = Some(e.hash);
     }
-    Ok(())
+    check_head(&tx, seq, prev.as_deref())
 }

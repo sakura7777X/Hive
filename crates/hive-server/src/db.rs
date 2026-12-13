@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::task::spawn_blocking;
 
-const MIGRATIONS:&[&str]=&["
+const MIGRATIONS: &[&str] = &["
 CREATE TABLE records(bucket TEXT, id TEXT, doc TEXT NOT NULL CHECK(json_valid(doc)), PRIMARY KEY(bucket,id));
 CREATE TABLE audit(seq INTEGER PRIMARY KEY, event TEXT NOT NULL);
 CREATE TABLE mail(id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT, recipient TEXT, expires INTEGER, letter TEXT, client TEXT);
@@ -37,24 +37,41 @@ pub fn private_file(path: &Path) -> Result<File> {
 pub struct Db(Arc<Mutex<Connection>>);
 impl Db {
     pub async fn open(path: PathBuf, init: bool) -> Result<Self> {
-        spawn_blocking(move||{
-            if init {private_file(&path)?;}
+        spawn_blocking(move || {
+            if init {
+                private_file(&path)?;
+            }
             #[cfg(unix)]
-            std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600))?;
-            let mut db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-            db.pragma_update(None,"journal_mode","WAL")?;
-            let tx=db.transaction()?;
-            if init {tx.execute_batch("CREATE TABLE schema_version(version INTEGER NOT NULL); INSERT INTO schema_version VALUES (0)")?;}
-            let version:usize=tx.query_row("SELECT version FROM schema_version",[],|r|r.get(0))?;
-            ensure!(version<=MIGRATIONS.len());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.pragma_update(None, "journal_mode", "WAL")?;
+            let tx = db.transaction()?;
+            if init {
+                tx.execute_batch(
+                    "CREATE TABLE schema_version(version INTEGER NOT NULL);
+                     INSERT INTO schema_version VALUES (0)",
+                )?;
+            }
+            let version: usize =
+                tx.query_row("SELECT version FROM schema_version", [], |r| r.get(0))?;
+            ensure!(version <= MIGRATIONS.len());
             for sql in &MIGRATIONS[version..] {
                 tx.execute_batch(sql)?;
-                tx.execute("UPDATE schema_version SET version=version+1",[])?;
+                tx.execute("UPDATE schema_version SET version=version+1", [])?;
             }
-            if init {put(&tx,"system","main",&(network_name(),random_base62(32)))?;}
+            if init {
+                put(&tx, "system", "main", &(network_name(), random_base62(32)))?;
+                put(
+                    &tx,
+                    "system",
+                    "audit_head",
+                    &(0, hive_proto::audit::AUDIT_GENESIS),
+                )?;
+            }
             tx.commit()?;
             Ok(Self(Arc::new(Mutex::new(db))))
-        }).await?
+        })
+        .await?
     }
     pub async fn run<T: Send + 'static>(
         &self,

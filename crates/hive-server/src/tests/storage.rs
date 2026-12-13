@@ -20,10 +20,9 @@ async fn backup_and_tamper_detection() {
             audit::check(db)?;
             backup::backup(db, &out)?;
             assert!(backup::backup(db, &out).is_err());
-            db.execute(
-                "UPDATE audit SET event=json_set(event,'$.summary','changed') WHERE seq=1",
-                [],
-            )?;
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM audit WHERE seq=2", [])?;
+            tx.commit()?;
             assert!(audit::check(db).is_err());
             Ok(())
         })
@@ -32,7 +31,15 @@ async fn backup_and_tamper_detection() {
     Db::open(path, false)
         .await
         .unwrap()
-        .run(audit::check)
+        .run(|db| {
+            audit::check(db)?;
+            db.execute(
+                "UPDATE audit SET event=json_set(event,'$.summary','changed') WHERE seq=1",
+                [],
+            )?;
+            assert!(audit::check(db).is_err());
+            Ok(())
+        })
         .await
         .unwrap();
     assert!(
