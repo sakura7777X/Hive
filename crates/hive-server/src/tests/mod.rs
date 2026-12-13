@@ -1,4 +1,5 @@
 mod devices;
+mod operations;
 mod storage;
 mod web;
 
@@ -121,6 +122,7 @@ struct Lab {
     _tmp: TempDir,
     root: RootKey,
     a: Agent,
+    update: DeviceKey,
     road: Arc<MockRoadAdmin>,
     url: String,
     task: tokio::task::JoinHandle<()>,
@@ -145,7 +147,9 @@ impl Lab {
         )
         .await
         .unwrap();
-        let c = Config::load(&tmp.path().join("hive-server.toml")).unwrap();
+        let mut c = Config::load(&tmp.path().join("hive-server.toml")).unwrap();
+        let update = DeviceKey::generate();
+        c.update_pubkey = Some(update.public());
         let road = Arc::new(MockRoadAdmin::default());
         let app = AppState::new(c, road.clone()).await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -159,6 +163,7 @@ impl Lab {
             _tmp: tmp,
             root,
             a,
+            update,
             road,
             url,
             task,
