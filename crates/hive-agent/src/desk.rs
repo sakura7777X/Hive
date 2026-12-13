@@ -471,21 +471,94 @@ async fn handle_frame(agent: Arc<Agent>, tx: mpsc::Sender<DeviceFrame>, frame: S
 }
 
 /// Heartbeats every 30 s, also forwarded by a B for its Cs (see `lines`).
+///
+/// The road is checked every `ROAD_CHECK_SECS`; when the set of devices we can reach (or
+/// the relays we hang on) changes, the heartbeat goes out at once, so the desk can switch
+/// the standby relay within seconds instead of waiting for the next beat (plan §7.3).
 pub async fn heartbeat_loop(agent: Arc<Agent>) {
+    use hive_proto::limits::{HEARTBEAT_SECS, ROAD_CHECK_SECS};
     let mut sampler = crate::heartbeat::Sampler::new(&agent.paths.shelves);
-    let mut tick = tokio::time::interval(Duration::from_secs(hive_proto::limits::HEARTBEAT_SECS));
+    let mut tick = tokio::time::interval(Duration::from_secs(ROAD_CHECK_SECS));
+    let mut last_sent: Option<tokio::time::Instant> = None;
+    let mut last_sig = String::new();
     loop {
         tick.tick().await;
+        let road = agent.road_status().await;
+        let sig = reach_signature(&road);
+        let due = last_sent.is_none_or(|t| t.elapsed() >= Duration::from_secs(HEARTBEAT_SECS));
+        if !due && sig == last_sig {
+            continue;
+        }
         let metrics = tokio::task::block_in_place(|| sampler.sample());
-        if let Some(hb) = agent.heartbeat(metrics).await {
+        if let Some(hb) = agent.heartbeat_with(metrics, road) {
             agent.desk.send(DeviceFrame::Heartbeat { hb });
+            last_sent = Some(tokio::time::Instant::now());
+            last_sig = sig;
         }
     }
+}
+
+/// Which devices each network reaches and which relays it hangs on — the part of the road
+/// status that matters for the standby relay switch (latencies change all the time).
+fn reach_signature(road: &hive_proto::heartbeat::RoadStatus) -> String {
+    use hive_proto::net::PathKind;
+    let mut parts: Vec<String> = Vec::new();
+    for n in &road.networks {
+        parts.push(format!("{}:{}", n.id, n.running));
+        for p in &n.peers {
+            if p.path != PathKind::Unreachable {
+                let who = p
+                    .device
+                    .as_ref()
+                    .map(|d| d.to_string())
+                    .or_else(|| p.ipv4.clone())
+                    .unwrap_or_default();
+                parts.push(format!("{}>{who}", n.id));
+            }
+        }
+        for r in &n.relays {
+            parts.push(format!("{}@{r}", n.id));
+        }
+    }
+    parts.sort();
+    parts.join(",")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_ignores_latency_but_not_reachability() {
+        use hive_proto::heartbeat::{NetStatus, PeerLink, RoadMode, RoadStatus};
+        use hive_proto::net::PathKind;
+        let link = |ms: u32, path: PathKind| PeerLink {
+            device: hive_proto::DeviceId::parse("b2-7f3a").ok(),
+            ipv4: Some("10.88.0.2".into()),
+            path,
+            latency_ms: Some(ms),
+            loss_pct: None,
+        };
+        let road = |l: PeerLink, relays: Vec<String>| RoadStatus {
+            mode: RoadMode::Tun,
+            et_version: None,
+            networks: vec![NetStatus {
+                id: "main".into(),
+                running: true,
+                ipv4: None,
+                peers: vec![l],
+                nodes: vec![],
+                relays,
+            }],
+        };
+        let a = reach_signature(&road(link(10, PathKind::Direct), vec![]));
+        let b = reach_signature(&road(link(80, PathKind::Fallback), vec![]));
+        let c = reach_signature(&road(link(10, PathKind::Unreachable), vec![]));
+        let d = reach_signature(&road(link(10, PathKind::Direct), vec!["node-1".into()]));
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+    }
 
     #[test]
     fn urls() {

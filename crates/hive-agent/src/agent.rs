@@ -261,10 +261,36 @@ impl Agent {
             .send(UiEvent::Notification { notification: n });
     }
 
+    /// EasyTier hostname of the VPS's main node (= the S device id), for telling paths
+    /// through the VPS apart. A configured value wins.
+    pub fn vps_hostname(&self) -> Option<String> {
+        self.cfg.vps_hostname.clone().or_else(|| {
+            self.directory
+                .all()
+                .into_iter()
+                .find(|p| p.role == hive_proto::Role::S && !p.revoked)
+                .map(|p| p.device_id.to_string())
+        })
+    }
+
+    /// Current road status (runs a few `easytier-cli` queries).
+    pub async fn road_status(&self) -> hive_proto::heartbeat::RoadStatus {
+        self.road.status(self.vps_hostname()).await
+    }
+
     /// Build this device's heartbeat.
     pub async fn heartbeat(&self, metrics: Metrics) -> Option<Heartbeat> {
+        let road = self.road_status().await;
+        self.heartbeat_with(metrics, road)
+    }
+
+    /// Build this device's heartbeat from an already measured road status.
+    pub fn heartbeat_with(
+        &self,
+        metrics: Metrics,
+        road: hive_proto::heartbeat::RoadStatus,
+    ) -> Option<Heartbeat> {
         let id = self.identity()?;
-        let road = self.road.status().await;
         if let Ok(mut m) = self.last_metrics.lock() {
             *m = Some(metrics.clone());
         }

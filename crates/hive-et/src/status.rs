@@ -1,83 +1,130 @@
 //! EasyTier peer/route rows → `hive_proto::heartbeat::NetStatus`.
 //!
 //! We set every node's EasyTier hostname to its device id, so peers map to devices
-//! without a lookup. Paths through relays are classified best-effort; the exact `cost`
-//! texts for relayed peers are still 未验证 (lab §10), so unknown texts become `Member`.
+//! without a lookup. Relays are recognised by name (EasyTier v2.6.4 source):
+//! - a public (shared) node shows up in our route table as `PublicServer_<its hostname>`
+//!   (`peers/mod.rs` `PUBLIC_SERVER_HOSTNAME_PREFIX`);
+//! - our standby relay is the member called [`RELAY_HOSTNAME`] on the main network, and
+//!   `PublicServer_hive-relay` on private lines (it serves those as a shared node);
+//! - a route's next hop is `DIRECT` for neighbours (`path_len` 1).
 
 use hive_proto::DeviceId;
 use hive_proto::heartbeat::{NetStatus, NodeStatus, PeerLink};
 use hive_proto::net::PathKind;
 
-use crate::cli::{PeerRow, RouteRow};
+use crate::cli::{ConnectorRow, PeerRow, RouteRow};
+use crate::config::RELAY_HOSTNAME;
+
+/// How EasyTier v2.6.4 names public (shared) nodes in a network's route table.
+pub const PUBLIC_NODE_PREFIX: &str = "PublicServer_";
 
 /// Context to classify paths.
 #[derive(Clone, Debug, Default)]
 pub struct PathHints {
-    /// EasyTier hostname of our VPS (the last-resort relay).
+    /// EasyTier hostname of our VPS's main node (it never carries data; a path through
+    /// it can only be a black hole, so it counts as "through the fallback").
     pub vps_hostname: Option<String>,
 }
 
-/// Build the status of one network from `peer list` + `route list`.
+/// What kind of node a hostname in the route table is.
+#[derive(Debug, PartialEq, Eq)]
+enum NodeKind {
+    /// A Hive device (hostname = device id) or something we don't know.
+    Member,
+    /// A public node; the name without the prefix.
+    Public(String),
+    /// Our standby relay (a member on the main network, a shared node on private lines).
+    Standby,
+    /// The VPS's main node seen as a shared node on a private line: it only passes control
+    /// traffic, so it is not a usable relay.
+    VpsShared,
+}
+
+fn kind_of(hostname: &str, hints: &PathHints) -> NodeKind {
+    match hostname.strip_prefix(PUBLIC_NODE_PREFIX) {
+        None if hostname == RELAY_HOSTNAME => NodeKind::Standby,
+        None => NodeKind::Member,
+        Some(b) if b == RELAY_HOSTNAME => NodeKind::Standby,
+        Some(b) if hints.vps_hostname.as_deref() == Some(b) => NodeKind::VpsShared,
+        Some(b) => NodeKind::Public(b.to_string()),
+    }
+}
+
+/// Build the status of one network from `peer list` + `route list` (+ `connector list`).
 pub fn net_status(
     id: &str,
     running: bool,
     my_ipv4: Option<String>,
     peers: &[PeerRow],
     routes: &[RouteRow],
-    nodes: Vec<NodeStatus>,
+    connectors: &[ConnectorRow],
     hints: &PathHints,
 ) -> NetStatus {
     let mut links = Vec::new();
+    let mut relays = Vec::new();
     for r in routes {
-        if r.path_len == 0 && r.next_hop_hostname.is_none() && r.next_hop_ipv4.is_none() {
-            // our own row
-            if Some(&r.ipv4) == Some(&my_ipv4) || r.path_len == 0 {
+        if r.path_len == 0 {
+            continue; // our own row
+        }
+        match kind_of(&r.hostname, hints) {
+            NodeKind::Member => {}
+            NodeKind::Public(name) => {
+                if r.path_len == 1 {
+                    relays.push(name);
+                }
                 continue;
             }
+            NodeKind::Standby => {
+                if r.path_len == 1 {
+                    relays.push(RELAY_HOSTNAME.to_string());
+                }
+                continue;
+            }
+            NodeKind::VpsShared => continue,
         }
         let peer = peers.iter().find(|p| p.hostname == r.hostname);
-        let device = DeviceId::parse(&r.hostname).ok();
-        let path = classify(r, peer, hints);
         links.push(PeerLink {
-            device,
+            device: DeviceId::parse(&r.hostname).ok(),
             ipv4: r.ipv4.clone(),
-            path,
+            path: classify(r, hints),
             latency_ms: peer
                 .and_then(|p| p.latency_ms)
                 .or(r.path_latency_ms)
                 .map(|x| x.round().max(0.0) as u32),
-            loss_pct: peer.and_then(|p| p.loss_rate).map(|x| (x * 100.0) as f32),
+            loss_pct: peer.and_then(|p| p.loss_rate).map(|x| x as f32),
         });
     }
+    relays.sort();
+    relays.dedup();
     NetStatus {
         id: id.to_string(),
         running,
         ipv4: my_ipv4,
         peers: links,
-        nodes,
+        nodes: connectors
+            .iter()
+            .map(|c| NodeStatus {
+                uri: c.url.clone(),
+                up: c.connected,
+                latency_ms: None,
+            })
+            .collect(),
+        relays,
     }
 }
 
-fn classify(r: &RouteRow, peer: Option<&PeerRow>, hints: &PathHints) -> PathKind {
-    if let (Some(vps), Some(hop)) = (&hints.vps_hostname, &r.next_hop_hostname)
-        && hop == vps
-        && r.hostname != *vps
-    {
+fn classify(r: &RouteRow, hints: &PathHints) -> PathKind {
+    let hop = match (&r.next_hop_hostname, r.path_len) {
+        (None, _) | (_, 0 | 1) => return PathKind::Direct,
+        (Some(hop), _) => hop,
+    };
+    if hints.vps_hostname.as_deref() == Some(hop.as_str()) {
         return PathKind::Fallback;
     }
-    match (&r.next_hop_hostname, r.path_len) {
-        (None, _) | (_, 0 | 1) => {
-            // A direct neighbour. EasyTier marks relayed-by-foreign-node peers in `cost`.
-            let cost = peer
-                .map(|p| p.cost.to_ascii_lowercase())
-                .unwrap_or_default();
-            if cost.contains("relay") {
-                PathKind::PublicRelay { node: cost }
-            } else {
-                PathKind::Direct
-            }
-        }
-        (Some(hop), _) => PathKind::Member {
+    match kind_of(hop, hints) {
+        NodeKind::Standby | NodeKind::VpsShared => PathKind::Fallback,
+        NodeKind::Public(node) => PathKind::PublicRelay { node },
+        NodeKind::Member => PathKind::Member {
             via: DeviceId::parse(hop).ok(),
         },
     }
@@ -101,7 +148,8 @@ mod tests {
 
     fn route(host: &str, hop: Option<&str>, len: u32) -> RouteRow {
         RouteRow {
-            ipv4: Some(format!("10.88.0.{}", host.len())),
+            ipv4: (!host.starts_with(PUBLIC_NODE_PREFIX) && host != RELAY_HOSTNAME)
+                .then(|| format!("10.88.0.{}", host.len())),
             hostname: host.into(),
             next_hop_ipv4: hop.map(|_| "10.88.0.99".into()),
             next_hop_hostname: hop.map(String::from),
@@ -111,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_paths() {
+    fn classifies_paths_and_lists_relays() {
         let hints = PathHints {
             vps_hostname: Some("s1-0001".into()),
         };
@@ -119,22 +167,62 @@ mod tests {
             route("me-0001", None, 0),
             route("b2-7f3a", None, 1),
             route("d1-0001", Some("b2-7f3a"), 2),
-            route("x1-0001", Some("s1-0001"), 2),
+            route("x1-0001", Some("hive-relay"), 2),
+            route("a1-0001", Some("PublicServer_node-cn-1"), 2),
+            route("x2-0001", Some("s1-0001"), 2),
+            route("PublicServer_node-cn-1", None, 1),
+            route("PublicServer_node-far", Some("b2-7f3a"), 2),
+            route("hive-relay", None, 1),
         ];
+        let conns = vec![ConnectorRow {
+            url: "tcp://public.example:11010".into(),
+            connected: true,
+        }];
         let st = net_status(
             "main",
             true,
             Some("10.88.0.7".into()),
             &[],
             &routes,
-            vec![],
+            &conns,
             &hints,
         );
-        assert_eq!(st.peers.len(), 3);
-        assert_eq!(st.peers[0].path, PathKind::Direct);
+        let paths: Vec<_> = st.peers.iter().map(|l| l.path.clone()).collect();
+        assert_eq!(st.peers.len(), 5, "relay nodes are not devices: {paths:?}");
+        assert_eq!(paths[0], PathKind::Direct);
         assert_eq!(st.peers[0].device.as_ref().unwrap().as_str(), "b2-7f3a");
-        assert!(matches!(st.peers[1].path, PathKind::Member { .. }));
-        assert_eq!(st.peers[2].path, PathKind::Fallback);
+        assert!(matches!(paths[1], PathKind::Member { .. }));
+        assert_eq!(paths[2], PathKind::Fallback);
+        assert_eq!(
+            paths[3],
+            PathKind::PublicRelay {
+                node: "node-cn-1".into()
+            }
+        );
+        assert_eq!(
+            paths[4],
+            PathKind::Fallback,
+            "the VPS main node never relays"
+        );
+        assert_eq!(st.relays, vec!["hive-relay", "node-cn-1"]);
+        assert!(st.nodes[0].up);
         assert_eq!(summarize(&st), Some(PathKind::Direct));
+    }
+
+    #[test]
+    fn private_line_sees_our_nodes_as_shared_nodes() {
+        let hints = PathHints {
+            vps_hostname: Some("s1-0001".into()),
+        };
+        let routes = vec![
+            route("c7-ab12", Some("PublicServer_hive-relay"), 2),
+            route("PublicServer_hive-relay", None, 1),
+            route("PublicServer_s1-0001", None, 1),
+        ];
+        let st = net_status("cline:c7-ab12", true, None, &[], &routes, &[], &hints);
+        assert_eq!(st.peers.len(), 1);
+        assert_eq!(st.peers[0].path, PathKind::Fallback);
+        // The VPS main node never carries data, so it is not a usable relay.
+        assert_eq!(st.relays, vec!["hive-relay"]);
     }
 }

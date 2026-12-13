@@ -2,8 +2,9 @@ use super::*;
 use crate::lights::capabilities;
 use hive_crypto::{proofs::enroll_proof, rand::random_secret_b64};
 use hive_proto::{
+    envelope::FallbackMode,
     invite::{EnrollRequest, EnrollState, Invite},
-    net::{RelayData, RoadAuth},
+    net::{NetKind, RelayData, RoadAuth},
     policy::Capability,
     revocation::Restore,
     ws::CLineReport,
@@ -167,17 +168,76 @@ async fn handshake_and_cline_isolation() {
         c_line_ip: "10.89.1.2".into(),
     };
     send(&mut ws, D::ReportCLines { lines: vec![line] }).await;
+    for _ in 0..50 {
+        if l.app
+            .tx({
+                let c = c.id().clone();
+                move |ctx| Ok(Device::find(ctx.db, &c)?.is_some_and(|d| d.line.is_some()))
+            })
+            .await
+            .unwrap()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The VPS's main node never carries data, so a new private line changes nothing there.
+    let stored = l.device(s.id()).await;
+    let main = stored.assignment.as_ref().unwrap();
+    assert_eq!(main.ipv4, "10.88.0.1/24");
+    assert_eq!(main.relay_data, RelayData::ControlOnly);
+    assert_eq!(main.relay_network_whitelist.as_deref(), Some(&[][..]));
+    assert!(!main.private_mode && main.secure_mode && main.revision == 1);
+    assert!(stored.relay.is_none());
+    assert!(l.device(c.id()).await.assignment.is_none());
+
+    // Switching the standby relay on gives the VPS a second, address-less node that may
+    // carry the main network and the private line.
+    let admin = l.a.id().clone();
+    l.app
+        .tx(move |ctx| crate::fallback::tick(ctx, Some((&admin, FallbackMode::ForceOn))))
+        .await
+        .unwrap();
     let S::Assignments { assignments } =
         until(&mut vps, |f| matches!(f, S::Assignments { .. })).await
     else {
         panic!()
     };
-    let a = &assignments[0];
-    assert_eq!(a.ipv4, "10.88.0.1/24");
-    assert_eq!(a.relay_data, RelayData::ControlOnly);
-    assert_eq!(a.relay_network_whitelist.as_ref().unwrap(), &["hv-123"]);
-    assert!(!a.private_mode && a.secure_mode && a.revision == 2);
-    assert!(l.device(c.id()).await.assignment.is_none());
+    assert_eq!(assignments.len(), 2);
+    let relay = &assignments[1];
+    assert_eq!(relay.kind, NetKind::Relay);
+    assert_eq!(relay.ipv4, "");
+    assert_eq!(relay.relay_data, RelayData::Normal);
+    assert_eq!(relay.relay_network_whitelist.as_ref().unwrap(), &["hv-123"]);
+    assert_eq!(relay.listeners, ["tcp://0.0.0.0:11020"]);
+    assert_eq!(relay.peers[0].uri, "tcp://127.0.0.1:11010");
+    assert!(matches!(relay.auth, RoadAuth::Secret { .. }));
+    assert_eq!(assignments[0].relay_data, RelayData::ControlOnly);
+    // ... and off again removes it.
+    let admin = l.a.id().clone();
+    l.app
+        .tx(move |ctx| crate::fallback::tick(ctx, Some((&admin, FallbackMode::ForceOff))))
+        .await
+        .unwrap();
+    let S::Assignments { assignments } =
+        until(&mut vps, |f| matches!(f, S::Assignments { .. })).await
+    else {
+        panic!()
+    };
+    assert_eq!(assignments.len(), 1);
+    // Members always list the standby relay, the VPS itself does not.
+    let _admin_ws = l.connect(&l.a).await;
+    let admin = l.device(l.a.id()).await;
+    assert!(
+        admin
+            .assignment
+            .as_ref()
+            .unwrap()
+            .peers
+            .iter()
+            .any(|p| p.uri == "tcp://hive.example.com:11020")
+    );
+    assert!(!main.peers.iter().any(|p| p.uri.ends_with(":11020")));
 }
 #[tokio::test]
 async fn offline_mail_and_signed_reply() {

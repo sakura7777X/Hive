@@ -9,7 +9,7 @@ use hive_et::config::NodeOptions;
 use hive_et::status::{PathHints, net_status};
 use hive_et::supervisor::{Supervisor, SupervisorConfig};
 use hive_proto::heartbeat::{NetStatus, RoadMode, RoadStatus};
-use hive_proto::net::NetworkAssignment;
+use hive_proto::net::{NetKind, NetworkAssignment};
 
 use crate::config::{AgentConfig, NoTun};
 use crate::paths::{Paths, write_private};
@@ -19,6 +19,9 @@ pub struct Road {
     cfg: AgentConfig,
     no_tun: bool,
     sup: RwLock<Option<Supervisor>>,
+    /// The VPS's standby relay (only on the S device, only while the fallback is on). Its
+    /// own process, so switching it never touches the main node (decision D-07, revised).
+    relay_sup: RwLock<Option<Supervisor>>,
     assignments: RwLock<Vec<NetworkAssignment>>,
     hostname: RwLock<String>,
 }
@@ -53,6 +56,7 @@ impl Road {
             cfg,
             no_tun,
             sup: RwLock::new(None),
+            relay_sup: RwLock::new(None),
             assignments: RwLock::new(assignments),
             hostname: RwLock::new(String::new()),
         }
@@ -87,16 +91,72 @@ impl Road {
         self.sup.read().ok().and_then(|s| s.clone())
     }
 
+    fn relay_supervisor(&self) -> Option<Supervisor> {
+        self.relay_sup.read().ok().and_then(|s| s.clone())
+    }
+
+    /// Start, update or stop the standby relay process.
+    async fn apply_relay(&self, relay: Option<NetworkAssignment>) -> anyhow::Result<()> {
+        match (relay, self.relay_supervisor()) {
+            (Some(a), Some(sup)) => {
+                sup.apply(vec![a]).await?;
+            }
+            (Some(a), None) => {
+                let sup = Supervisor::spawn(
+                    SupervisorConfig {
+                        core_bin: self.paths.easytier_core(),
+                        cli_bin: self.paths.easytier_cli(),
+                        work_dir: self.paths.et_work().join("relay"),
+                        rpc_port: self.cfg.rpc_port.wrapping_add(1),
+                        options: NodeOptions::relay(),
+                    },
+                    vec![a],
+                );
+                if let Ok(mut s) = self.relay_sup.write() {
+                    *s = Some(sup);
+                }
+            }
+            (None, Some(sup)) => {
+                if let Ok(mut s) = self.relay_sup.write() {
+                    *s = None;
+                }
+                sup.stop().await;
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
     /// Start (or update) the road with these networks. `hostname` = our device id.
     pub async fn apply(
         &self,
         hostname: &str,
         list: Vec<NetworkAssignment>,
     ) -> anyhow::Result<bool> {
-        if let Ok(json) = serde_json::to_vec_pretty(&list) {
+        let (relay, list): (Vec<_>, Vec<_>) =
+            list.into_iter().partition(|a| a.kind == NetKind::Relay);
+        let changed = self.apply_networks(hostname, list.clone()).await;
+        let relay = relay.into_iter().next();
+        if let Ok(mut a) = self.assignments.write() {
+            a.extend(relay.clone());
+        }
+        self.save();
+        self.apply_relay(relay).await?;
+        changed
+    }
+
+    fn save(&self) {
+        if let Ok(json) = serde_json::to_vec_pretty(&self.assignments()) {
             // assignments contain road secrets/credentials: private file
             let _ = write_private(&self.paths.assignments(), &json);
         }
+    }
+
+    async fn apply_networks(
+        &self,
+        hostname: &str,
+        list: Vec<NetworkAssignment>,
+    ) -> anyhow::Result<bool> {
         if let Ok(mut a) = self.assignments.write() {
             *a = list.clone();
         }
@@ -145,13 +205,19 @@ impl Road {
 
     /// 一键断开: stop the road but keep everything else running.
     pub async fn stop(&self) {
-        if let Some(s) = self.supervisor() {
+        for s in [self.supervisor(), self.relay_supervisor()]
+            .into_iter()
+            .flatten()
+        {
             s.stop().await;
         }
     }
 
     pub async fn start(&self) {
-        if let Some(s) = self.supervisor() {
+        for s in [self.supervisor(), self.relay_supervisor()]
+            .into_iter()
+            .flatten()
+        {
             s.start().await;
         }
     }
@@ -161,14 +227,23 @@ impl Road {
             .is_some_and(|s| s.state().stopped_on_purpose)
     }
 
-    /// CLI handle for one network (`main`, `cline:<c>`).
+    /// CLI handle for one network (`main`, `cline:<c>`, `relay`).
     pub fn cli(&self, assignment_id: &str) -> Option<hive_et::cli::EtCli> {
-        self.supervisor()
-            .map(|s| s.cli(&hive_et::config::instance_name_for(assignment_id)))
+        let relay = self
+            .assignments()
+            .iter()
+            .any(|a| a.id == assignment_id && a.kind == NetKind::Relay);
+        if relay {
+            self.relay_supervisor()
+        } else {
+            self.supervisor()
+        }
+        .map(|s| s.cli(&hive_et::config::instance_name_for(assignment_id)))
     }
 
-    /// Road status for heartbeats.
-    pub async fn status(&self) -> RoadStatus {
+    /// Road status for heartbeats. `vps_hostname` = the S device id (see
+    /// [`crate::agent::Agent::vps_hostname`]).
+    pub async fn status(&self, vps_hostname: Option<String>) -> RoadStatus {
         let sup = self.supervisor();
         let mode = if self.is_stopped() {
             RoadMode::Stopped
@@ -184,27 +259,39 @@ impl Road {
                 networks: vec![],
             };
         };
-        let state = sup.state();
-        let hints = PathHints {
-            vps_hostname: self.cfg.vps_hostname.clone(),
-        };
+        let hints = PathHints { vps_hostname };
         let mut nets = Vec::new();
         let mut version = None;
         for a in self.assignments() {
+            let relay = a.kind == NetKind::Relay;
+            let Some(sup) = (if relay {
+                self.relay_supervisor()
+            } else {
+                Some(sup.clone())
+            }) else {
+                continue;
+            };
             let cli = sup.cli(&hive_et::config::instance_name_for(&a.id));
-            let my_ip = a.ipv4.split('/').next().map(String::from);
-            if !state.running {
+            let my_ip = a
+                .ipv4
+                .split('/')
+                .next()
+                .filter(|ip| !ip.is_empty())
+                .map(String::from);
+            if !sup.state().running {
                 nets.push(NetStatus {
                     id: a.id.clone(),
                     running: false,
                     ipv4: my_ip,
                     peers: vec![],
                     nodes: vec![],
+                    relays: vec![],
                 });
                 continue;
             }
-            let (peers, routes) = tokio::join!(cli.peers(), cli.routes());
-            if version.is_none() {
+            let (peers, routes, connectors) =
+                tokio::join!(cli.peers(), cli.routes(), cli.connectors());
+            if version.is_none() && !relay {
                 version = cli.node_info().await.ok().map(|n| n.version);
             }
             let running = peers.is_ok();
@@ -214,7 +301,7 @@ impl Road {
                 my_ip,
                 &peers.unwrap_or_default(),
                 &routes.unwrap_or_default(),
-                vec![],
+                &connectors.unwrap_or_default(),
                 &hints,
             ));
         }

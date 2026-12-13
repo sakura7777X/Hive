@@ -54,10 +54,22 @@ pub const DEPOT_RETENTION_SECS: i64 = 30 * 86_400;
 pub const EXEC_DEFAULT_TIMEOUT_SECS: u64 = 600;
 pub const EXEC_OUTPUT_CAP: usize = 1024 * 1024;
 
-/// Fallback relay controller (plan §7.3, decision D-08).
-pub const FALLBACK_ON_AFTER_SECS: i64 = 60;
+/// Standby relay switch (plan §7.3, decision D-07 revised). Two online devices that cannot
+/// reach each other for this long turn the standby relay on.
+pub const FALLBACK_ON_AFTER_SECS: i64 = 30;
+/// A B that cannot reach its C for this long turns it on (longer: a C that is merely
+/// rebooting looks the same from the B's side).
+pub const FALLBACK_LINE_ON_AFTER_SECS: i64 = 120;
+/// Only Cs heard from within this window count as "should be reachable".
+pub const FALLBACK_LINE_RECENT_SECS: i64 = 10 * 60;
+/// First try at switching the standby relay off; doubles after each failed try.
 pub const FALLBACK_OFF_PROBE_FIRST_SECS: i64 = 10 * 60;
 pub const FALLBACK_OFF_PROBE_MAX_SECS: i64 = 4 * 3600;
+/// After switching off by itself, anything unreachable within this window switches it
+/// straight back on (and doubles the wait before the next try).
+pub const FALLBACK_PROBE_WINDOW_SECS: i64 = 90;
+/// Default TCP port of the standby relay on the VPS.
+pub const RELAY_PORT: u16 = 11020;
 
 /// Web entry (plan §15).
 pub const WEB_FIRST_LOGIN_MAX_FAILS: u32 = 3;

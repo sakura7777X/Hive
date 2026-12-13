@@ -55,6 +55,11 @@ pub struct NetStatus {
     pub ipv4: Option<String>,
     pub peers: Vec<PeerLink>,
     pub nodes: Vec<NodeStatus>,
+    /// Relay nodes this device is directly connected to right now: public nodes by name,
+    /// plus our standby relay. The desk uses this to judge whether the network would hold
+    /// together without the standby relay before switching it off.
+    #[serde(default)]
+    pub relays: Vec<String>,
 }
 
 /// How this device runs the road.

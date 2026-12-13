@@ -102,6 +102,13 @@ pub struct RouteRow {
     pub path_latency_ms: Option<f64>,
 }
 
+/// One configured peer address (`connector list`) and whether we are connected to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectorRow {
+    pub url: String,
+    pub connected: bool,
+}
+
 /// `node info`, without the `config` field (it contains the network secret in plain text).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeInfo {
@@ -229,6 +236,16 @@ impl EtCli {
         let v = self.run_json(&["route", "list"]).await?;
         parse_routes(&v).ok_or_else(|| EtError::Parse {
             cmd: "route list".into(),
+            detail: "expected array".into(),
+        })
+    }
+
+    /// Configured peers and their state. v2.6.4 prints the RPC response as JSON:
+    /// `[{"url":{"url":"tcp://…"},"status":0}]`, status 0 = CONNECTED (api_instance.proto).
+    pub async fn connectors(&self) -> Result<Vec<ConnectorRow>, EtError> {
+        let v = self.run_json(&["connector", "list"]).await?;
+        parse_connectors(&v).ok_or_else(|| EtError::Parse {
+            cmd: "connector list".into(),
             detail: "expected array".into(),
         })
     }
@@ -361,10 +378,38 @@ pub(crate) fn parse_routes(v: &Value) -> Option<Vec<RouteRow>> {
             .map(|r| RouteRow {
                 ipv4: s(r, "ipv4").map(strip_prefix_len),
                 hostname: s(r, "hostname").unwrap_or_default(),
-                next_hop_ipv4: s(r, "next_hop_ipv4").map(strip_prefix_len),
-                next_hop_hostname: s(r, "next_hop_hostname").filter(|h| h != "Local"),
+                // v2.6.4 writes "DIRECT" for neighbours and "Local" for ourselves.
+                next_hop_ipv4: s(r, "next_hop_ipv4")
+                    .filter(|h| h != "DIRECT")
+                    .map(strip_prefix_len),
+                next_hop_hostname: s(r, "next_hop_hostname")
+                    .filter(|h| h != "Local" && h != "DIRECT"),
                 path_len: f(r, "path_len").unwrap_or(0.0) as u32,
                 path_latency_ms: f(r, "path_latency"),
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn parse_connectors(v: &Value) -> Option<Vec<ConnectorRow>> {
+    let arr = v
+        .as_array()
+        .or_else(|| v.get("connectors").and_then(Value::as_array))?;
+    Some(
+        arr.iter()
+            .filter_map(|c| {
+                let url = match c.get("url")? {
+                    Value::String(u) => u.clone(),
+                    o => o.get("url")?.as_str()?.to_string(),
+                };
+                let connected = match c.get("status") {
+                    Some(Value::Number(n)) => n.as_i64() == Some(0),
+                    Some(Value::String(t)) => t.eq_ignore_ascii_case("connected"),
+                    // proto3 omits default values: a missing status is CONNECTED (0).
+                    None => true,
+                    _ => false,
+                };
+                Some(ConnectorRow { url, connected })
             })
             .collect(),
     )
@@ -414,6 +459,18 @@ mod tests {
         assert_eq!(r[0].next_hop_hostname, None);
         assert_eq!(r[1].next_hop_ipv4.as_deref(), Some("10.77.1.3"));
         assert_eq!(r[1].path_len, 2);
+
+        let direct = json!([{"ipv4":"10.77.1.3/24","hostname":"M2","next_hop_ipv4":"DIRECT","next_hop_hostname":"DIRECT","path_len":1,"path_latency":3}]);
+        let d = parse_routes(&direct).unwrap();
+        assert_eq!(d[0].next_hop_hostname, None);
+        assert_eq!(d[0].next_hop_ipv4, None);
+
+        let conns = json!([{"url":{"url":"tcp://public.example:11010"},"status":0},
+            {"url":{"url":"tcp://hive.example:11020"},"status":1},{"url":{"url":"udp://x:1"}}]);
+        let c = parse_connectors(&conns).unwrap();
+        assert_eq!(c.len(), 3);
+        assert!(c[0].connected && !c[1].connected && c[2].connected);
+        assert_eq!(c[1].url, "tcp://hive.example:11020");
 
         assert_eq!(
             parse_credential_list("No active credentials\n").unwrap(),

@@ -56,7 +56,7 @@ Then (device → desk):
   X `held.release` letter applies or drops them.
 - `publish_restore { restore }` — root-signed only.
 - `report_c_lines { lines }` — from a B: remember each C (chain verified, manager == B) and
-  the line network names; regenerate the VPS relay whitelist (exact names, D-08).
+  the line network names; they become the standby relay's whitelist (exact names, D-08).
 - `assignment_applied { id, revision }` — progress of rekeys.
 - `pong`.
 
@@ -100,20 +100,34 @@ what the desk did; nobody treats it as authority.
 The desk runs next to the VPS's own `hive-agent` (role S), which supervises EasyTier.
 The desk talks to EasyTier only through `hive_et::cli::EtCli` against the S node's RPC
 portal (`127.0.0.1:<rpc>`, instance `main`): `credential_generate`, `credential_revoke`,
-`credential_list`. Road behaviour (relay switch, whitelist) is changed by sending the S
-device a new `NetworkAssignment` (field `relay_data`, `relay_network_whitelist`).
+`credential_list`. Road behaviour is changed by sending the S device new assignments:
+its main node is fixed (`relay_data = ControlOnly`, empty whitelist + `relay_all_peer_rpc`:
+it introduces devices and passes control traffic of private lines, never data); while the
+fallback is on it also gets a second assignment `id = "relay"`, `kind = relay` — the
+standby relay, which the S agent runs as a separate `easytier-core` process.
 
-## 5. Fallback relay controller (plan §7.3, D-07)
+## 5. Standby relay switch (plan §7.3, D-07 revised 2026-12-14)
 
-Pure state machine, unit-tested without EasyTier:
-- Input every 10 s: the set of online devices and, from heartbeats, which pairs can reach
-  each other on the main network (`NetStatus.peers` with `path != Unreachable`).
-- ON when any two online devices have been mutually unreachable for ≥ 60 s.
-- OFF by probing: after 10 min ON, switch off; if within 60 s a pair becomes unreachable,
-  switch on again and double the wait (max 4 h). Stable for the wait → stay off, reset.
+The VPS runs two EasyTier nodes. The **main node** never carries data. The **standby relay**
+(hostname `hive-relay`, no address, TCP `road.relay_port`, default 11020) carries data for
+the main network and the whitelisted private lines, and runs only while the fallback is on.
+Every member lists `tcp://<desk domain>:<relay_port>` among its bootstrap peers all the time
+(EasyTier retries it once a second), so starting the relay is the whole switch: no device
+restarts anything, connections pick it up within a second or two.
+
+Pure state machine (`fallback.rs`, unit-tested without EasyTier), fed every 10 s:
+- Online devices = main-network devices connected to the desk, heartbeat within 90 s, road
+  running. Agents send a heartbeat as soon as what they reach changes (checked every 10 s).
+- ON when two online devices have been mutually unreachable for ≥ 30 s, or a B cannot
+  reach its C (heard from within 10 min) for ≥ 120 s.
+- OFF: after the wait (10 min, doubled after each failed try, max 4 h), only when nothing is
+  unreachable **and** the reports say every pair would stay connected without the standby
+  relay (graph of devices + the public relays they hang on (`NetStatus.relays`) + direct
+  links; only public relays and A/B/D devices pass traffic on). Anything unreachable within
+  90 s of switching off → straight back on, wait doubles.
 - `relay.fallback` letters can force ON/OFF/AUTO.
-- Applying = update the S device's main assignment `relay_data` (`ControlOnly` ⇄ `Normal`)
-  and bump its revision; notify the owner ("兜底中继已启用/已关闭").
+- Applying = add/remove the S device's `relay` assignment, bump its revision, notify the
+  owner ("备用中继已启用：… / 已关闭").
 
 ## 6. Notifications
 

@@ -16,6 +16,11 @@ pub enum NetKind {
     Main,
     /// A private line between one B and one C.
     CLine { b: DeviceId, c: DeviceId },
+    /// The VPS's standby relay (decision D-07, revised 2026-12-14): a second node of the
+    /// main network, without an address, that carries data for the main network and the
+    /// whitelisted private lines. It runs in its own process and only while the fallback
+    /// is on; every member already lists its address, so starting it is the whole switch.
+    Relay,
 }
 
 /// How this device authenticates to the road.
@@ -81,7 +86,8 @@ pub struct NetworkAssignment {
     /// Random name like `hv-7Qm2xK9pLa` (never meaningful).
     pub network_name: String,
     pub auth: RoadAuth,
-    /// This device's address with prefix, e.g. `10.88.0.5/24`.
+    /// This device's address with prefix, e.g. `10.88.0.5/24`. Empty for
+    /// [`NetKind::Relay`] (the standby relay has no address).
     pub ipv4: String,
     /// Bootstrap peers (public nodes, the VPS). Every member of a network gets the same list
     /// (decision D-02), so members always meet each other somewhere.

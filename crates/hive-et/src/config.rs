@@ -10,10 +10,14 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use hive_proto::net::{NetworkAssignment, RelayData, RoadAuth};
+use hive_proto::net::{NetKind, NetworkAssignment, RelayData, RoadAuth};
 use zeroize::Zeroizing;
 
 use crate::EtError;
+
+/// EasyTier hostname of the VPS's standby relay node (decision D-07, revised). Paths whose
+/// next hop is this node are "through the fallback".
+pub const RELAY_HOSTNAME: &str = "hive-relay";
 
 /// Per-device options that are not part of the assignment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +57,23 @@ impl NodeOptions {
             udp_whitelist: no_tun.then(|| vec![9]),
             disable_upnp: true,
             bind_device: None,
+            credential_file: None,
+            disable_p2p: false,
+            stun_servers: None,
+        }
+    }
+
+    /// The standby relay: no adapter, no address, nothing local to reach, no SOCKS5.
+    /// `bind_device = false` because it meets the VPS's main node over loopback.
+    pub fn relay() -> Self {
+        Self {
+            hostname: RELAY_HOSTNAME.into(),
+            no_tun: true,
+            socks5_port: None,
+            tcp_whitelist: None,
+            udp_whitelist: None,
+            disable_upnp: true,
+            bind_device: Some(false),
             credential_file: None,
             disable_p2p: false,
             stun_servers: None,
@@ -162,7 +183,14 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
             "network name must be [A-Za-z0-9_-]".into(),
         ));
     }
-    if a.ipv4.parse::<std::net::Ipv4Addr>().is_ok() || !a.ipv4.contains('/') {
+    let relay = a.kind == NetKind::Relay;
+    if relay {
+        if !a.ipv4.is_empty() || matches!(a.auth, RoadAuth::Credential { .. }) {
+            return Err(EtError::InvalidAssignment(
+                "the standby relay has no address and holds the network secret".into(),
+            ));
+        }
+    } else if a.ipv4.parse::<std::net::Ipv4Addr>().is_ok() || !a.ipv4.contains('/') {
         return Err(EtError::InvalidAssignment(
             "ipv4 must include a prefix, e.g. 10.88.0.5/24".into(),
         ));
@@ -179,7 +207,9 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
     );
     let _ = writeln!(t, "instance_name = {}", q(&instance));
     let _ = writeln!(t, "hostname = {}", q(&o.hostname));
-    let _ = writeln!(t, "ipv4 = {}", q(&a.ipv4));
+    if !relay {
+        let _ = writeln!(t, "ipv4 = {}", q(&a.ipv4));
+    }
     let _ = writeln!(t, "dhcp = false");
     let _ = writeln!(t, "listeners = {}", q_list(a.listeners.iter().cloned()));
     if let Some(p) = o.socks5_port {
@@ -254,7 +284,7 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
 
     // ---- flags
     let _ = writeln!(t, "\n[flags]");
-    let _ = writeln!(t, "no_tun = {}", o.no_tun);
+    let _ = writeln!(t, "no_tun = {}", o.no_tun || relay);
     let _ = writeln!(t, "private_mode = {}", a.private_mode);
     let _ = writeln!(t, "disable_upnp = {}", o.disable_upnp);
     if a.relay_data == RelayData::ControlOnly {
@@ -462,6 +492,39 @@ mod tests {
                 .iter()
                 .any(|(k, _)| k == "HIVE_ET_SECRET_CLINE_C7_AB12")
         );
+    }
+
+    #[test]
+    fn standby_relay_renders_without_address() {
+        let mut a = main_member();
+        a.id = "relay".into();
+        a.kind = NetKind::Relay;
+        a.auth = RoadAuth::Secret {
+            network_secret: "AbC123xyz".into(),
+        };
+        a.ipv4 = String::new();
+        a.private_mode = false;
+        a.listeners = vec!["tcp://0.0.0.0:11020".into()];
+        a.peers = vec![BootstrapPeer {
+            uri: "tcp://127.0.0.1:11010".into(),
+            public_key: None,
+        }];
+        a.relay_network_whitelist = Some(vec!["hv-c1aaaa".into()]);
+        let r = render(&a, &NodeOptions::relay()).unwrap();
+        assert!(!r.toml.contains("ipv4 ="));
+        assert!(r.toml.contains("hostname = \"hive-relay\""));
+        assert!(r.toml.contains("no_tun = true"));
+        assert!(r.toml.contains("bind_device = false"));
+        assert!(!r.toml.contains("disable_relay_data"));
+        assert!(!r.toml.contains("socks5_proxy"));
+        assert!(r.toml.contains("relay_network_whitelist = \"hv-c1aaaa\""));
+        assert!(!r.toml.contains("AbC123xyz"));
+        let parsed: toml::Table = r.toml.parse().expect("valid toml");
+        assert_eq!(parsed["flags"]["private_mode"].as_bool(), Some(false));
+        // An address or a credential is a mistake for the relay.
+        let mut bad = a.clone();
+        bad.ipv4 = "10.88.0.9/24".into();
+        assert!(render(&bad, &NodeOptions::relay()).is_err());
     }
 
     #[test]

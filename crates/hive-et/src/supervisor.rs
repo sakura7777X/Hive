@@ -343,9 +343,21 @@ impl Task {
             let recent = self.recent.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stream).lines();
+                // EasyTier logs every reconnect attempt (once a second per unreachable
+                // peer, e.g. the standby relay while it is off); keep one copy so the
+                // ring still shows something else.
+                let mut keys: VecDeque<String> = VecDeque::with_capacity(16);
                 while let Ok(Some(line)) = lines.next_line().await {
                     let clean = scrub(&line).trim_end().to_string();
                     tracing::debug!(target: "easytier", "{clean}");
+                    let key = repeat_key(&clean);
+                    if keys.contains(&key) {
+                        continue;
+                    }
+                    if keys.len() >= 16 {
+                        keys.pop_front();
+                    }
+                    keys.push_back(key);
                     if let Ok(mut q) = recent.lock() {
                         if q.len() >= 50 {
                             q.pop_front();
@@ -369,6 +381,12 @@ impl Task {
         });
         Ok(())
     }
+}
+
+/// A log line with its numbers removed: repeats of the same message (other timestamp,
+/// counter or attempt) share a key.
+fn repeat_key(line: &str) -> String {
+    line.chars().filter(|c| !c.is_ascii_digit()).collect()
 }
 
 /// Write a file readable only by the current user (0600 on Unix; inherits the protected

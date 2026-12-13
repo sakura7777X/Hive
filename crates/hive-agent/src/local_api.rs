@@ -591,7 +591,7 @@ async fn local_status(State(agent): State<AppState>) -> Json<LocalStatus> {
         device_id: id.as_ref().map(|i| i.device_id.clone()),
         server: id.as_ref().and_then(|i| i.server.clone()),
         desk_connected: agent.desk.is_connected(),
-        road: Some(agent.road.status().await),
+        road: Some(agent.road_status().await),
         manager_name,
         agent_version: AGENT_VERSION.into(),
         pending_since,
