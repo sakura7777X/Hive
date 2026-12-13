@@ -69,6 +69,15 @@ Then (device → desk):
 Desk → device additionally: `assignments` (changed road config), `directory` (roster
 changes), `rollout`, `badge_renewed`, `notify`, `ping` every 25 s.
 
+`rollout` carries the signed `manifest` and `order`, plus optional zero-based `stage`,
+resolved `targets` (default `[]`) and `issuer_chain`. Each delivery identifies its
+actual recipient, including on reconnect. B does not apply an ambiguous legacy B/C
+delivery to itself. For C, B queues a separate `update_offer` (`manifest`, `order_id`)
+on `POST /peer/v1/line/sync` responses (absent by default) until C's signed heartbeat
+confirms installation or rollback. C requests bytes only from B via mutually authenticated
+`POST /peer/v1/line/update {chain, sha256}`. B selects the compact artifact from the
+queued signed manifest; both sides check size and hash. No desk or external download by C.
+
 Relayed file bytes ride in the optional `body_b64` field of `send` / `deliver` / `reply` /
 `deliver_reply` (≤ 50 MB). Device ↔ device bytes are sealed with `hive_crypto::seal`
 (the `files.put` letter's `body_sha256` is the hash of the plaintext).

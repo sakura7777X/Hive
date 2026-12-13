@@ -454,8 +454,17 @@ async fn handle_frame(agent: Arc<Agent>, tx: mpsc::Sender<DeviceFrame>, frame: S
                 }
             }
         }
-        ServerFrame::Rollout { manifest, order } => {
-            crate::update::offer(&agent, manifest, order).await
+        ServerFrame::Rollout {
+            manifest,
+            order,
+            stage,
+            targets,
+            issuer_chain,
+        } => {
+            if crate::update::offer(&agent, manifest, order, stage, targets, issuer_chain).is_err()
+            {
+                tracing::warn!("invalid rollout delivery");
+            }
         }
         ServerFrame::Notify { notification } => {
             let _ = agent

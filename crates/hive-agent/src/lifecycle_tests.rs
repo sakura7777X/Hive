@@ -140,13 +140,124 @@ async fn standalone_enroll_uses_live_service_identity() {
 
 fn manager(agent: &Agent) -> Identity {
     let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    manager_with_root(agent, &root)
+}
+
+fn manager_with_root(agent: &Agent, root: &RootKey) -> Identity {
     let mut b =
         Identity::create(&agent.paths, "manager".parse().unwrap(), "manager".into()).unwrap();
     b.root = Some(root.public());
-    let chain = issue_badge(IssuerKey::Root(&root), badge(&b, Role::B)).unwrap();
+    let chain = issue_badge(IssuerKey::Root(root), badge(&b, Role::B)).unwrap();
     b.install_chain(chain, &Default::default(), now()).unwrap();
     agent.set_identity(b.clone());
     b
+}
+
+#[cfg(feature = "manage")]
+#[tokio::test]
+async fn c_only_canary_survives_manager_restart_and_schedules_only_c() {
+    use crate::peer_api::PeerKey;
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use hive_proto::release::{RolloutOrder, RolloutStage};
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let key = hive_crypto::DeviceKey::generate();
+    let open = |name| {
+        let mut agent = empty(&dir.path().join(name));
+        Arc::get_mut(&mut agent).unwrap().update_key = Some(key.public());
+        agent
+    };
+    let b = open("manager");
+    let manager = manager_with_root(&b, &root);
+    let c = open("client");
+    join_line(&c, &manager);
+    let child = c.identity().unwrap();
+    let assignment = serde_json::json!({
+        "id":"cline:child","kind":{"kind":"c_line","b":"manager","c":"child"},
+        "network_name":"test","auth":{"kind":"credential","credential":""},
+        "ipv4":"10.89.1.1/29","peers":[],"relay_data":"normal","private_mode":true,
+        "secure_mode":true,"revision":1,"phase":{"phase":"active"}
+    });
+    b.store
+        .with(|db| {
+            db.execute(
+                "INSERT INTO clines VALUES
+        ('child','child',?1,'10.89.1.1','10.89.1.2',1,'','',?2,'active',0)",
+                [
+                    assignment.to_string(),
+                    serde_json::to_string(&child.chain).unwrap(),
+                ],
+            )
+        })
+        .unwrap();
+    let a = Identity::create(&open("a").paths, "chief".parse().unwrap(), "chief".into()).unwrap();
+    let chain = issue_badge(IssuerKey::Root(&root), badge(&a, Role::A)).unwrap();
+    let manifest = key.sign(&release("9.0.0"));
+    let order = a.key.sign(&RolloutOrder {
+        v: 1,
+        id: hive_crypto::new_nonce(),
+        version: "9.0.0".into(),
+        issuer: a.device_id,
+        issued_at: now(),
+        manifest_sha256: hive_crypto::sha256_hex(&manifest.payload_bytes().unwrap()),
+        stages: vec![
+            RolloutStage {
+                devices: vec![child.device_id.clone()],
+                percent: 0,
+                wait_secs: 0,
+            },
+            RolloutStage {
+                devices: vec![],
+                percent: 100,
+                wait_secs: 60,
+            },
+        ],
+    });
+    assert!(
+        update::offer(
+            &b,
+            manifest.clone(),
+            order.clone(),
+            Some(0),
+            vec![manager.device_id],
+            Some(chain.clone())
+        )
+        .is_err()
+    );
+    update::offer(
+        &b,
+        manifest,
+        order,
+        Some(0),
+        vec![child.device_id],
+        Some(chain),
+    )
+    .unwrap();
+    assert!(update::available(&b).is_none());
+    drop(b);
+    let b = open("manager");
+    let (_, req) = cside::request(&c, Default::default()).await.unwrap();
+    let resp = crate::lines::http_sync(
+        State(b.clone()),
+        Extension(PeerKey(child.key.public())),
+        Json(req),
+    )
+    .await;
+    assert!(resp.status().is_success());
+    let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    cside::apply(&c, serde_json::from_slice(&body).unwrap());
+    assert_eq!(update::available(&c).unwrap().version, "9.0.0");
+    assert!(futures::poll!(Box::pin(c.update_ready.notified())).is_ready());
+    assert!(futures::poll!(Box::pin(b.update_ready.notified())).is_pending());
+    let (_, req) = cside::request(&c, Default::default()).await.unwrap();
+    let mut hb = req.hb.decode_unverified().unwrap();
+    hb.agent_version = "9.0.0".into();
+    assert!(update::line_offer(&b, &hb).is_some());
+    hb.update_confirmed = true;
+    assert!(update::line_offer(&b, &hb).is_none());
+    assert!(b.store.kv_get("line_update:child").unwrap().is_none());
 }
 
 fn join_line(agent: &Agent, b: &Identity) {

@@ -402,6 +402,38 @@ pub async fn http_enroll(
     }
 }
 
+/// The caller supplies a hash, never a URL. Only fetch its assigned signed artifact.
+pub(crate) async fn http_update(
+    State(agent): State<Arc<Agent>>,
+    Extension(key): Extension<PeerKey>,
+    Json(req): Json<crate::update::LineDownload>,
+) -> Response {
+    let Ok((id, me)) = agent.me() else {
+        return bad(StatusCode::SERVICE_UNAVAILABLE, "not ready");
+    };
+    let Some(root) = id.root else {
+        return bad(StatusCode::SERVICE_UNAVAILABLE, "not ready");
+    };
+    let client = agent
+        .revocations
+        .read()
+        .ok()
+        .and_then(|set| hive_crypto::verify_chain(&req.chain, &root, crate::now(), &set).ok());
+    let Some(c) = client.filter(|c| {
+        me.role == Role::B
+            && c.role() == Role::C
+            && c.manager() == Some(&me.device_id)
+            && c.pubkey() == &key.0
+            && is_line(&agent, c.device_id())
+    }) else {
+        return bad(StatusCode::FORBIDDEN, "not my client");
+    };
+    match crate::update::for_client(&agent, c.device_id(), &req.sha256).await {
+        Ok(bytes) => bytes.into_response(),
+        Err(_) => bad(StatusCode::BAD_GATEWAY, "update unavailable"),
+    }
+}
+
 /// `POST /peer/v1/line/sync` — a C's heartbeat; forwarded to the desk.
 pub async fn http_sync(
     State(agent): State<Arc<Agent>>,
@@ -426,15 +458,16 @@ pub async fn http_sync(
     if c.role() != Role::C || c.manager() != Some(&me.device_id) || c.pubkey() != &key.0 {
         return bad(StatusCode::FORBIDDEN, "not my client");
     }
-    if hive_crypto::verify_by(&req.hb, c.pubkey())
-        .map(|hb| &hb.device_id == c.device_id())
-        .unwrap_or(false)
-    {
-        agent.desk.send(DeviceFrame::RelayHeartbeat {
-            hb: req.hb.clone(),
-            chain: req.chain.clone(),
-        });
+    let Ok(hb) = hive_crypto::verify_by(&req.hb, c.pubkey()) else {
+        return bad(StatusCode::FORBIDDEN, "invalid heartbeat");
+    };
+    if &hb.device_id != c.device_id() {
+        return bad(StatusCode::FORBIDDEN, "wrong device");
     }
+    agent.desk.send(DeviceFrame::RelayHeartbeat {
+        hb: req.hb,
+        chain: req.chain,
+    });
     let renewed = if c.leaf.valid_until - now < BADGE_RENEW_BEFORE_SECS {
         id.chain.as_ref().and_then(|chain| {
             hive_crypto::issue::renew_badge(
@@ -467,6 +500,7 @@ pub async fn http_sync(
         restores: set.restores().to_vec(),
         renewed,
         manager_name: id.name.clone(),
+        update_offer: crate::update::line_offer(&agent, &hb),
     })
     .into_response()
 }

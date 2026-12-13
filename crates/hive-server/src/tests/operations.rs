@@ -177,6 +177,38 @@ fn canary_plan(
 }
 
 #[tokio::test]
+async fn c_dispatch_and_reconnect_name_only_the_child() {
+    let (app, a, _, update, _) = Lab::offline().await;
+    let b = a.child("worker", Role::B);
+    let c = b.child("child", Role::C);
+    let expected = c.id().clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    app.live.lock().unwrap().insert(b.id().clone(), tx);
+    app.tx(move |ctx| {
+        for agent in [&a, &b, &c] {
+            let mut d = Device::register(ctx, agent.b.clone(), agent.chain.clone())?;
+            if agent.b.role == Role::C {
+                d.line = Some("test".into());
+            }
+            d.save(ctx)?;
+        }
+        rollout::start(ctx, &a.b, canary_plan(&a, &update, &c))?;
+        rollout::tick(ctx, Some(b.id()))?;
+        assert!(Device::load(ctx.db, b.id())?.update.is_none());
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let deliveries: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|f| match f {
+            S::Rollout { stage, targets, .. } => Some((stage, targets)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deliveries, vec![(Some(0), vec![expected]); 2]);
+}
+
+#[tokio::test]
 async fn reconnect_pauses_rollback_before_reoffer() {
     for early in [false, true] {
         let (app, a, _, update, _) = Lab::offline().await;

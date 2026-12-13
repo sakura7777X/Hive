@@ -60,6 +60,7 @@ pub fn router(agent: Arc<Agent>) -> Router {
     #[cfg(feature = "manage")]
     let r = r
         .route("/peer/v1/line/enroll", post(crate::lines::http_enroll))
+        .route("/peer/v1/line/update", post(crate::lines::http_update))
         .route("/peer/v1/line/sync", post(crate::lines::http_sync));
     r.with_state(agent)
 }

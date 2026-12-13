@@ -17,13 +17,15 @@ use hive_proto::{
     ws::{NotifyLevel, ServerFrame},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Serialize, Deserialize)]
 struct Progress {
     params: RolloutStartParams,
     stage: usize,
     sent: BTreeSet<DeviceId>,
+    #[serde(default)]
+    sent_stage: BTreeMap<DeviceId, usize>,
     healthy_since: Option<i64>,
 }
 fn verify(ctx: &Ctx, a: &BadgeBody, p: &RolloutStartParams) -> Result<RolloutOrder> {
@@ -72,6 +74,7 @@ pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result
             params,
             stage: 0,
             sent: BTreeSet::new(),
+            sent_stage: BTreeMap::new(),
             healthy_since: Some(now()),
         },
     )?;
@@ -160,20 +163,31 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
     let Ok(order) = verify(ctx, &a.badge, &p.params) else {
         return Ok(());
     };
-    let frame = ServerFrame::Rollout {
+    let frame = |stage, target: &DeviceId| ServerFrame::Rollout {
         manifest: p.params.manifest.clone(),
         order: p.params.order.clone(),
+        stage: Some(stage),
+        targets: vec![target.clone()],
+        issuer_chain: Some(a.chain.clone()),
     };
     if let Some(id) = reconnect {
-        let outstanding = Device::all(ctx.db)?.iter().any(|d| {
+        for d in Device::all(ctx.db)?.iter().filter(|d| {
             p.sent.contains(d.id())
                 && !d.revoked
                 && d.update.as_ref() == Some(&order.version)
                 && d.version.as_ref() != Some(&order.version)
                 && d.badge.manager.as_ref().unwrap_or(d.id()) == id
-        });
-        if outstanding {
-            ctx.send(id, frame);
+        }) {
+            let stage = p.sent_stage.get(d.id()).copied().or_else(|| {
+                order
+                    .stages
+                    .iter()
+                    .take(p.stage)
+                    .position(|s| s.devices.contains(d.id()) || (d.main() && s.percent > 0))
+            });
+            if let Some(stage) = stage {
+                ctx.send(id, frame(stage, d.id()));
+            }
         }
         return Ok(());
     }
@@ -202,13 +216,16 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
             })
             .collect();
         let count = (remaining.len() * stage.percent as usize).div_ceil(100);
-        let mut routes = BTreeSet::new();
         for (i, mut d) in remaining.into_iter().enumerate() {
             if i < count || stage.devices.contains(d.id()) {
                 p.sent.insert(d.id().clone());
+                p.sent_stage.insert(d.id().clone(), p.stage);
                 d.update = Some(order.version.clone());
                 d.save(ctx)?;
-                routes.insert(d.badge.manager.as_ref().unwrap_or(d.id()).clone());
+                ctx.send(
+                    d.badge.manager.as_ref().unwrap_or(d.id()),
+                    frame(p.stage, d.id()),
+                );
                 ctx.audit(
                     AuditKind::Update,
                     Some(&issuer),
@@ -216,9 +233,6 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
                     "Rollout stage dispatched",
                 )?;
             }
-        }
-        for route in routes {
-            ctx.send(&route, frame.clone());
         }
         p.stage += 1;
         p.healthy_since = None;

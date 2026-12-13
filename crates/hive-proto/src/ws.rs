@@ -158,6 +158,12 @@ pub enum ServerFrame {
     Rollout {
         manifest: Signed<ReleaseManifest>,
         order: Signed<RolloutOrder>,
+        #[serde(default)]
+        stage: Option<usize>,
+        #[serde(default)]
+        targets: Vec<DeviceId>,
+        #[serde(default)]
+        issuer_chain: Option<BadgeChain>,
     },
     Notify {
         notification: Notification,

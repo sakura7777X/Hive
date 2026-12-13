@@ -29,6 +29,8 @@ pub struct LineSyncResponse {
     pub renewed: Option<BadgeChain>,
     /// The B's display name ("已连接到 …").
     pub manager_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_offer: Option<crate::update::Offer>,
 }
 
 pub(crate) async fn request(
@@ -67,7 +69,7 @@ pub async fn run(agent: Arc<Agent>) {
     }
 }
 
-fn apply(agent: &Agent, resp: LineSyncResponse) {
+pub(crate) fn apply(agent: &Agent, resp: LineSyncResponse) {
     if let Some(root) = agent.identity().and_then(|i| i.root) {
         let now = crate::now();
         let mut changed = false;
@@ -96,4 +98,7 @@ fn apply(agent: &Agent, resp: LineSyncResponse) {
         }
     }
     let _ = agent.store.kv_set("manager_name", &resp.manager_name);
+    if let Some(offer) = resp.update_offer {
+        let _ = crate::update::accept(agent, offer);
+    }
 }
