@@ -1,0 +1,31 @@
+[package]
+name = "hive-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Hive desktop app: a window onto this computer's Hive agent (dashboard, files, approvals)"
+publish = false
+
+# Its own workspace: Tauri's dependency tree stays out of the main Cargo workspace and lock.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+opt-level = "s"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
