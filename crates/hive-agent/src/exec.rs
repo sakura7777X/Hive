@@ -112,6 +112,23 @@ pub async fn run(
     cancel: CancellationToken,
     events: Option<mpsc::Sender<ExecEvent>>,
 ) -> ExecResult {
+    let result = run_inner(params, run_as, cancel, events.as_ref()).await;
+    if let Some(tx) = events {
+        let _ = tx
+            .send(ExecEvent::Exit {
+                result: result.clone(),
+            })
+            .await;
+    }
+    result
+}
+
+async fn run_inner(
+    params: &ExecParams,
+    run_as: Option<&str>,
+    cancel: CancellationToken,
+    events: Option<&mpsc::Sender<ExecEvent>>,
+) -> ExecResult {
     let started = Instant::now();
     let fail = |msg: String, started: Instant| ExecResult {
         exit_code: None,
@@ -133,7 +150,7 @@ pub async fn run(
         Ok(c) => c,
         Err(e) => return fail(format!("could not start: {e}"), started),
     };
-    if let Some(tx) = &events {
+    if let Some(tx) = events {
         let _ = tx.send(ExecEvent::Started { pid: child.id() }).await;
     }
     if let (Some(input), Some(mut stdin)) = (params.stdin.clone(), child.stdin.take()) {
@@ -170,7 +187,7 @@ pub async fn run(
                     Ok(n) => {
                         hasher.update(&bo[..n]);
                         truncated |= so.push(&bo[..n]);
-                        if let Some(tx) = &events {
+                        if let Some(tx) = events {
                             let _ = tx.send(ExecEvent::Stdout { data: String::from_utf8_lossy(&bo[..n]).into_owned() }).await;
                         }
                     }
@@ -180,7 +197,7 @@ pub async fn run(
                     Ok(n) => {
                         hasher.update(&be[..n]);
                         truncated |= se.push(&be[..n]);
-                        if let Some(tx) = &events {
+                        if let Some(tx) = events {
                             let _ = tx.send(ExecEvent::Stderr { data: String::from_utf8_lossy(&be[..n]).into_owned() }).await;
                         }
                     }
@@ -189,7 +206,7 @@ pub async fn run(
         }
     };
     let (exit_code, timed_out, cancelled) = supervise(&mut child, drain, timeout, cancel).await;
-    let result = ExecResult {
+    ExecResult {
         exit_code,
         timed_out,
         cancelled,
@@ -200,15 +217,7 @@ pub async fn run(
         stdout_bytes: so.total,
         stderr_bytes: se.total,
         output_sha256: hex::encode(hasher.finalize()),
-    };
-    if let Some(tx) = &events {
-        let _ = tx
-            .send(ExecEvent::Exit {
-                result: result.clone(),
-            })
-            .await;
     }
-    result
 }
 
 async fn supervise(
@@ -308,13 +317,13 @@ mod tests {
         .await;
         assert_eq!(r.exit_code, Some(0), "{r:?}");
         assert!(r.stdout.contains("hive"));
-        let mut saw_exit = false;
+        let mut exits = 0;
         while let Ok(ev) = rx.try_recv() {
             if matches!(ev, ExecEvent::Exit { .. }) {
-                saw_exit = true;
+                exits += 1;
             }
         }
-        assert!(saw_exit);
+        assert_eq!(exits, 1);
     }
 
     #[tokio::test]
