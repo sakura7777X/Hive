@@ -55,7 +55,15 @@ async fn enrollment_reconnect_and_proof() {
         |f| matches!(f,S::EnrollPending{devices,..} if devices.len()==1),
     )
     .await;
+    let previous = ws;
     let mut ws = l.connect(a).await;
+    // The replaced connection may have received a directory update before closure.
+    timeout(Duration::from_secs(2), async move {
+        let mut old = previous;
+        while let Some(Ok(_)) = old.next().await {}
+    })
+    .await
+    .unwrap();
     until(
         &mut ws,
         |f| matches!(f,S::EnrollPending{devices,..} if devices[0].request.device_id==*b.id()),

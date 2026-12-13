@@ -89,7 +89,11 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
     if a.revoked || ctx.app.verify(&a.chain).is_err() {
         return Ok(());
     }
-    let order = verify(ctx, &a.badge, &p.params)?;
+    // A removed or rotated release key pauses this plan; it must not prevent
+    // device handshakes or other maintenance from committing.
+    let Ok(order) = verify(ctx, &a.badge, &p.params) else {
+        return Ok(());
+    };
     let frame = ServerFrame::Rollout {
         manifest: p.params.manifest.clone(),
         order: p.params.order.clone(),

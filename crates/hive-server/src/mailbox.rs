@@ -16,7 +16,7 @@ use hive_proto::{
     badge::{BadgeBody, HolderKind},
     envelope::{Action, DeskReply, ErrorCode, Letter, Reply},
     files::PutParams,
-    limits::RELAY_FILE_MAX,
+    limits::{ENVELOPE_MAX_TTL_SECS, MAX_CLOCK_SKEW_SECS, RELAY_FILE_MAX},
     ui::LetterSubmit,
     ws::ServerFrame,
 };
@@ -41,11 +41,13 @@ const TRANSIENT: u64 = 1 << 63;
 
 pub fn open(ctx: &Ctx, b: &BadgeBody, letter: &Letter) -> Result<OpenedLetter> {
     let e = hive_crypto::verify_by(&letter.envelope, &b.pubkey)?;
+    let t = now();
+    ensure!(e.from == b.device_id);
+    ensure!(e.expires_at >= t, Fault(ErrorCode::Expired));
+    // Bound untrusted timestamps before the contract's signed arithmetic.
     ensure!(
-        e.from == b.device_id
-            && e.expires_at >= now()
-            && e.expires_at <= now() + 1000
-            && e.issued_at >= now() - 1000
+        e.expires_at <= t + ENVELOPE_MAX_TTL_SECS + MAX_CLOCK_SKEW_SECS
+            && e.issued_at >= t - ENVELOPE_MAX_TTL_SECS
     );
     let me = match &e.to {
         Recipient::Device(d) => Me::Device(d),
@@ -58,7 +60,7 @@ pub fn open(ctx: &Ctx, b: &BadgeBody, letter: &Letter) -> Result<OpenedLetter> {
         &ctx.app.config.root_pubkey,
         &ctx.app.revocations.lock().unwrap(),
         &mut ctx.app.replay.lock().unwrap(),
-        now(),
+        t,
     )?;
     ensure!(
         o.sender.leaf.holder == b.holder
@@ -116,6 +118,12 @@ pub fn send(ctx: &mut Ctx, b: &BadgeBody, client_ref: u64, letter: Letter) -> Re
             .collect(),
     };
     for target in targets {
+        let backlog: u32 = ctx.db.query_row(
+            "SELECT count(*) FROM mail WHERE recipient=? AND expires>=?",
+            params![target.id().as_str(), now()],
+            |r| r.get(0),
+        )?;
+        ensure!(backlog < 200, Fault(ErrorCode::Busy));
         record(ctx, &o, &target)?;
         ctx.db.execute(
             "INSERT INTO mail(sender,recipient,expires,letter,client) VALUES(?,?,?,?,?)",
@@ -181,7 +189,7 @@ pub fn answer(ctx: &mut Ctx, b: &BadgeBody, id: u64, reply: Option<Signed<Reply>
         ctx.after(move |_| {
             let _ = w.tx.send(Answer {
                 reply,
-                data: w.data,
+                data: w.data.filter(|_| r.ok),
             });
         });
     } else {
@@ -220,6 +228,12 @@ pub fn binary(app: &App, id: &DeviceId, data: Bytes) -> Result<()> {
     ensure!(&w.target == id && w.download && w.data.is_none() && w.expires >= now());
     w.data = Some(data.slice(8..));
     Ok(())
+}
+pub fn cancel(app: &crate::state::AppState, id: &DeviceId) {
+    app.waiting
+        .lock()
+        .unwrap()
+        .retain(|_, w| &w.sender != id && &w.target != id);
 }
 pub enum BrowserResult {
     Desk(DeskReply),

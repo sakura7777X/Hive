@@ -104,7 +104,9 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
             let key = id.clone();
             ctx.after(move |s| {
                 if tx.try_send((welcome, None)).is_ok() {
-                    s.live.lock().unwrap().insert(key, tx);
+                    if s.live.lock().unwrap().insert(key.clone(), tx).is_some() {
+                        mailbox::cancel(s, &key);
+                    }
                 }
             });
             if d.chain != chain {
@@ -123,11 +125,8 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
 }
 async fn run(app: App, mut socket: WebSocket) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(256);
-    let b = timeout(
-        Duration::from_secs(10),
-        handshake(&app, &mut socket, tx.clone()),
-    )
-    .await??;
+    let weak = tx.downgrade();
+    let b = timeout(Duration::from_secs(10), handshake(&app, &mut socket, tx)).await??;
     let id = &b.device_id;
     let mut ping = interval_at(
         Instant::now() + Duration::from_secs(25),
@@ -136,20 +135,21 @@ async fn run(app: App, mut socket: WebSocket) -> Result<()> {
     let silence = sleep(Duration::from_secs(60));
     tokio::pin!(silence);
     loop {
-        if app.current(id, &tx).is_err() {
-            break;
-        }
         tokio::select! {
             _=&mut silence=>break,
             _=ping.tick()=>{
-                if tx.try_send((S::Ping{at:now()},None)).is_err(){break}
+                let Some(tx)=weak.upgrade() else{break};
+                if app.current(id,&tx).is_err() || tx.try_send((S::Ping{at:now()},None)).is_err(){break}
             }
             packet=rx.recv()=>{
                 let Some(packet)=packet else{break};
+                let Some(tx)=weak.upgrade() else{break};
+                if app.current(id,&tx).is_err(){break}
                 if !matches!(timeout(Duration::from_secs(10),write(&mut socket,packet)).await,Ok(Ok(()))){break}
             }
             frame=socket.recv()=>{
                 let Some(Ok(msg))=frame else{break};
+                let Some(tx)=weak.upgrade() else{break};
                 silence.as_mut().reset(Instant::now()+Duration::from_secs(60));
                 if app.current(id,&tx).is_err(){break}
                 let result=match msg{
@@ -169,10 +169,14 @@ async fn run(app: App, mut socket: WebSocket) -> Result<()> {
             }
         }
     }
+    let Some(tx) = weak.upgrade() else {
+        return Ok(());
+    };
     let id = id.clone();
     app.tx(move |ctx| {
         if ctx.app.current(&id, &tx).is_ok() {
             ctx.app.live.lock().unwrap().remove(&id);
+            mailbox::cancel(ctx.app, &id);
             ctx.audit(
                 AuditKind::Disconnect,
                 Some(&id),

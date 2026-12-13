@@ -22,6 +22,14 @@ pub fn publish(ctx: &mut Ctx, notice: RevocationNotice, released: bool) -> Resul
     let root = &ctx.app.config.root_pubkey;
     ensure!(set.add_notice(&notice, root, now())?);
     let r = verify(&notice.revocation)?;
+    if !released {
+        let known: bool = ctx.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM holds WHERE nonce=?)",
+            [r.id.as_str()],
+            |row| row.get(0),
+        )?;
+        ensure!(!known);
+    }
     let d = Device::load(ctx.db, &r.target_device)?;
     ensure!(
         r.v == 1
@@ -75,10 +83,13 @@ pub fn publish(ctx: &mut Ctx, notice: RevocationNotice, released: bool) -> Resul
 }
 pub fn release(ctx: &mut Ctx, x: &DeviceId, p: HeldReleaseParams) -> Result<()> {
     let doc: String = ctx.db.query_row(
-        "DELETE FROM holds WHERE id=? RETURNING notice",
+        "SELECT notice FROM holds WHERE id=? AND notice IS NOT NULL",
         [p.held_id],
         |r| r.get(0),
     )?;
+    // Retain the nonce as a tombstone, even for a dropped hold.
+    ctx.db
+        .execute("UPDATE holds SET notice=NULL WHERE id=?", [p.held_id])?;
     ctx.audit(
         AuditKind::Revoke,
         Some(x),
@@ -145,6 +156,7 @@ fn apply(ctx: &mut Ctx, set: RevocationSet) -> Result<()> {
             )?;
             ctx.after(move |s| {
                 s.live.lock().unwrap().remove(&id);
+                crate::mailbox::cancel(s, &id);
                 s.cleanup.notify_one();
             });
         }
