@@ -73,7 +73,7 @@ try {
   }
 
   & (Join-Path $prefix "hive-agent.exe") install
-  if ($LASTEXITCODE -ne 0) { throw "Registering the service failed." }
+  if ($LASTEXITCODE -ne 0) { throw "Registering or starting the service did not finish (see the message above)." }
   Write-Host ""
   Write-Host "Done. The Hive agent runs as a Windows service."
   Write-Host "Next (new terminal): hive enroll <the invite code you were given>"
