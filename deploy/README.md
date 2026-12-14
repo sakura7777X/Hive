@@ -90,3 +90,8 @@ sudo HIVE_RELEASE_BASE_URL=<发布地址> bash install.sh
 ## 7. 安装脚本做什么、不做什么
 
 `deploy/install/install.sh`（Linux、macOS）和 `install.ps1`（Windows）：下载程序并按 `SHA256SUMS` 核对；下载官方 EasyTier v2.6.4 并按写死的 SHA-256 核对；装到 `/opt/hive` 或 `C:\Program Files\Hive`；注册系统服务。**不改防火墙、不加杀毒白名单**（D-09），不藏进程，不改别的系统设置。
+
+## 8. 出了问题看哪里
+
+- 管家日志：Linux 用 `journalctl -u hive-agent`；Windows 服务没有控制台，日志写在 `C:\ProgramData\Hive\logs\agent.log`（满 5 MB 改名为 `agent.log.1` 再重新开始，只有 SYSTEM 和管理员能读）。日志不记录钥匙、密码、邀请码或文件内容。
+- 前台日志：`journalctl -u hive-server`。Caddy 按 Caddyfile 不记录访问日志（请求路径里有隐藏入口）。

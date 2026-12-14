@@ -42,16 +42,37 @@ enum Cmd {
     Status,
 }
 
-fn init_logging(level: &str) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+fn log_filter(level: &str) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         tracing_subscriber::EnvFilter::new(format!(
             "{level},hyper=warn,rustls=warn,tungstenite=warn"
         ))
-    });
+    })
+}
+
+fn init_logging(level: &str) {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(log_filter(level))
         .with_target(false)
         .try_init();
+}
+
+/// The Windows service has no console: log to `<state>/logs/agent.log` instead.
+#[cfg(windows)]
+fn init_service_logging(config_path: &std::path::Path) {
+    let cfg = AgentConfig::load(config_path).unwrap_or_default();
+    let dir = hive_agent::paths::Paths::resolve(&cfg).state.join("logs");
+    match hive_agent::logfile::CappedLog::open(&dir, hive_agent::logfile::MAX_BYTES) {
+        Ok(log) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(log_filter(&cfg.log_level))
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(log))
+                .try_init();
+        }
+        Err(_) => init_logging(&cfg.log_level),
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -60,7 +81,7 @@ fn main() -> anyhow::Result<()> {
     if let Cmd::ServiceRun = cli.cmd {
         #[cfg(windows)]
         {
-            init_logging("info");
+            init_service_logging(&config_path);
             return hive_agent::service::win::start(config_path);
         }
         #[cfg(not(windows))]
