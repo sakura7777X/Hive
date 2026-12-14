@@ -1,7 +1,8 @@
 ﻿# Hive 环境体检（Windows）v1 —— 只读检查：不安装、不改系统，只在用户目录留一个小记号文件
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File hive-probe.ps1
 param(
-    [int]$TimeoutSec = 4
+    [int]$TimeoutSec = 4,
+    [string]$RelayHost = '225284.xyz'
 )
 
 $ProgressPreference = 'SilentlyContinue'
@@ -227,12 +228,106 @@ try {
 } catch {}
 Say 'proxy' $(if ($proxies.Count -gt 0) { $proxies -join ' ' } else { 'none' })
 
-# 网络（后续提交完善）
+# 出站 HTTPS、公网 IP、时间误差
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
+
+$dateHdr = $null
+try {
+    $resp = Invoke-WebRequest -UseBasicParsing -TimeoutSec $TimeoutSec -Uri 'https://www.cloudflare.com/cdn-cgi/trace' -ErrorAction Stop
+    Say 'https_out' 'ok'
+    $body = if ($resp.Content -is [byte[]]) {
+        [System.Text.Encoding]::UTF8.GetString($resp.Content)
+    } else {
+        [string]$resp.Content
+    }
+    $pubIp = ''
+    $pubLoc = ''
+    foreach ($line in ($body -split "`r?`n")) {
+        if ($line -like 'ip=*') { $pubIp = $line.Substring(3).Trim() }
+        elseif ($line -like 'loc=*') { $pubLoc = $line.Substring(4).Trim() }
+    }
+    if ($pubIp -or $pubLoc) {
+        Say 'public_ip' ("{0} @ {1}" -f $pubIp, $pubLoc)
+    }
+    $dateHdr = @($resp.Headers['Date'])[0]
+} catch {
+    Say 'https_out' 'FAIL'
+}
+
+if (-not $dateHdr) {
+    try {
+        $headResp = Invoke-WebRequest -UseBasicParsing -Method Head -TimeoutSec $TimeoutSec -Uri 'https://www.cloudflare.com' -ErrorAction Stop
+        $dateHdr = @($headResp.Headers['Date'])[0]
+    } catch {}
+}
+if ($dateHdr) {
+    try {
+        $srvUtc = [DateTimeOffset]::Parse($dateHdr, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+        $skew = [int][math]::Round(([DateTime]::UtcNow - $srvUtc).TotalSeconds)
+        if ([math]::Abs($skew) -gt 30) {
+            Say 'clock_skew' ("{0} s   (误差偏大，可能影响 TLS 与认证)" -f $skew)
+        } else {
+            Say 'clock_skew' ("{0} s" -f $skew)
+        }
+    } catch {}
+}
+
+# 出站 TCP：公益节点 11010、通用 443（带严格超时）
+function Test-TcpPort {
+    param(
+        [string]$TargetHost,
+        [int]$Port,
+        [int]$TimeoutMs
+    )
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $addrs = $null
+    try {
+        $dnsTask = [System.Net.Dns]::GetHostAddressesAsync($TargetHost)
+        if (-not $dnsTask.Wait($TimeoutMs)) {
+            return 'FAIL (DNS timeout)'
+        }
+        $addrs = $dnsTask.Result
+    } catch {
+        return 'FAIL (DNS)'
+    }
+    if (-not $addrs -or $addrs.Count -eq 0) {
+        return 'FAIL (DNS)'
+    }
+    $ordered = @($addrs | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork }) +
+               @($addrs | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6 })
+    $lastErr = 'FAIL'
+    foreach ($addr in $ordered) {
+        $remain = [int]($TimeoutMs - $sw.ElapsedMilliseconds)
+        if ($remain -le 100) {
+            $lastErr = 'FAIL (timeout)'
+            break
+        }
+        $tcp = $null
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient($addr.AddressFamily)
+            $ar = $tcp.BeginConnect($addr, $Port, $null, $null)
+            if ($ar.AsyncWaitHandle.WaitOne($remain, $false)) {
+                $tcp.EndConnect($ar)
+                return 'ok'
+            } else {
+                $lastErr = 'FAIL (timeout)'
+            }
+        } catch {
+            $lastErr = 'FAIL'
+        } finally {
+            if ($tcp) { try { $tcp.Close() } catch {} }
+        }
+    }
+    return $lastErr
+}
+
+Say 'tcp_11010' ("{0}   ({1})" -f (Test-TcpPort -TargetHost $RelayHost -Port 11010 -TimeoutMs ($TimeoutSec * 1000)), $RelayHost)
+Say 'tcp_443' ("{0}   (github.com)" -f (Test-TcpPort -TargetHost 'github.com' -Port 443 -TimeoutMs ($TimeoutSec * 1000)))
+
+# Windows 安全状态（后续提交完善）
 $ErrorActionPreference = 'SilentlyContinue'
-Say 'tcp_11010' "$((Test-NetConnection public.easytier.cn -Port 11010 -WarningAction SilentlyContinue).TcpTestSucceeded)"
-Say 'tcp_443' "$((Test-NetConnection github.com -Port 443 -WarningAction SilentlyContinue).TcpTestSucceeded)"
-$trace = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 'https://www.cloudflare.com/cdn-cgi/trace').Content
-Say 'public_ip' "$((($trace -split "`n") | Where-Object { $_ -match '^(ip|loc)=' }) -join ' ')"
 Say 'defender_realtime' "$((Get-MpComputerStatus).RealTimeProtectionEnabled)"
 
 Write-Output '== done =='
