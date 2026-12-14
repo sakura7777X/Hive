@@ -52,7 +52,6 @@ use std::time::Duration;
 
 use hive_proto::DeviceId;
 use hive_proto::ids::Role;
-use hive_proto::net::NetworkAssignment;
 
 /// Seconds since the Unix epoch (local clock; never adjusted from the desk — D-11).
 pub fn now() -> i64 {
@@ -60,22 +59,6 @@ pub fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-/// Desk assignments plus a B's own private lines.
-pub fn merged_assignments(
-    agent: &agent::Agent,
-    desk: Vec<NetworkAssignment>,
-) -> Vec<NetworkAssignment> {
-    #[cfg(feature = "manage")]
-    {
-        lines::merged_assignments(agent, desk)
-    }
-    #[cfg(not(feature = "manage"))]
-    {
-        let _ = agent;
-        desk
-    }
 }
 
 /// Is `c` an active client on one of our private lines?

@@ -295,11 +295,12 @@ async fn session(
             apply_revocations(agent, &revocations, &restores);
             agent.directory.set_desk(directory);
             agent.save_directory();
-            if !assignments.is_empty() {
-                let all = crate::merged_assignments(agent, assignments);
-                if let Err(e) = agent.road.apply(id.device_id.as_str(), all).await {
-                    tracing::warn!("road config from the desk was refused: {e}");
-                }
+            if !assignments.is_empty()
+                && let Err(e) = agent
+                    .apply_networks(id.device_id.as_str(), Some(assignments))
+                    .await
+            {
+                tracing::warn!("road config from the desk was refused: {e}");
             }
         }
         ServerFrame::Error { code, message } => {
@@ -431,8 +432,10 @@ async fn apply_assignments(
             .iter()
             .map(|a| (a.id.clone(), a.revision))
             .collect();
-        let all = crate::merged_assignments(&agent, assignments);
-        if let Err(e) = agent.road.apply(id.device_id.as_str(), all).await {
+        if let Err(e) = agent
+            .apply_networks(id.device_id.as_str(), Some(assignments))
+            .await
+        {
             tracing::warn!("road config refused: {e}");
             continue;
         }

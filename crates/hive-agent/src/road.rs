@@ -16,7 +16,7 @@ use hive_et::config::{NodeOptions, SecureKey};
 use hive_et::status::{PathHints, net_status};
 use hive_et::supervisor::{Supervisor, SupervisorConfig};
 use hive_proto::heartbeat::{NetStatus, RoadMode, RoadStatus};
-use hive_proto::net::{NetKind, NetworkAssignment, RoadAuth};
+use hive_proto::net::{NetKind, NetworkAssignment};
 use zeroize::Zeroizing;
 
 use crate::config::{AgentConfig, NoTun};
@@ -39,10 +39,10 @@ enum Process {
 impl Process {
     const ALL: [Process; 3] = [Process::Own, Process::Lines, Process::Relay];
 
-    fn of(a: &NetworkAssignment) -> Self {
-        match (&a.kind, &a.auth) {
-            (NetKind::Relay, _) => Process::Relay,
-            (NetKind::CLine { .. }, RoadAuth::Secret { .. }) => Process::Lines,
+    fn of(a: &NetworkAssignment, own: &str) -> Self {
+        match &a.kind {
+            NetKind::Relay => Process::Relay,
+            NetKind::CLine { b, .. } if b.as_str() == own => Process::Lines,
             _ => Process::Own,
         }
     }
@@ -57,11 +57,33 @@ pub struct Road {
     hostname: RwLock<String>,
     /// One config change at a time (review F-29).
     apply_lock: tokio::sync::Mutex<()>,
-    /// Secure-mode key pairs for the networks we join with the secret (A, S, a B's private
-    /// lines) and for the standby relay. Fresh per process start, like EasyTier's own
+    /// Secure-mode key pairs for management nodes (A, S)
+    /// and for the standby relay. Fresh per process start, like EasyTier's own
     /// `--secure-mode`; nobody pins them yet.
     key: SecureKey,
     relay_key: SecureKey,
+}
+
+impl crate::agent::Agent {
+    /// Read and merge under the same lock as apply: adding/removing a line must not
+    /// restore a main assignment that was superseded by a concurrent desk push.
+    pub(crate) async fn apply_networks(
+        &self,
+        hostname: &str,
+        desk: Option<Vec<NetworkAssignment>>,
+    ) -> anyhow::Result<()> {
+        let _guard = self.road.apply_lock.lock().await;
+        let all = desk.unwrap_or_else(|| self.road.assignments());
+        #[cfg(feature = "manage")]
+        if self.identity().and_then(|id| id.role()) == Some(hive_proto::Role::B) {
+            let mut all = all;
+            let updates = crate::lines::merge(self, &mut all)?;
+            self.road.apply_locked(hostname, all).await?;
+            return crate::lines::save_updates(self, updates);
+        }
+        self.road.apply_locked(hostname, all).await?;
+        Ok(())
+    }
 }
 
 /// A random X25519 key pair in EasyTier's format (standard base64).
@@ -164,6 +186,10 @@ impl Road {
         self.sups.read().ok()?.get(&p).cloned()
     }
 
+    fn process_for(&self, a: &NetworkAssignment) -> Process {
+        Process::of(a, &self.hostname.read().unwrap())
+    }
+
     fn all_sups(&self) -> Vec<Supervisor> {
         self.sups
             .read()
@@ -182,9 +208,20 @@ impl Road {
         list: Vec<NetworkAssignment>,
     ) -> anyhow::Result<bool> {
         let _one_at_a_time = self.apply_lock.lock().await;
+        self.apply_locked(hostname, list).await
+    }
+
+    async fn apply_locked(
+        &self,
+        hostname: &str,
+        list: Vec<NetworkAssignment>,
+    ) -> anyhow::Result<bool> {
         let mut groups: HashMap<Process, Vec<NetworkAssignment>> = HashMap::new();
         for a in &list {
-            groups.entry(Process::of(a)).or_default().push(a.clone());
+            groups
+                .entry(Process::of(a, hostname))
+                .or_default()
+                .push(a.clone());
         }
         for (p, nets) in &groups {
             hive_et::config::render_all(nets, &self.config_for(*p, hostname).options)?;
@@ -252,7 +289,7 @@ impl Road {
         let deadline = tokio::time::Instant::now() + timeout;
         for a in self.assignments() {
             let sup = self
-                .sup(Process::of(&a))
+                .sup(self.process_for(&a))
                 .ok_or_else(|| anyhow::anyhow!("road not started"))?;
             anyhow::ensure!(!sup.state().stopped_on_purpose, "road stopped on purpose");
             let cli = sup.cli(&hive_et::config::instance_name_for(&a.id));
@@ -299,16 +336,6 @@ impl Road {
             .is_some_and(|s| s.state().stopped_on_purpose)
     }
 
-    /// CLI handle for one network (`main`, `cline:<c>`, `relay`).
-    pub fn cli(&self, assignment_id: &str) -> Option<hive_et::cli::EtCli> {
-        let a = self
-            .assignments()
-            .into_iter()
-            .find(|a| a.id == assignment_id)?;
-        self.sup(Process::of(&a))
-            .map(|s| s.cli(&hive_et::config::instance_name_for(assignment_id)))
-    }
-
     /// Road status for heartbeats. `vps_hostname` = the S device id (see
     /// [`crate::agent::Agent::vps_hostname`]).
     pub async fn status(&self, vps_hostname: Option<String>) -> RoadStatus {
@@ -323,7 +350,7 @@ impl Road {
         let mut nets = Vec::new();
         let mut version = None;
         for a in self.assignments() {
-            let process = Process::of(&a);
+            let process = self.process_for(&a);
             let Some(sup) = self.sup(process) else {
                 continue;
             };
@@ -420,23 +447,16 @@ mod tests {
             b: hive_proto::DeviceId::parse("b2-7f3a").unwrap(),
             c: hive_proto::DeviceId::parse("c7-ab12").unwrap(),
         };
-        let mut c_side = line.clone();
+        line.secure_mode = false;
         line.auth = RoadAuth::Secret {
             network_secret: "LineSecret1".into(),
         };
         let mut relay = main(1, "hv-main");
         relay.kind = NetKind::Relay;
-        assert_eq!(Process::of(&main(1, "hv-main")), Process::Own);
-        assert_eq!(
-            Process::of(&line),
-            Process::Lines,
-            "the B holds the line's secret"
-        );
-        c_side.auth = RoadAuth::Credential {
-            credential: "x".into(),
-        };
-        assert_eq!(Process::of(&c_side), Process::Own, "a C's only network");
-        assert_eq!(Process::of(&relay), Process::Relay);
+        assert_eq!(Process::of(&main(1, "hv-main"), "b2-7f3a"), Process::Own);
+        assert_eq!(Process::of(&line, "b2-7f3a"), Process::Lines);
+        assert_eq!(Process::of(&line, "c7-ab12"), Process::Own);
+        assert_eq!(Process::of(&relay, "s1-0001"), Process::Relay);
     }
 
     #[tokio::test]

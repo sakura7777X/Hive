@@ -6,6 +6,7 @@ use hive_crypto::issue::{IssuerKey, issue_badge};
 use hive_proto::Role;
 use hive_proto::badge::{BadgeBody, HolderKind, Issuer, default_validity_secs};
 use hive_proto::invite::{BADGE_CODE_PREFIX, BadgeCode};
+use hive_proto::net::{AssignmentPhase, NetKind, NetworkAssignment, RelayData, RoadAuth};
 use hive_proto::release::{Artifact, Package, ReleaseManifest};
 use hive_proto::signed::encode_code;
 use hyper_util::rt::TokioIo;
@@ -154,6 +155,74 @@ fn manager_with_root(agent: &Agent, root: &RootKey) -> Identity {
     b
 }
 
+pub(crate) fn main_road(revision: u64) -> NetworkAssignment {
+    NetworkAssignment {
+        id: "main".into(),
+        kind: NetKind::Main,
+        network_name: hive_crypto::rand::network_name(),
+        auth: RoadAuth::Secret {
+            network_secret: hive_crypto::rand::random_base62(32),
+        },
+        ipv4: "10.88.0.5/24".into(),
+        peers: vec![],
+        listeners: vec![],
+        relay_data: RelayData::Normal,
+        private_mode: true,
+        secure_mode: false,
+        relay_network_whitelist: None,
+        revision,
+        phase: AssignmentPhase::Active,
+        generation: revision,
+    }
+}
+
+#[cfg(feature = "manage")]
+#[tokio::test]
+async fn private_invites_share_only_their_own_line_secret_and_follow_main_peers() {
+    use crate::lines;
+    use hive_proto::invite::{C_INVITE_CODE_PREFIX, CInviteCode};
+    use hive_proto::net::BootstrapPeer;
+    use hive_proto::signed::decode_code;
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let b = empty(dir.path());
+    let id = manager(&b);
+    let host = id.device_id.as_str();
+    let mut main = main_road(1);
+    b.apply_networks(host, Some(vec![main.clone()]))
+        .await
+        .unwrap();
+    let mut invites = vec![];
+    for name in ["first", "second"] {
+        let code = lines::add(&b, name).await.unwrap();
+        let invite: CInviteCode = decode_code(C_INVITE_CODE_PREFIX, &code).unwrap();
+        assert!(matches!(invite.line.auth, RoadAuth::Secret { .. }));
+        assert!(!invite.line.secure_mode && invite.line.auth != main.auth);
+        invites.push(invite.line);
+    }
+    assert!(invites[0].auth != invites[1].auth);
+    main.peers.push(BootstrapPeer {
+        uri: "tcp://relay.invalid:11010".into(),
+        public_key: None,
+    });
+    for _ in 0..2 {
+        b.apply_networks(host, Some(vec![main.clone()]))
+            .await
+            .unwrap();
+    }
+    let lines = lines::list(&b);
+    assert_eq!(lines.len(), 2);
+    for (line, invite) in lines.iter().zip(invites) {
+        let a = &line.assignment;
+        assert!(!a.secure_mode && a.auth == invite.auth);
+        assert_eq!(a.revision, invite.revision + 1);
+        assert_eq!(a.peers, main.peers);
+        assert_ne!(a.ipv4, invite.ipv4);
+        assert!(b.road.assignments().contains(a));
+    }
+    b.road.stop().await;
+}
+
 #[cfg(feature = "manage")]
 #[tokio::test]
 async fn c_only_canary_survives_manager_restart_and_schedules_only_c() {
@@ -177,15 +246,15 @@ async fn c_only_canary_survives_manager_restart_and_schedules_only_c() {
     let child = c.identity().unwrap();
     let assignment = serde_json::json!({
         "id":"cline:child","kind":{"kind":"c_line","b":"manager","c":"child"},
-        "network_name":"test","auth":{"kind":"credential","credential":""},
+        "network_name":"test","auth":{"kind":"secret","network_secret":"dummy"},
         "ipv4":"10.89.1.1/29","peers":[],"relay_data":"normal","private_mode":true,
-        "secure_mode":true,"revision":1,"phase":{"phase":"active"}
+        "secure_mode":false,"revision":1,"phase":{"phase":"active"}
     });
     b.store
         .with(|db| {
             db.execute(
-                "INSERT INTO clines (c, name, assignment, b_ip, c_ip, slot, credential_id, invite_id, c_chain, state, created_at)
-                 VALUES ('child','child',?1,'10.89.1.1','10.89.1.2',1,'','',?2,'active',0)",
+                "INSERT INTO clines (c, name, assignment, b_ip, c_ip, slot, invite_id, c_chain, state, created_at)
+                 VALUES ('child','child',?1,'10.89.1.1','10.89.1.2',1,'',?2,'active',0)",
                 [
                     assignment.to_string(),
                     serde_json::to_string(&child.chain).unwrap(),
@@ -248,7 +317,11 @@ async fn c_only_canary_survives_manager_restart_and_schedules_only_c() {
     .await;
     assert!(resp.status().is_success());
     let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
-    cside::apply(&c, serde_json::from_slice(&body).unwrap());
+    let response: cside::LineSyncResponse = serde_json::from_slice(&body).unwrap();
+    let road = response.road.as_ref().unwrap();
+    assert_eq!(road.ipv4, "10.89.1.2/29");
+    assert!(!road.secure_mode && matches!(road.auth, RoadAuth::Secret { .. }));
+    cside::apply(&c, response);
     assert_eq!(update::available(&c).unwrap().version, "9.0.0");
     assert!(futures::poll!(Box::pin(c.update_ready.notified())).is_ready());
     assert!(futures::poll!(Box::pin(b.update_ready.notified())).is_pending());
