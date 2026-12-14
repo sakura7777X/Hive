@@ -58,6 +58,17 @@ try {
   Expand-Archive -Path (Join-Path $tmp $etZip) -DestinationPath (Join-Path $tmp "et") -Force
 
   Write-Host "Installing into $prefix ..."
+  # Installing again (an upgrade or repair by hand): a running agent and its EasyTier keep
+  # their program files locked, so stop them before copying.
+  $existing = Get-Service -Name "HiveAgent" -ErrorAction SilentlyContinue
+  if ($existing -and $existing.Status -ne "Stopped") {
+    Write-Host "Stopping the running Hive agent ..."
+    Stop-Service -Name "HiveAgent" -Force
+    $existing.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
+  }
+  Get-Process -Name "easytier-core", "easytier-cli" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } |
+    Stop-Process -Force
   New-Item -ItemType Directory -Force (Join-Path $prefix "easytier") | Out-Null
   Copy-Item (Join-Path $tmp $agent) (Join-Path $prefix "hive-agent.exe") -Force
   Copy-Item (Join-Path $tmp "hive-$target.exe") (Join-Path $prefix "hive.exe") -Force

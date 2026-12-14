@@ -114,7 +114,10 @@ pub fn install(exe: &Path, config: &Path) -> anyhow::Result<()> {
     );
     std::fs::write("/etc/systemd/system/hive-agent.service", unit)?;
     run("systemctl", &["daemon-reload"])?;
-    run("systemctl", &["enable", "--now", "hive-agent"])?;
+    run("systemctl", &["enable", "hive-agent"])?;
+    // `restart`, not `enable --now`: re-running the installer over a running agent must
+    // start the program it just copied (on the real servers the old one kept running).
+    run("systemctl", &["restart", "hive-agent"])?;
     Ok(())
 }
 
@@ -141,6 +144,8 @@ pub fn install(exe: &Path, config: &Path) -> anyhow::Result<()> {
         config.display()
     );
     let path = "/Library/LaunchDaemons/com.hive.agent.plist";
+    // Installing again (an upgrade by hand): stop the running copy first.
+    let _ = run("launchctl", &["unload", path]);
     std::fs::write(path, plist)?;
     run("launchctl", &["load", "-w", path])
 }
@@ -160,6 +165,7 @@ pub fn install(exe: &Path, config: &Path) -> anyhow::Result<()> {
         ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceType,
     };
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    use windows_service::service::ServiceState;
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -180,8 +186,28 @@ pub fn install(exe: &Path, config: &Path) -> anyhow::Result<()> {
         account_name: None, // LocalSystem
         account_password: None,
     };
-    let service =
-        manager.create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
+    // Installing again (an upgrade or repair by hand) updates the existing service instead
+    // of failing on "already exists"; install.ps1 has stopped it before copying files.
+    let access = ServiceAccess::CHANGE_CONFIG
+        | ServiceAccess::START
+        | ServiceAccess::STOP
+        | ServiceAccess::QUERY_STATUS;
+    let service = match manager.open_service(SERVICE_NAME, access) {
+        Ok(existing) => {
+            if existing.query_status()?.current_state != ServiceState::Stopped {
+                let _ = existing.stop();
+                for _ in 0..50 {
+                    if existing.query_status()?.current_state == ServiceState::Stopped {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+            existing.change_config(&info)?;
+            existing
+        }
+        Err(_) => manager.create_service(&info, access)?,
+    };
     service.set_description(
         "Hive: keeps this computer connected to your private network and serves allowed requests.",
     )?;
