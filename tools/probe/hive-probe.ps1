@@ -326,6 +326,103 @@ function Test-TcpPort {
 Say 'tcp_11010' ("{0}   ({1})" -f (Test-TcpPort -TargetHost $RelayHost -Port 11010 -TimeoutMs ($TimeoutSec * 1000)), $RelayHost)
 Say 'tcp_443' ("{0}   (github.com)" -f (Test-TcpPort -TargetHost 'github.com' -Port 443 -TimeoutMs ($TimeoutSec * 1000)))
 
+# UDP 与 NAT 类型（纯 .NET STUN，同一本地端口问两台 STUN 服务器）
+$stunTimeoutMs = [math]::Min([math]::Max($TimeoutSec, 1), 3) * 1000
+$stunServers = @(
+    @{ Host = 'stun.l.google.com'; Port = 19302 },
+    @{ Host = 'stun.cloudflare.com'; Port = 3478 }
+)
+$stunSeen = @()
+$udp = $null
+$rng = $null
+try {
+    $udp = New-Object System.Net.Sockets.UdpClient(0, [System.Net.Sockets.AddressFamily]::InterNetwork)
+    try { [void]$udp.Client.IOControl(-1744830452, [byte[]]@(0), $null) } catch {}
+    $udp.Client.SendTimeout = $stunTimeoutMs
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+
+    foreach ($srv in $stunServers) {
+        try {
+            $dnsTask = [System.Net.Dns]::GetHostAddressesAsync($srv.Host)
+            if (-not $dnsTask.Wait($stunTimeoutMs)) { continue }
+            $ipv4 = $dnsTask.Result | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork } | Select-Object -First 1
+            if (-not $ipv4) { continue }
+
+            $tx = New-Object byte[] 12
+            $rng.GetBytes($tx)
+            $req = [byte[]]@(0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42) + $tx
+            $ep = New-Object System.Net.IPEndPoint($ipv4, $srv.Port)
+            [void]$udp.Send($req, $req.Length, $ep)
+
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($sw.ElapsedMilliseconds -lt $stunTimeoutMs) {
+                $remain = [int]($stunTimeoutMs - $sw.ElapsedMilliseconds)
+                if ($remain -le 0) { break }
+                $udp.Client.ReceiveTimeout = $remain
+                $remote = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+                $data = $udp.Receive([ref]$remote)
+                if ($data.Length -lt 20) { continue }
+                if ($data[0] -ne 0x01 -or $data[1] -ne 0x01) { continue }
+                if ($data[4] -ne 0x21 -or $data[5] -ne 0x12 -or $data[6] -ne 0xA4 -or $data[7] -ne 0x42) { continue }
+                $txMatch = $true
+                for ($k = 0; $k -lt 12; $k++) {
+                    if ($data[8 + $k] -ne $tx[$k]) { $txMatch = $false; break }
+                }
+                if (-not $txMatch) { continue }
+
+                $mapped = $null
+                $i = 20
+                while ($i + 4 -le $data.Length) {
+                    $attrType = ([int]$data[$i] -shl 8) -bor [int]$data[$i + 1]
+                    $attrLen = ([int]$data[$i + 2] -shl 8) -bor [int]$data[$i + 3]
+                    if (($attrType -eq 0x0020 -or $attrType -eq 0x0001) -and $attrLen -ge 8 -and ($i + 4 + $attrLen -le $data.Length)) {
+                        if ($data[$i + 5] -eq 0x01) {
+                            $p = ([int]$data[$i + 6] -shl 8) -bor [int]$data[$i + 7]
+                            $b0 = $data[$i + 8]; $b1 = $data[$i + 9]; $b2 = $data[$i + 10]; $b3 = $data[$i + 11]
+                            if ($attrType -eq 0x0020) {
+                                $p = $p -bxor 0x2112
+                                $b0 = $b0 -bxor 0x21; $b1 = $b1 -bxor 0x12; $b2 = $b2 -bxor 0xA4; $b3 = $b3 -bxor 0x42
+                            }
+                            $mapped = [pscustomobject]@{
+                                Host = $srv.Host
+                                Ip   = "$b0.$b1.$b2.$b3"
+                                Port = $p
+                            }
+                            break
+                        }
+                    }
+                    $pad = (4 - ($attrLen % 4)) % 4
+                    $i += 4 + $attrLen + $pad
+                }
+                if ($mapped) {
+                    $stunSeen += $mapped
+                    break
+                }
+            }
+        } catch {}
+    }
+} catch {} finally {
+    if ($rng) { try { $rng.Dispose() } catch {} }
+    if ($udp) { try { $udp.Close() } catch {} }
+}
+
+if ($stunSeen.Count -eq 0) {
+    Say 'udp_stun' 'FAIL   (UDP 可能被封，只能走 TCP/WSS)'
+} else {
+    foreach ($item in $stunSeen) {
+        Say 'udp_stun' ("{0} sees {1}:{2}" -f $item.Host, $item.Ip, $item.Port)
+    }
+    if ($stunSeen.Count -ge 2) {
+        if ($stunSeen[0].Ip -eq $stunSeen[1].Ip -and $stunSeen[0].Port -eq $stunSeen[1].Port) {
+            Say 'nat' 'cone   (端口一致，容易 P2P 直连)'
+        } else {
+            Say 'nat' 'symmetric   (端口不同，直连难，多半要走中继)'
+        }
+    } else {
+        Say 'nat' 'unknown   (仅收到 1 台 STUN 回复，无法判断 NAT 类型)'
+    }
+}
+
 # Windows 安全状态（后续提交完善）
 $ErrorActionPreference = 'SilentlyContinue'
 Say 'defender_realtime' "$((Get-MpComputerStatus).RealTimeProtectionEnabled)"
