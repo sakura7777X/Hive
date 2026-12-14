@@ -47,6 +47,7 @@ Errors: HTTP status + `{"code": ErrorCode, "message": "..."}` (`hive_proto::enve
 | GET | `/devices/{id}` | `DeviceDetail` |
 | GET | `/devices/{id}/metrics?range=24h\|30d` | `MetricsPoint[]` |
 | GET | `/inbox` | `InboxItem[]` (requests to me; for X viewers also copies of everyone's) |
+| GET | `/holds` | `HeldItem[]`: operations the desk held back for the owner (decision 1). X viewers only (others: 403); oldest first |
 | GET | `/activity?device=&kind=&before=&limit=` | `ActivityPage` |
 | GET | `/events` | Server-Sent Events, each `data:` is a `UiEvent` JSON |
 
@@ -85,6 +86,7 @@ device relays are sealed end-to-end).
 | PUT | `/devices/{id}/files/content?folder=&c=&path=` | bytes → `PutResult` |
 | DELETE | `/devices/{id}/files/content?folder=&c=&path=` | → 204 |
 | POST | `/inbox/{id}/decide` | `{"approve": bool, "scopes": [...], "ttl_secs": n, "note": ""}` → `DeskReply` |
+| POST | `/holds/{id}` | `{"release": bool}` → the desk's result; the agent signs `held.release` (this device must be X); 409 with the desk's message when refused |
 | GET | `/grants` | → `GrantList` (this device's grants) |
 | POST | `/grants` | `GrantsCreateParams` → `GrantView` |
 | DELETE | `/grants/{id}` (`all` = 全部收回) | → 204 |

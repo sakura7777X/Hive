@@ -206,6 +206,42 @@ pub struct SessionInfo {
     pub chain: Option<crate::badge::BadgeChain>,
 }
 
+// ---------------------------------------------------------------- held operations
+
+/// What kind of operation the desk held back for the owner (decision 1: high-risk
+/// operations beyond the hourly limits wait for the owner).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldKind {
+    /// A revocation from A beyond `limits::A_REVOCATIONS_PER_HOUR`.
+    Revocation,
+    /// A `road.rekey` letter beyond `limits::REKEY_PER_HOUR`.
+    Rekey,
+}
+
+/// One held operation, `GET /ui/v1/holds` (the owner, role X, only). Released or dropped
+/// with the X-signed `held.release` letter (`HeldReleaseParams`). Never carries secrets,
+/// network names or the signed documents themselves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldItem {
+    /// The `held_id` for `held.release`.
+    pub id: u64,
+    pub kind: HeldKind,
+    /// Who asked for it (the revocation's issuer / the letter's sender).
+    pub requested_by: Option<DeviceId>,
+    /// The device it is about (the device to revoke); `None` for a rekey.
+    pub target: Option<DeviceId>,
+    /// A revocation's reason, as its issuer wrote it.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// A rekey that also switches the admission.
+    #[serde(default)]
+    pub admission: Option<crate::net::RoadAdmission>,
+    /// When it was held; `None` for holds older than this field.
+    #[serde(default)]
+    pub held_at: Option<UnixTime>,
+}
+
 // ---------------------------------------------------------------- live events (SSE)
 
 /// `GET /ui/v1/events` (Server-Sent Events, `data:` lines carry these as JSON).
