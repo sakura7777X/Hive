@@ -116,11 +116,13 @@ export function FileBrowser({ device, folder, nameOf, title }: { device: Pick<De
               <li key={e.path} className="group flex items-center gap-3 px-5 py-2.5 hover:bg-surface-3/40">
                 {e.is_dir ? <Folder className="size-4 shrink-0 text-accent-text" /> : <File className="size-4 shrink-0 text-fg-4" />}
                 {e.is_dir ? (
-                  <button className="min-w-0 flex-1 truncate text-left text-[13px] text-fg-1 hover:text-accent-text" onClick={() => setDir(e.path)}>
-                    {name}
+                  <button className="flex min-w-0 flex-1 text-left text-[13px] text-fg-1 hover:text-accent-text" onClick={() => setDir(e.path)} title={e.path}>
+                    <MiddleTruncate text={name} />
                   </button>
                 ) : (
-                  <span className="min-w-0 flex-1 truncate text-[13px] text-fg-1" title={e.path}>{name}</span>
+                  <span className="flex min-w-0 flex-1 text-[13px] text-fg-1" title={e.path}>
+                    <MiddleTruncate text={name} />
+                  </span>
                 )}
                 <span className="hidden w-20 shrink-0 truncate text-[11px] text-fg-3 @lg:block">{owner(e)}</span>
                 <span className="tnum hidden w-20 shrink-0 text-right text-[11px] text-fg-3 @sm:block">{e.is_dir ? "" : formatBytes(e.size)}</span>
@@ -149,5 +151,21 @@ export function FileBrowser({ device, folder, nameOf, title }: { device: Pick<De
         </ul>
       )}
     </Card>
+  );
+}
+
+/**
+ * File names differ at the end (version, extension): shorten the middle instead,
+ * "Q3 Board Deck — FINAL…by legal].pdf".
+ */
+function MiddleTruncate({ text }: { text: string }) {
+  const chars = [...text];
+  if (chars.length <= 24) return <span className="truncate">{text}</span>;
+  const tail = chars.slice(-14).join("");
+  return (
+    <>
+      <span className="min-w-0 truncate">{chars.slice(0, -14).join("")}</span>
+      <span className="shrink-0 whitespace-pre">{tail}</span>
+    </>
   );
 }

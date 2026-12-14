@@ -22,14 +22,17 @@ function NameEditor({ device }: { device: DeviceView }) {
   });
   if (!editing) {
     return (
-      <div className="min-w-0">
-        <div className="flex items-center gap-2">
-          <h1 className="truncate text-[22px] font-semibold tracking-[-0.01em]">{device.meta.name || device.device_id}</h1>
-          <Button variant="ghost" size="icon-sm" aria-label="修改名称和备注" onClick={() => setEditing(true)}>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-start gap-2">
+          {/* The detail page is where the whole name is shown: wrap (two lines at most). */}
+          <h1 className="line-clamp-2 text-[22px] leading-tight font-semibold tracking-[-0.01em] wrap-anywhere" title={device.meta.name || device.device_id}>
+            {device.meta.name || device.device_id}
+          </h1>
+          <Button variant="ghost" size="icon-sm" className="shrink-0" aria-label="修改名称和备注" onClick={() => setEditing(true)}>
             <Pencil />
           </Button>
         </div>
-        <p className="truncate text-[13px] text-fg-3">{device.meta.note || "没有备注"}</p>
+        <p className="mt-0.5 line-clamp-2 text-[13px] text-fg-3 wrap-anywhere" title={device.meta.note || undefined}>{device.meta.note || "没有备注"}</p>
       </div>
     );
   }
@@ -59,7 +62,7 @@ function Fact({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div className="min-w-0">
       <dt className="text-[11px] text-fg-4">{label}</dt>
-      <dd className="tnum mt-0.5 truncate text-[13px] text-fg-1">{value}</dd>
+      <dd className="tnum mt-0.5 truncate text-[13px] text-fg-1" title={typeof value === "string" ? value : undefined}>{value}</dd>
     </div>
   );
 }
@@ -189,8 +192,10 @@ export function DevicePage({ id }: { id: string }) {
         <ArrowLeft className="size-4" />看板
       </Link>
       <div className="mb-6 flex flex-wrap items-center gap-4">
-        <DeviceAvatar device={d} size={52} className="rounded-[14px] text-base" />
-        <NameEditor device={d} />
+        <div className="flex min-w-[min(100%,16rem)] flex-1 items-center gap-4">
+          <DeviceAvatar device={d} size={52} className="rounded-[14px] text-base" />
+          <NameEditor device={d} />
+        </div>
         <div className="ml-auto flex items-center gap-3">
           <PathChip path={d.light === "red" || d.light === "gray" ? null : d.path} />
           <StatusLabel light={d.light} reason={d.light_reason} />

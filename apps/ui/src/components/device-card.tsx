@@ -60,18 +60,19 @@ export function DeviceCard({ device, onOpen, nameOf, index = 0 }: { device: Devi
         <DeviceAvatar device={device} size={38} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
-            <h3 className="truncate text-[14px] font-semibold text-fg-1">{device.meta.name || device.device_id}</h3>
+            <h3 className="truncate text-[14px] font-semibold text-fg-1" title={device.meta.name || device.device_id}>{device.meta.name || device.device_id}</h3>
             <Icon className="size-3.5 shrink-0 text-fg-4" aria-hidden />
           </div>
-          <p className="truncate text-xs text-fg-3">{device.meta.note || device.hostname || device.device_id}</p>
+          <p className="truncate text-xs text-fg-3" title={device.meta.note || device.hostname || device.device_id}>{device.meta.note || device.hostname || device.device_id}</p>
         </div>
-        <StatusLabel light={device.light} reason={device.light === "green" ? null : device.light_reason} />
+        {/* A long system status gives way to the name, not the other way round. */}
+        <StatusLabel className="mt-0.5 max-w-[45%]" light={device.light} reason={device.light === "green" ? null : device.light_reason} />
       </header>
 
       <div className="grid grid-cols-3 gap-3">
         <MetricBar label="CPU" value={m ? m.cpu_pct : null} />
-        <MetricBar label="内存" value={m ? pct(m.mem_used, m.mem_total) : null} />
-        <MetricBar label="磁盘" value={m ? pct(m.disk_used, m.disk_total) : null} />
+        <MetricBar label="内存" value={m?.mem_total ? pct(m.mem_used, m.mem_total) : null} />
+        <MetricBar label="磁盘" value={m?.disk_total ? pct(m.disk_used, m.disk_total) : null} />
       </div>
 
       <footer className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-fg-3">

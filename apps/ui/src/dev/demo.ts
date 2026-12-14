@@ -107,6 +107,88 @@ function makeDevices(): DeviceView[] {
   }).map((d) => (d.device_id === "d-depot-01" ? { ...d, light: "yellow", light_reason: "磁盘超过 90%" } : d));
 }
 
+/** Which sample data the demo shows (`?demo=worst|empty|one` in development). */
+export type DemoData = "demo" | "worst" | "empty" | "one";
+
+const LONG_ID = "b-research-singapore-standby-node-002-a7"; // the 40-character maximum
+
+/**
+ * The realistic worst case for every value a device card, the device header and the file
+ * list render (break-ui): the longest names people actually type, a name starting with an
+ * emoji, a one-letter name, no name at all, a long system status, a long relay name, an
+ * unknown memory size, numbers at their extremes, a broken avatar, a device never seen.
+ */
+function makeWorstDevices(): DeviceView[] {
+  const base = makeDevices();
+  const t = now();
+  const at = (i: number, patch: Partial<DeviceView>, meta: Partial<DeviceView["meta"]> = {}): DeviceView => ({
+    ...base[i],
+    ...patch,
+    meta: { ...base[i].meta, ...meta },
+  });
+  return [
+    at(0, { hostname: "ip-172-31-45-12.ap-southeast-1.compute.internal" }, {
+      name: "研究部门第二小组的海外数据抓取与清洗专用云电脑（新加坡二号机，按需在线）",
+      note: "",
+    }),
+    at(1, {}, { name: "🦊 狐狸的实验机", note: "👩🏽‍💻 Priya 的测试环境，周末自动关机，别在上面放重要文件" }),
+    at(
+      2,
+      {
+        light: "yellow",
+        light_reason: "只能走中继，磁盘超过 90%，版本落后（0.1.0 → 0.3.2）",
+        path: { kind: "public_relay", node: "WIN-JN6PUF54PQR_server" },
+      },
+      { name: "Konstantin's Build Server (Frankfurt, staging) — do not reboot" },
+    ),
+    at(3, { hostname: null, path: { kind: "member", via: LONG_ID } }, { name: "J", note: "" }),
+    at(
+      4,
+      { device_id: LONG_ID, light: "red", light_reason: "超过 3 分钟没有心跳", last_seen: null, metrics: null, path: null },
+      { name: "", note: "", avatar: "data:image/png;base64,AAAA" },
+    ),
+    at(5, {
+      metrics: {
+        ...base[5].metrics!,
+        cpu_pct: 100,
+        mem_used: 0,
+        mem_total: 0,
+        disk_used: 1999 * GB,
+        disk_total: 2000 * GB,
+        net_rx_bps: 1_200_000_000,
+        net_tx_bps: 987_654_321,
+        uptime_secs: 86400 * 1234 + 3600 * 23,
+      },
+      online_since: t - 86400 * 1234,
+    }),
+    ...base.slice(6),
+  ];
+}
+
+function makeData(data: DemoData): DeviceView[] {
+  switch (data) {
+    case "worst":
+      return makeWorstDevices();
+    case "empty":
+      return [];
+    case "one":
+      return makeDevices().slice(0, 1);
+    default:
+      return makeDevices();
+  }
+}
+
+function worstFiles(): FileListing["entries"] {
+  return [
+    { path: "研究资料/2026 年第四季度/海外市场/竞品分析与用户访谈原始记录（已脱敏）", is_dir: true, size: 0, modified: now() - 3600, sha256: null, owner: { kind: "local" }, mine: false, expires_at: null },
+    { path: "Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf", is_dir: false, size: 18_874_368, modified: now() - 300, sha256: null, owner: { kind: "device", id: LONG_ID }, mine: false, expires_at: null },
+    { path: "IMG_20250914_183022_HDR_portrait_edited_edited.HEIC", is_dir: false, size: 4_300_000, modified: now() - 7200, sha256: null, owner: { kind: "device", id: "x-laptop-1a2b" }, mine: true, expires_at: now() + 3600 },
+    { path: "🦊 狐狸的笔记.md", is_dir: false, size: 0, modified: now() - 86400 * 400, sha256: null, owner: { kind: "device", id: "x-laptop-1a2b" }, mine: true, expires_at: null },
+    { path: "backup-2026-12-01.tar.zst", is_dir: false, size: 1_300_000_000_000, modified: now() - 5, sha256: null, owner: { kind: "local" }, mine: false, expires_at: null },
+    { path: "a", is_dir: false, size: 1, modified: now(), sha256: null, owner: { kind: "device", id: "b-coder-04" }, mine: false, expires_at: null },
+  ];
+}
+
 function history(seed: number): MetricsPoint[] {
   const r = rand(seed);
   const t = now();
@@ -131,7 +213,11 @@ const ACTIVITY: Omit<AuditEvent, "seq" | "prev_hash" | "hash">[] = [
 
 export class DemoBackend implements Backend {
   readonly kind = "agent" as const;
-  private devs = makeDevices();
+  private devs: DeviceView[];
+
+  constructor(private data: DemoData = "demo") {
+    this.devs = makeData(data);
+  }
   private inboxItems: InboxItem[] = [
     {
       id: "rq1",
@@ -219,7 +305,7 @@ export class DemoBackend implements Backend {
     this.delay<FileListing>({
       device,
       quota: folder.kind === "depot" ? { used: 3.2 * GB, limit: 50 * GB } : { used: 0.4 * GB, limit: 10 * GB },
-      entries: [
+      entries: this.data === "worst" ? worstFiles() : this.data === "empty" ? [] : [
         { path: "reports", is_dir: true, size: 0, modified: now() - 3600, sha256: null, owner: { kind: "local" }, mine: false, expires_at: null },
         { path: "weekly-report.md", is_dir: false, size: 48_211, modified: now() - 300, sha256: null, owner: { kind: "device", id: "b-writer-03" }, mine: false, expires_at: folder.kind === "depot" ? now() + 86400 * 29 : null },
         { path: "dataset-2026-12.parquet", is_dir: false, size: 812_000_000, modified: now() - 7200, sha256: null, owner: { kind: "device", id: "x-laptop-1a2b" }, mine: true, expires_at: folder.kind === "depot" ? now() + 86400 * 12 : null },

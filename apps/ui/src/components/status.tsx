@@ -1,5 +1,6 @@
 /** Small status pieces: traffic lights, metric bars, path chips, device avatars. */
 import { Cloud, HardDrive, Laptop, type LucideIcon, Monitor, Server, Smartphone } from "lucide-react";
+import { useState } from "react";
 import type { DeviceKind, DeviceView, Light, PathKind, Platform } from "../api/types";
 import { cn, hueOf, initials } from "../lib/utils";
 
@@ -33,11 +34,12 @@ export function StatusDot({ light, className }: { light: Light; className?: stri
   );
 }
 
-export function StatusLabel({ light, reason }: { light: Light; reason?: string | null }) {
+export function StatusLabel({ light, reason, className }: { light: Light; reason?: string | null; className?: string }) {
+  const text = reason || LIGHT_TEXT[light];
   return (
-    <span className="inline-flex items-center gap-1.5 text-xs text-fg-2">
+    <span className={cn("inline-flex min-w-0 items-center gap-1.5 text-xs text-fg-2", className)} title={text}>
       <StatusDot light={light} />
-      <span className={cn(light === "red" && "text-bad", light === "yellow" && "text-warn")}>{reason || LIGHT_TEXT[light]}</span>
+      <span className={cn("truncate", light === "red" && "text-bad", light === "yellow" && "text-warn")}>{text}</span>
     </span>
   );
 }
@@ -79,7 +81,12 @@ export function PathChip({ path, nameOf }: { path: PathKind | null | undefined; 
   const kind = path?.kind ?? "unknown";
   const tone =
     kind === "direct" ? "text-ok bg-ok/10" : kind === "member" ? "text-accent-text bg-accent-soft" : kind === "unreachable" ? "text-bad bg-bad/10" : kind === "unknown" ? "text-fg-3 bg-surface-3" : "text-warn bg-warn/10";
-  return <span className={cn("inline-flex h-5 items-center rounded-full px-2 text-[11px] font-medium", tone)}>{pathText(path, nameOf)}</span>;
+  const text = pathText(path, nameOf);
+  return (
+    <span className={cn("inline-flex h-5 max-w-full items-center rounded-full px-2 text-[11px] font-medium", tone)} title={text}>
+      <span className="truncate">{text}</span>
+    </span>
+  );
 }
 
 const KIND_ICON: Record<DeviceKind, LucideIcon> = {
@@ -98,8 +105,11 @@ export function kindIcon(kind: DeviceKind, platform?: Platform): LucideIcon {
 /** Avatar: the uploaded image, or initials on a soft deterministic tint. */
 export function DeviceAvatar({ device, size = 36, className }: { device: Pick<DeviceView, "device_id" | "meta" | "kind" | "platform">; size?: number; className?: string }) {
   const name = device.meta.name || device.device_id;
-  if (device.meta.avatar) {
-    return <img src={device.meta.avatar} alt="" width={size} height={size} className={cn("shrink-0 rounded-[10px] object-cover hairline", className)} style={{ width: size, height: size }} />;
+  // A picture that cannot be shown falls back to initials, never a broken-image icon.
+  const [broken, setBroken] = useState<string | null>(null);
+  if (device.meta.avatar && broken !== device.meta.avatar) {
+    const src = device.meta.avatar;
+    return <img src={src} alt="" width={size} height={size} onError={() => setBroken(src)} className={cn("shrink-0 rounded-[10px] object-cover hairline", className)} style={{ width: size, height: size }} />;
   }
   const hue = hueOf(device.device_id);
   return (

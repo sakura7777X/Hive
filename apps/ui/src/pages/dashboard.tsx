@@ -45,10 +45,14 @@ export function DashboardPage() {
 
   const stats = useMemo(() => {
     const on = (devices ?? []).filter((d) => d.light === "green" || d.light === "yellow");
-    const avg = (f: (d: DeviceView) => number) => (on.length ? on.reduce((s, d) => s + f(d), 0) / on.length : 0);
+    // Average over the devices that report the value; nothing to average is "—", not 0 %.
+    const avg = (f: (d: DeviceView) => number | null) => {
+      const xs = on.map(f).filter((x): x is number => x != null);
+      return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
+    };
     return {
-      cpu: avg((d) => d.metrics?.cpu_pct ?? 0),
-      mem: avg((d) => (d.metrics ? pct(d.metrics.mem_used, d.metrics.mem_total) : 0)),
+      cpu: avg((d) => d.metrics?.cpu_pct ?? null),
+      mem: avg((d) => (d.metrics?.mem_total ? pct(d.metrics.mem_used, d.metrics.mem_total) : null)),
       direct: on.filter((d) => d.path?.kind === "direct" || d.path?.kind === "member").length,
       on: on.length,
     };
@@ -78,8 +82,8 @@ export function DashboardPage() {
 
       <div className="mb-6 grid grid-cols-2 gap-3 md:grid-cols-4">
         <Stat label="在线设备" value={summary ? `${summary.online} / ${summary.total}` : "—"} />
-        <Stat label="平均 CPU" value={`${Math.round(stats.cpu)}%`} hint="在线设备的平均值" />
-        <Stat label="平均内存" value={`${Math.round(stats.mem)}%`} />
+        <Stat label="平均 CPU" value={stats.cpu == null ? "—" : `${Math.round(stats.cpu)}%`} hint="在线设备的平均值" />
+        <Stat label="平均内存" value={stats.mem == null ? "—" : `${Math.round(stats.mem)}%`} />
         <Stat label="不经兜底的连接" value={`${stats.direct} / ${stats.on}`} hint="直连或经成员中转" />
       </div>
 

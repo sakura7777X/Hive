@@ -91,12 +91,15 @@ export function parseDuration(s: string): number | null {
 }
 
 export function initials(name: string): string {
-  const t = name.trim();
-  if (!t) return "?";
-  // CJK: first character; Latin: first letters of up to two words
-  if (/[㐀-鿿]/.test(t[0])) return t[0];
-  const parts = t.split(/[\s\-_.]+/).filter(Boolean);
-  return (parts[0][0] + (parts[1]?.[0] ?? "")).toUpperCase();
+  // Whole characters (an emoji is one even when JavaScript sees two or more units), and
+  // only letters: "🦊 狐狸的实验机" → "狐", "Konstantin's Build Server" → "KB".
+  const seg = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  const letters = (word: string) => [...seg.segment(word)].map((g) => g.segment).filter((g) => /\p{L}/u.test(g));
+  const words = name.trim().split(/[\s\-_.]+/).map(letters).filter((w) => w.length > 0);
+  if (words.length === 0) return "?";
+  // Chinese, Japanese, Korean: one character says enough.
+  if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(words[0][0])) return words[0][0];
+  return (words[0][0] + (words[1]?.[0] ?? "")).toUpperCase();
 }
 
 /** Deterministic hue for avatars without images. */
