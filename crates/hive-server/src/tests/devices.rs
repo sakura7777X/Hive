@@ -139,6 +139,19 @@ async fn first_hello_registers_root_appointed_admin() {
     assert_eq!(directory[0].enc_pubkey, a.b.enc_pubkey);
 }
 
+async fn set_invite_expiry(app: &App, id: &hive_proto::ids::Nonce, at: i64) {
+    let id = id.as_str().to_owned();
+    app.tx(move |ctx| {
+        ctx.db.execute(
+            "UPDATE records SET doc=json_set(doc,'$.expires',?1) WHERE bucket='invite' AND id=?2",
+            rusqlite::params![at, id],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn enrollment_reconnect_and_proof() {
     let l = Lab::new().await;
@@ -199,6 +212,12 @@ async fn enrollment_reconnect_and_proof() {
         |f| matches!(f,S::EnrollPending{devices,..} if devices[0].request.device_id==*b.id()),
     )
     .await;
+    // Nobody approved it before the invite ran out: the device is told, and stops waiting.
+    let poll = format!("/api/v1/enroll/{id}?proof={proof}");
+    set_invite_expiry(&l.app, &id, now() - 60).await;
+    let state: EnrollState = body(l.request(&poll, None, "").await).await;
+    assert!(matches!(state, EnrollState::Expired));
+    set_invite_expiry(&l.app, &id, now() + 3600).await;
     let mut forged = b.chain.clone();
     forged.0[0] = b.key.sign(&b.b);
     send(
@@ -225,15 +244,17 @@ async fn enrollment_reconnect_and_proof() {
     )
     .await;
     let path = format!("/api/v1/enroll/{id}?proof=");
-    assert_eq!(
-        l.request(&(path.clone() + "bad"), None, "").await.status(),
-        403
-    );
-    let state: EnrollState = body(l.request(&(path + &proof), None, "").await).await;
+    assert_eq!(l.request(&(path + "bad"), None, "").await.status(), 403);
+    let state: EnrollState = body(l.request(&poll, None, "").await).await;
     let EnrollState::Issued { chain, assignments } = state else {
         panic!()
     };
     assert_eq!(chain, b.chain);
+    // Approved in time but collected after the invite ran out (device switched off right
+    // after enrolling): still the badge, not "expired".
+    set_invite_expiry(&l.app, &id, now() - 60).await;
+    let late: EnrollState = body(l.request(&poll, None, "").await).await;
+    assert!(matches!(late, EnrollState::Issued { .. }));
     assert_eq!(assignments[0].ipv4, "10.88.0.3/24");
     assert!(matches!(assignments[0].auth, RoadAuth::Credential { .. }));
     assert!(
