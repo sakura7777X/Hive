@@ -6,7 +6,7 @@ use hive_proto::{
     device::{DeviceKind, DeviceStatus, DeviceView, compute_light},
     grant::Grant,
     heartbeat::RoadMode,
-    net::{PathKind, RoadJoin},
+    net::{PathKind, RoadAuth, RoadJoin},
     policy::{Capability, Decision, PolicyInput, decide},
     ui::Viewer,
 };
@@ -115,8 +115,8 @@ pub fn view(d: &Device, generation: u64) -> DeviceView {
                 }),
             })
         } else {
-            d.assignment.as_ref().map(|_| RoadJoin {
-                card_expires: d.credential.as_ref().map(|_| d.expires),
+            d.assignment.as_ref().map(|a| RoadJoin {
+                card_expires: matches!(a.auth, RoadAuth::Credential { .. }).then_some(d.expires),
                 current: d.reported_generation() == Some(generation),
             })
         },

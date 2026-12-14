@@ -128,13 +128,18 @@ impl Device {
         self.badge.holder == HolderKind::Agent && self.badge.role != Role::C
     }
     pub fn valid_main(&self) -> bool {
+        // Registration verified the chain; revocation updates `revoked` for the
+        // entire chain. Issuer badges can expire before the device's own badge.
+        let t = now();
         self.main()
             && !self.revoked
-            && self.badge.valid_until >= now()
-            && self.chain.0.iter().skip(1).all(|link| {
-                link.decode_unverified()
-                    .is_ok_and(|b| b.valid_until >= now())
-            })
+            && self.badge.valid_until >= t
+            && self
+                .chain
+                .0
+                .iter()
+                .skip(1)
+                .all(|link| link.decode_unverified().is_ok_and(|b| b.valid_until >= t))
     }
     pub fn holds_secret(&self, admission: RoadAdmission) -> bool {
         self.main()

@@ -161,10 +161,11 @@ pub fn prepare(
 
 impl Rekey {
     fn progress(&self, devices: &[Device]) -> RekeyProgress {
-        let valid = devices.iter().filter(|d| d.valid_main());
-        let moved = valid
-            .clone()
-            .filter(|d| d.reported_generation() == Some(self.generation));
+        let (mut moved, mut total) = (0, 0);
+        for d in devices.iter().filter(|d| d.valid_main()) {
+            total += 1;
+            moved += u32::from(d.reported_generation() == Some(self.generation));
+        }
         RekeyProgress {
             generation: self.generation,
             state: if self.state == Phase::Prepared {
@@ -175,8 +176,8 @@ impl Rekey {
             reason: self.reason,
             admission: self.target_admission,
             started_at: self.started_at,
-            moved: moved.count() as u32,
-            total: valid.count() as u32,
+            moved,
+            total,
         }
     }
 }
