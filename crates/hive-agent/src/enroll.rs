@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use hive_crypto::{RevocationSet, verify_by, verify_chain};
 use hive_proto::badge::BadgeChain;
-use hive_proto::ids::{DeviceId, Platform, Role};
+use hive_proto::ids::{DeviceId, Nonce, Platform, Role};
 use hive_proto::invite::{
     APPOINT_REQUEST_PREFIX, AppointRequest, BADGE_CODE_PREFIX, BadgeCode, C_INVITE_CODE_PREFIX,
     CInviteCode, EnrollRequest, EnrollState, INVITE_CODE_PREFIX, Invite, InviteCode,
 };
 use hive_proto::signed::{decode_code, encode_code};
-use hive_proto::ui::{LocalEnrollBody, LocalStatus};
+use hive_proto::ui::{EnrollFailReason, EnrollFailed, LocalEnrollBody, LocalStatus};
 use hive_proto::ws::PeerEntry;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
@@ -194,9 +194,11 @@ pub async fn poll_pending(
                     return Ok(EnrollOutcome::Done);
                 }
                 Ok(EnrollState::Rejected { reason }) => {
+                    end_enrollment(agent, &invite_id, EnrollFailReason::Rejected);
                     anyhow::bail!("enrollment rejected: {reason}")
                 }
                 Ok(EnrollState::Expired) => {
+                    end_enrollment(agent, &invite_id, EnrollFailReason::Expired);
                     anyhow::bail!("the invite expired before it was approved")
                 }
                 Ok(EnrollState::Pending) => {}
@@ -211,6 +213,23 @@ pub async fn poll_pending(
         tokio::time::sleep(Duration::from_secs(wait)).await;
         wait = (wait * 2).min(60);
     }
+}
+
+/// The desk ended this enrollment for good: stop waiting and keep why, so the join screen
+/// can say so instead of waiting forever. A newer code that replaced it is left alone.
+fn end_enrollment(agent: &Agent, invite_id: &Nonce, reason: EnrollFailReason) {
+    let Some(mut id) = agent.identity() else {
+        return;
+    };
+    if !matches!(&id.pending, Some(Pending::Main { invite_id: i, .. }) if i == invite_id) {
+        return;
+    }
+    id.pending = None;
+    id.enroll_failed = Some(EnrollFailed {
+        reason,
+        at: crate::now(),
+    });
+    agent.set_identity(id);
 }
 
 async fn finish_main(

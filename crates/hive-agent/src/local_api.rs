@@ -695,6 +695,7 @@ async fn local_status(State(agent): State<AppState>) -> Json<LocalStatus> {
         agent_version: AGENT_VERSION.into(),
         pending_since,
         update,
+        enroll_failed: id.as_ref().and_then(|i| i.enroll_failed.clone()),
     })
 }
 
