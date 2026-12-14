@@ -564,15 +564,51 @@ async fn file_get(
     let to = resolve_id(&agent, &id)?;
     let busy = agent.busy.transfer().await;
     let data = crate::ops::get_during(&agent, &to, folder_of(&q)?, q.path.clone(), &busy).await?;
-    let name = q.path.rsplit('/').next().unwrap_or("file").replace('"', "");
+    let name = q.path.rsplit('/').next().unwrap_or("file");
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{name}\""),
-        )
+        .header(header::CONTENT_DISPOSITION, attachment(name))
         .body(busy.until_sent(Body::from(data)))
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// `Content-Disposition` for a download. Header values must be visible ASCII, so a name like
+/// `报告.txt` goes in `filename*` (RFC 6266 / 5987, UTF-8, percent-encoded) with an ASCII
+/// stand-in in `filename` for old clients. (A raw non-ASCII name made every download of such
+/// a file fail with 500 after the whole transfer; found on the real network.)
+fn attachment(name: &str) -> HeaderValue {
+    let plain: String = name
+        .chars()
+        .map(|c| match c {
+            ' ' | '!' | '#'..='[' | ']'..='~' => c,
+            _ => '_',
+        })
+        .collect();
+    let mut encoded = String::new();
+    for b in name.bytes() {
+        match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'!'
+            | b'#'
+            | b'$'
+            | b'&'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~' => encoded.push(b as char),
+            _ => encoded.push_str(&format!("%{b:02X}")),
+        }
+    }
+    HeaderValue::from_str(&format!(
+        "attachment; filename=\"{plain}\"; filename*=UTF-8''{encoded}"
+    ))
+    .unwrap_or(HeaderValue::from_static("attachment"))
 }
 
 async fn file_put(
@@ -1017,6 +1053,21 @@ pub async fn serve(agent: Arc<Agent>) -> anyhow::Result<()> {
 mod contract_tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[test]
+    fn download_names_with_any_characters_make_a_valid_header() {
+        let h = attachment("中文 报告\"v2\".txt");
+        let v = h.to_str().unwrap();
+        assert_eq!(
+            v,
+            "attachment; filename=\"__ ___v2_.txt\"; \
+             filename*=UTF-8''%E4%B8%AD%E6%96%87%20%E6%8A%A5%E5%91%8A%22v2%22.txt"
+        );
+        assert_eq!(
+            attachment("plain.txt").to_str().unwrap(),
+            "attachment; filename=\"plain.txt\"; filename*=UTF-8''plain.txt"
+        );
+    }
 
     #[tokio::test]
     async fn holds_routes_need_the_local_token_and_the_desk() {
