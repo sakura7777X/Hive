@@ -1,7 +1,7 @@
 use super::*;
 use crate::{db, fallback, heartbeat, lights, rekey, revocation, road};
 use hive_proto::{
-    envelope::FallbackMode,
+    envelope::{ErrorCode, FallbackMode},
     limits::{REKEY_DONE_AFTER_SECS, REKEY_SETTLE_SECS, SHARED_REKEY_EVERY_SECS},
     net::{RekeyReason, RekeyState, RelayData, RoadAdmission, RoadAuth, RoadOverview},
     revocation::{Revocation, RevocationNotice},
@@ -34,6 +34,69 @@ async fn age(app: &App, seconds: i64) {
         ctx.db.execute("UPDATE records SET doc=json_set(doc,'$.started_at',?) WHERE bucket='system' AND id='rekey'", [now() - seconds])?;
         Ok(())
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn rekey_letters_share_one_limit_and_only_x_can_release_or_drop() {
+    let l = Lab::new().await;
+    let x = l.a.child("owner", Role::X);
+    let b = l.a.child("worker", Role::B);
+    let mut admin = l.connect(&l.a).await;
+    let mut owner = l.connect(&x).await;
+    let mut worker = l.connect(&b).await;
+    assert!(!desk(&mut worker, &b, Action::RoadRekey, json!({})).await);
+    assert!(desk(&mut admin, &l.a, Action::RoadRekey, json!({})).await);
+    assert!(
+        desk(
+            &mut owner,
+            &x,
+            Action::RoadRekey,
+            json!({"admission":"credential"})
+        )
+        .await
+    );
+    assert!(desk(&mut admin, &l.a, Action::RoadRekey, json!({})).await);
+    let progress = overview(&l.app).await.rekey.unwrap();
+    assert_eq!(
+        (progress.generation, progress.reason),
+        (3, RekeyReason::Manual)
+    );
+    let switch = json!({"admission":"shared"});
+    let held = desk_reply(&mut admin, &l.a, Action::RoadRekey, switch.clone()).await;
+    assert!(held.ok && held.result["held_id"] == 1);
+    assert_eq!(overview(&l.app).await.generation, 3);
+    let release = json!({"held_id":1,"release":true});
+    assert!(!desk(&mut admin, &l.a, Action::HeldRelease, release.clone()).await);
+    beat(&l.app, &b, None).await;
+    for (action, params) in [
+        (Action::RoadRekey, switch),
+        (Action::HeldRelease, release.clone()),
+    ] {
+        let r = desk_reply(&mut owner, &x, action, params).await;
+        let e = r.error.unwrap();
+        assert!(!r.ok && e.code == ErrorCode::Conflict && e.message.contains("worker"));
+        assert_eq!(overview(&l.app).await.generation, 3);
+    }
+    beat(&l.app, &b, Some(0)).await;
+    assert!(desk(&mut owner, &x, Action::HeldRelease, release.clone()).await);
+    assert!(!desk(&mut owner, &x, Action::HeldRelease, release).await);
+    let progress = overview(&l.app).await.rekey.unwrap();
+    assert_eq!(progress.generation, 4);
+    assert_eq!(progress.reason, RekeyReason::AdmissionChange);
+    assert_eq!(progress.admission, RoadAdmission::Shared);
+    let held = desk_reply(&mut owner, &x, Action::RoadRekey, json!({})).await;
+    assert_eq!(held.result["held_id"], 2);
+    for release in [false, true] {
+        let result = desk(
+            &mut owner,
+            &x,
+            Action::HeldRelease,
+            json!({"held_id":2,"release":release}),
+        )
+        .await;
+        assert_eq!(result, !release);
+    }
+    assert_eq!(overview(&l.app).await.generation, 4);
 }
 
 #[tokio::test]

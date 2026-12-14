@@ -5,6 +5,7 @@ mod db;
 mod enroll;
 mod fallback;
 mod heartbeat;
+mod holds;
 mod http;
 mod inbox;
 mod lights;

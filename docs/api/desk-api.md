@@ -65,7 +65,7 @@ Then (device → desk):
 - `publish_restore { restore }` — root-signed only.
 - `report_c_lines { lines }` — from a B: remember each C (chain verified, manager == B) and
   the line network names; they become the standby relay's whitelist (exact names, D-08).
-- `assignment_applied { id, revision }` — progress of rekeys.
+- `assignment_applied { id, revision }` — ends card-renewal overlap; rekey progress uses heartbeats.
 - `pong`.
 
 Desk → device additionally: `assignments` (changed road config), `directory` (roster
@@ -182,9 +182,13 @@ Pure state machine (`fallback.rs`, unit-tested without EasyTier), fed every 10 s
   `NetStatus.generation`, and the desk counts progress from that.
 - Triggers: `road.rekey`; revoking a device that holds the current secret (credential: A, S;
   shared: every main-network device); shared admission every `SHARED_REKEY_EVERY_SECS`
-  (30 days) and when a main-network badge expires. Triggers during a rekey that has not
-  reached the S device merge into it. `road.rekey` letters beyond `REKEY_PER_HOUR` wait
-  for the owner (`held.release`).
+  (30 days) and when a main-network badge expires. Each trigger immediately supersedes
+  any unfinished generation. While waiting for S, other devices keep their previous
+  assignments; there is no timeout for issuing cards without S.
+- `road.rekey` letters beyond `REKEY_PER_HOUR` across A and X wait for the owner
+  (`held.release`); the successful reply has `result: { "held_id": number }` instead of
+  `null`. Switching to shared admission returns a `conflict` error listing online agents
+  reporting no main generation. The same check on release leaves the hold pending if blocked.
 - For `REKEY_SETTLE_SECS` after a rekey the fallback controller neither switches on nor
   probes off.
 - Each generation's management nodes start with a new, empty credential file: a pass card is

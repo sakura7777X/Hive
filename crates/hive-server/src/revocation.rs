@@ -7,10 +7,9 @@ use crate::{
 use anyhow::{Result, ensure};
 use hive_crypto::{RevocationSet, verify, verify_by};
 use hive_proto::{
-    DeviceId, Role, Signed,
+    Role, Signed,
     audit::AuditKind,
     badge::Issuer,
-    envelope::HeldReleaseParams,
     limits::{A_REVOCATIONS_PER_HOUR, MAX_CLOCK_SKEW_SECS},
     net::RekeyReason,
     revocation::{Restore, RevocationNotice},
@@ -81,30 +80,6 @@ pub fn publish(ctx: &mut Ctx, notice: RevocationNotice, released: bool) -> Resul
         NotifyLevel::Critical,
     )?;
     apply(ctx, set)
-}
-pub fn release(ctx: &mut Ctx, x: &DeviceId, p: HeldReleaseParams) -> Result<()> {
-    let doc: String = ctx.db.query_row(
-        "SELECT notice FROM holds WHERE id=? AND notice IS NOT NULL",
-        [p.held_id],
-        |r| r.get(0),
-    )?;
-    // Retain the nonce as a tombstone, even for a dropped hold.
-    ctx.db
-        .execute("UPDATE holds SET notice=NULL WHERE id=?", [p.held_id])?;
-    ctx.audit(
-        AuditKind::Revoke,
-        Some(x),
-        None,
-        if p.release {
-            "Hold released"
-        } else {
-            "Hold dropped"
-        },
-    )?;
-    if p.release {
-        publish(ctx, serde_json::from_str(&doc)?, true)?;
-    }
-    Ok(())
 }
 pub fn restore(ctx: &mut Ctx, restore: Signed<Restore>) -> Result<()> {
     let root = &ctx.app.config.root_pubkey;

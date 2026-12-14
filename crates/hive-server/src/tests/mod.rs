@@ -27,7 +27,7 @@ use hive_crypto::{
 use hive_proto::{
     DeviceId, PublicKey, Recipient, Role,
     badge::{BadgeBody, BadgeChain, HolderKind, Issuer, default_validity_secs},
-    envelope::{Action, Letter},
+    envelope::{Action, DeskReply, Letter},
     ids::Platform,
     ws::{DeviceFrame as D, ServerFrame as S, ws_auth_message},
 };
@@ -290,6 +290,9 @@ async fn refused(mut ws: Socket) {
     ));
 }
 async fn desk(ws: &mut Socket, a: &Agent, action: Action, p: Value) -> bool {
+    desk_reply(ws, a, action, p).await.ok
+}
+async fn desk_reply(ws: &mut Socket, a: &Agent, action: Action, p: Value) -> DeskReply {
     send(
         ws,
         D::Send {
@@ -299,5 +302,8 @@ async fn desk(ws: &mut Socket, a: &Agent, action: Action, p: Value) -> bool {
         },
     )
     .await;
-    matches!(until(ws,|f|matches!(f,S::DeskReply{..})).await,S::DeskReply{reply,..} if reply.ok)
+    let S::DeskReply { reply, .. } = until(ws, |f| matches!(f, S::DeskReply { .. })).await else {
+        unreachable!()
+    };
+    reply
 }

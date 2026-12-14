@@ -2,6 +2,7 @@
 //! Delivery is restartable: the stored assignments are the per-device work cursor.
 use crate::{
     db::{get, put},
+    holds::{self, Outcome},
     now, road,
     roster::{self, Device},
     state::{App, Ctx},
@@ -9,9 +10,10 @@ use crate::{
 use anyhow::{Context, Result};
 use hive_crypto::rand::{network_name, random_base62};
 use hive_proto::{
-    DeviceId, Role,
+    DeviceId, Nonce, Role,
     audit::AuditKind,
-    limits::{REKEY_DONE_AFTER_SECS, REKEY_SETTLE_SECS, SHARED_REKEY_EVERY_SECS},
+    envelope::RoadRekeyParams,
+    limits::{REKEY_DONE_AFTER_SECS, REKEY_PER_HOUR, REKEY_SETTLE_SECS, SHARED_REKEY_EVERY_SECS},
     net::{RekeyProgress, RekeyReason, RekeyState, RoadAdmission, RoadOverview},
     ws::NotifyLevel,
 };
@@ -44,6 +46,57 @@ pub fn waiting(db: &Connection) -> Result<bool> {
 
 pub fn settling(db: &Connection, t: i64) -> Result<bool> {
     Ok(load(db)?.is_some_and(|r| t - r.started_at < REKEY_SETTLE_SECS))
+}
+
+/// `nonce` is absent only on an owner release. Re-evaluate the requested switch
+/// against today's admission and online devices, even for a previously held request.
+pub fn request(
+    ctx: &mut Ctx,
+    actor: &DeviceId,
+    params: RoadRekeyParams,
+    nonce: Option<&Nonce>,
+) -> Result<Outcome> {
+    let current = road::admission(ctx.db)?;
+    let target = params.admission.unwrap_or(current);
+    if current != target && target == RoadAdmission::Shared {
+        let devices = Device::all(ctx.db)?;
+        let live = ctx.app.live.lock().unwrap();
+        let old: Vec<_> = devices
+            .iter()
+            .filter(|d| {
+                d.valid_main()
+                    && live.contains_key(d.id())
+                    && d.hb.is_some()
+                    && d.reported_generation().is_none()
+            })
+            .map(|d| d.id().to_string())
+            .collect();
+        if !old.is_empty() {
+            return Ok(Outcome::Incompatible(old));
+        }
+    }
+    if let Some(nonce) = nonce {
+        // Only the last REKEY_PER_HOUR letter timestamps are needed, across A and X.
+        let t = now();
+        let mut times: Vec<i64> = get(ctx.db, "system", "rekey_letters")?.unwrap_or_default();
+        times.retain(|at| *at > t - 3600);
+        let hold = times.len() >= REKEY_PER_HOUR as usize;
+        times.push(t);
+        if hold {
+            times.remove(0);
+        }
+        put(ctx.db, "system", "rekey_letters", &times)?;
+        if hold {
+            return holds::hold_rekey(ctx, actor, nonce, params);
+        }
+    }
+    let reason = if target == current {
+        RekeyReason::Manual
+    } else {
+        RekeyReason::AdmissionChange
+    };
+    prepare(ctx, target, reason, Some(actor))?;
+    Ok(Outcome::Applied)
 }
 
 pub fn prepare(
