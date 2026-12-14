@@ -82,6 +82,9 @@ fn local_hour() -> Option<u8> {
 
 #[cfg(unix)]
 fn local_hour() -> Option<u8> {
+    // libc deprecates `time_t` on musl for the 1.2.0 64-bit transition,
+    // while `localtime_r` still takes `*const libc::time_t`.
+    #[allow(deprecated)]
     let t = crate::now() as libc::time_t;
     let mut local = std::mem::MaybeUninit::uninit();
     // SAFETY: localtime_r initializes the supplied tm on success.
