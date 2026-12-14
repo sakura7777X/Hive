@@ -713,8 +713,16 @@ async fn settings_put(
     State(agent): State<AppState>,
     Json(s): Json<LocalSettings>,
 ) -> ApiResult<Json<LocalSettings>> {
-    agent.set_settings(s)?;
-    Ok(Json(agent.settings()))
+    // Finish applying persisted changes even if the local caller disconnects.
+    let saved = tokio::spawn(async move { agent.set_settings(s).await })
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings update failed".into(),
+            )
+        })??;
+    Ok(Json(saved))
 }
 
 async fn update_apply(State(agent): State<AppState>) -> ApiResult<StatusCode> {
@@ -947,6 +955,56 @@ pub async fn serve(agent: Arc<Agent>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn road_ports_require_a_local_token_and_reject_reserved_or_excess_ports() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            local_port: 8500,
+            rpc_port: 9000,
+            ..Default::default()
+        })
+        .unwrap();
+        let put = |s: &LocalSettings, authorized: bool| {
+            let mut req = Request::put("/ui/v1/local/settings")
+                .header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                );
+            }
+            router(agent.clone()).oneshot(
+                req.body(Body::from(serde_json::to_vec(s).unwrap()))
+                    .unwrap(),
+            )
+        };
+        let mut s = agent.settings();
+        s.road_open.tcp = vec![agent.cfg.peer_port];
+        assert_eq!(
+            put(&s, false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for port in [0, 8500, 9000, 9001, 9002] {
+            s.road_open.udp = vec![port];
+            assert_eq!(
+                put(&s, true).await.unwrap().status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        s.road_open.udp = (1..=hive_proto::limits::ROAD_OPEN_PORTS_MAX as u16).collect();
+        assert_eq!(
+            put(&s, true).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(agent.settings().road_open.is_empty());
+        assert!(agent.audit.recent(1, None).is_empty());
+        s.road_open.udp.clear();
+        assert_eq!(put(&s, true).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(agent.settings(), s);
+    }
 
     #[test]
     fn cached_cards_have_the_dashboard_shape() {

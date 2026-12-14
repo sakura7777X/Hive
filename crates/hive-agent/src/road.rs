@@ -4,8 +4,8 @@
 //!
 //! Networks run in up to three `easytier-core` processes ([`Process`]): the device's own
 //! network, a B's private lines, and the VPS's standby relay. Each has its own work
-//! directory and RPC port; on no-TUN machines each process only lets the road reach the
-//! agent's peer port (D-19), so they cannot reach each other's RPC portals.
+//! directory and RPC port. Only the main network can expose extra local ports, and
+//! never the agent's local API or any supervisor's RPC portal (D-19, D-24).
 
 use std::collections::HashMap;
 use std::fs;
@@ -18,7 +18,8 @@ use hive_et::config::{NodeOptions, SecureKey, credential_file_name, instance_nam
 use hive_et::status::{PathHints, net_status};
 use hive_et::supervisor::{Supervisor, SupervisorConfig};
 use hive_proto::heartbeat::{NetStatus, RoadMode, RoadStatus};
-use hive_proto::net::{NetKind, NetworkAssignment};
+use hive_proto::net::{NetKind, NetworkAssignment, OpenPorts};
+use hive_proto::ui::LocalSettings;
 use zeroize::Zeroizing;
 
 use crate::config::{AgentConfig, NoTun};
@@ -67,6 +68,12 @@ impl Process {
     }
 }
 
+pub(crate) fn normalize_ports(cfg: &AgentConfig, ports: &OpenPorts) -> Result<OpenPorts, String> {
+    let mut reserved = vec![cfg.local_port];
+    reserved.extend(Process::ALL.map(|p| p.rpc_port(cfg.rpc_port)));
+    ports.normalized(&reserved)
+}
+
 /// Never descend into another supervisor's directory or follow a directory link.
 fn clean_credentials(dir: &Path, keep: &[String]) -> std::io::Result<()> {
     match fs::symlink_metadata(dir) {
@@ -98,6 +105,7 @@ pub struct Road {
     sups: RwLock<HashMap<Process, Supervisor>>,
     assignments: RwLock<Vec<NetworkAssignment>>,
     hostname: RwLock<String>,
+    open: RwLock<OpenPorts>,
     /// One config change at a time (review F-29).
     apply_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -110,6 +118,26 @@ pub struct Road {
 }
 
 impl crate::agent::Agent {
+    pub(crate) async fn set_settings(
+        &self,
+        mut settings: LocalSettings,
+    ) -> anyhow::Result<LocalSettings> {
+        settings.road_open = normalize_ports(&self.cfg, &settings.road_open)
+            .map_err(|msg| crate::dispatch::err(hive_proto::envelope::ErrorCode::Invalid, msg))?;
+        let _guard = self.road.apply_lock.lock().await;
+        let ports = &settings.road_open;
+        self.save_settings(&settings)?;
+        if self.road.open_ports() != *ports {
+            *self.road.open.write().unwrap() = ports.clone();
+            self.audit_road_ports(ports);
+            // A stopped road picks up the new options on explicit start, not on PUT.
+            if !self.road.is_stopped() {
+                self.road.restart_main().await?;
+            }
+        }
+        Ok(settings)
+    }
+
     /// Read and merge under the same lock as apply: adding/removing a line must not
     /// restore a main assignment that was superseded by a concurrent desk push.
     pub(crate) async fn apply_networks(
@@ -160,7 +188,7 @@ fn detect_no_tun(cfg: &AgentConfig, paths: &Paths) -> bool {
 }
 
 impl Road {
-    pub fn new(paths: Paths, cfg: AgentConfig) -> Self {
+    pub(crate) fn new(paths: Paths, cfg: AgentConfig, open: OpenPorts) -> Self {
         let no_tun = detect_no_tun(&cfg, &paths);
         let assignments = std::fs::read_to_string(paths.assignments())
             .ok()
@@ -173,6 +201,7 @@ impl Road {
             sups: RwLock::new(HashMap::new()),
             assignments: RwLock::new(assignments),
             hostname: RwLock::new(String::new()),
+            open: RwLock::new(open),
             apply_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             applies: Default::default(),
@@ -183,6 +212,13 @@ impl Road {
 
     pub fn no_tun(&self) -> bool {
         self.no_tun
+    }
+
+    fn open_ports(&self) -> OpenPorts {
+        self.open
+            .read()
+            .map(|ports| ports.clone())
+            .unwrap_or_default()
     }
 
     pub fn assignments(&self) -> Vec<NetworkAssignment> {
@@ -210,6 +246,9 @@ impl Road {
             },
             Process::Own | Process::Lines => {
                 let mut o = NodeOptions::new(hostname, self.no_tun, self.cfg.peer_port);
+                if p == Process::Own {
+                    o.open = self.open_ports();
+                }
                 o.credential_file = Some(work_dir.join("credentials.json"));
                 o.secure_key = Some(self.key.clone());
                 o
@@ -383,14 +422,41 @@ impl Road {
         }
     }
 
+    /// Options belong to the supervisor, not the assignment. Recreate just the main
+    /// supervisor; don't start a saved road while boot is still waiting for Welcome.
+    async fn restart_main(&self) -> anyhow::Result<()> {
+        let hostname = self.hostname.read().unwrap().clone();
+        if hostname.is_empty() {
+            return Ok(());
+        }
+        let own: Vec<_> = self
+            .assignments()
+            .into_iter()
+            .filter(|a| Process::of(a, &hostname) == Process::Own)
+            .collect();
+        if own.iter().any(|a| a.kind == NetKind::Main) {
+            self.apply_process(Process::Own, &hostname, own, true)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// 一键断开: stop the road but keep everything else running.
     pub async fn stop(&self) {
+        let _guard = self.apply_lock.lock().await;
         for s in self.all_sups() {
             s.stop().await;
         }
     }
 
     pub async fn start(&self) {
+        let _guard = self.apply_lock.lock().await;
+        if self.is_stopped()
+            && let Err(e) = self.restart_main().await
+        {
+            tracing::warn!("road restart failed: {e}");
+            return;
+        }
         for s in self.all_sups() {
             s.start().await;
         }
@@ -460,7 +526,7 @@ impl Road {
             mode,
             et_version: version,
             networks: nets,
-            open_ports: Default::default(),
+            open_ports: self.open_ports(),
         }
     }
 }
@@ -468,6 +534,7 @@ impl Road {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hive_proto::audit::AuditKind;
     use hive_proto::net::{AssignmentPhase, RelayData, RoadAuth};
 
     fn road(dir: &std::path::Path) -> Road {
@@ -480,7 +547,7 @@ mod tests {
             ..Default::default()
         };
         std::fs::create_dir_all(dir.join("state")).unwrap();
-        Road::new(Paths::resolve(&cfg), cfg)
+        Road::new(Paths::resolve(&cfg), cfg, OpenPorts::default())
     }
 
     fn main(revision: u64, name: &str) -> NetworkAssignment {
@@ -522,6 +589,75 @@ mod tests {
         assert_eq!(Process::of(&line, "b2-7f3a"), Process::Lines);
         assert_eq!(Process::of(&line, "c7-ab12"), Process::Own);
         assert_eq!(Process::of(&relay, "s1-0001"), Process::Relay);
+    }
+
+    #[tokio::test]
+    async fn port_changes_replace_only_main_and_reach_options_audit_and_heartbeats() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let [agent, _] = crate::agent::test_pair(dir.path());
+        let id = agent.identity().unwrap().device_id;
+        let host = id.as_str();
+        let road = &agent.road;
+        let main = crate::lifecycle_tests::main_road(1);
+        let mut line = crate::lifecycle_tests::main_road(1);
+        line.id = "cline:child".into();
+        line.kind = NetKind::CLine {
+            b: id.clone(),
+            c: "child".parse().unwrap(),
+        };
+        line.ipv4 = "10.89.1.1/29".into();
+        road.apply(host, vec![main.clone(), line]).await.unwrap();
+        let watch = |p| road.sup(p).unwrap().watch();
+        let own = watch(Process::Own);
+        let lines = watch(Process::Lines);
+        let mut settings = agent.settings();
+        settings.road_open = OpenPorts {
+            tcp: vec![8080, 3389, 3389],
+            udp: vec![3389],
+        };
+        let saved = agent.set_settings(settings.clone()).await.unwrap();
+        assert_eq!(saved.road_open.tcp, [3389, 8080]);
+        let changed = watch(Process::Own);
+        assert!(!own.same_channel(&changed));
+        assert!(lines.same_channel(&watch(Process::Lines)));
+        let options = road.config_for(Process::Own, host).options;
+        let rendered = hive_et::config::render(&main, &options).unwrap();
+        assert!(
+            rendered
+                .toml
+                .contains(r#"tcp_whitelist = ["3389", "7443", "8080"]"#)
+        );
+        assert!(rendered.toml.contains(r#"udp_whitelist = ["9", "3389"]"#));
+        for p in [Process::Lines, Process::Relay] {
+            assert!(road.config_for(p, host).options.open.is_empty());
+        }
+        let hb = agent.heartbeat(Default::default()).await.unwrap();
+        assert_eq!(hb.road.open_ports, saved.road_open);
+        settings.notify_file_arrived = !settings.notify_file_arrived;
+        agent.set_settings(settings).await.unwrap();
+        assert!(changed.same_channel(&watch(Process::Own)));
+        let audit = agent.audit.recent(10, None);
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].kind, AuditKind::RoadPorts);
+        assert_eq!(audit[0].actor.as_ref(), Some(&id));
+        assert_eq!(audit[0].summary, "road ports: tcp 3389,8080 udp 3389");
+        let reopened = crate::agent::Agent::open(agent.cfg.clone()).unwrap();
+        assert_eq!(reopened.road.open_ports(), saved.road_open);
+        let mut moved = agent.cfg.clone();
+        moved.local_port = 3389;
+        let moved = crate::agent::Agent::open(moved).unwrap();
+        assert!(moved.road.open_ports().is_empty());
+
+        road.stop().await;
+        let mut clear = saved;
+        clear.road_open = OpenPorts::default();
+        agent.set_settings(clear).await.unwrap();
+        assert!(road.is_stopped());
+        road.start().await;
+        assert!(!road.is_stopped());
+        assert!(!changed.same_channel(&watch(Process::Own)));
+        assert!(road.config_for(Process::Own, host).options.open.is_empty());
+        road.stop().await;
     }
 
     #[tokio::test]
