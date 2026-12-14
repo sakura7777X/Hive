@@ -217,6 +217,18 @@ fn q_list<I: IntoIterator<Item = String>>(items: I) -> String {
     format!("[{}]", v.join(", "))
 }
 
+/// File name of the credential file of `instance` at `generation`, next to the configured
+/// `credential_file`: `credentials.json` / `credentials-<instance>.json` for generation 0
+/// (as before D-24), `credentials-g<n>.json` / `credentials-<instance>-g<n>.json` after.
+pub fn credential_file_name(instance: &str, generation: u64) -> String {
+    match (instance == "main", generation) {
+        (true, 0) => "credentials.json".into(),
+        (false, 0) => format!("credentials-{instance}.json"),
+        (true, g) => format!("credentials-g{g}.json"),
+        (false, g) => format!("credentials-{instance}-g{g}.json"),
+    }
+}
+
 /// `10.88.0.5/24` → `10.88.0.0/24`.
 fn subnet_of(ipv4: &str) -> Option<String> {
     let (ip, len) = ipv4.split_once('/')?;
@@ -322,11 +334,11 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
     if admin && let Some(cf) = &o.credential_file {
         // One file per network: each instance keeps its own issued credentials, and
         // several management instances in one process must not overwrite each other's.
-        let file = if instance == "main" {
-            cf.clone()
-        } else {
-            cf.with_file_name(format!("credentials-{instance}.json"))
-        };
+        // One file per rekey generation too: a pass card is not bound to the network
+        // name, so a new network must start with an empty file or the old cards still
+        // work there (lab: docs/findings/shared-secret-netns.md X4). Removing the old
+        // files is the agent's job ([`credential_file_name`]).
+        let file = cf.with_file_name(credential_file_name(&instance, a.generation));
         let _ = writeln!(t, "credential_file = {}", q(&file.to_string_lossy()));
     }
 
@@ -551,6 +563,25 @@ mod tests {
         a.secure_mode = true;
         assert!(a.issues_credentials());
         assert!(render(&a, &o).unwrap().toml.contains("credential_file"));
+    }
+
+    #[test]
+    fn each_generation_starts_with_its_own_credential_file() {
+        let mut a = main_member();
+        a.auth = RoadAuth::Secret {
+            network_secret: "AbC123xyz".into(),
+        };
+        let mut o = keyed(NodeOptions::new("s1-0001", true, 7443));
+        o.credential_file = Some(PathBuf::from("/var/lib/hive/et/credentials.json"));
+        let r = render(&a, &o).unwrap();
+        assert!(r.toml.contains("credentials.json\""));
+        a.generation = 4;
+        let r = render(&a, &o).unwrap();
+        assert!(r.toml.contains("credentials-g4.json\""));
+        assert_eq!(
+            credential_file_name("cline-c7", 2),
+            "credentials-cline-c7-g2.json"
+        );
     }
 
     #[test]
