@@ -97,6 +97,11 @@ const MIGRATIONS: &[&str] = &[
     UPDATE clines SET credential_expires = created_at + 2592000 WHERE credential_expires = 0;",
     // 3 — depot files carry a generation so expiry never removes a fresh replacement (F-09)
     "ALTER TABLE files ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
+    // 4 — D-24 keeps the line and its revision in assignment, not a pair of pass cards.
+    "ALTER TABLE clines DROP COLUMN credential_id;
+     ALTER TABLE clines DROP COLUMN credential_expires;
+     ALTER TABLE clines DROP COLUMN pending_credential_id;
+     ALTER TABLE clines DROP COLUMN c_revision;",
 ];
 
 /// Thread-safe handle to the database.
@@ -125,12 +130,14 @@ impl Store {
             .optional()?
             .unwrap_or(0);
         for (i, m) in MIGRATIONS.iter().enumerate().skip(v as usize) {
-            conn.execute_batch(m)?;
-            conn.execute("DELETE FROM schema_version", [])?;
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(m)?;
+            tx.execute("DELETE FROM schema_version", [])?;
+            tx.execute(
                 "INSERT INTO schema_version (v) VALUES (?1)",
                 params![i as i64 + 1],
             )?;
+            tx.commit()?;
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -179,6 +186,29 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrating_card_columns_preserves_existing_lines() {
+        let db = Connection::open_in_memory().unwrap();
+        for migration in &MIGRATIONS[..3] {
+            db.execute_batch(migration).unwrap();
+        }
+        db.execute_batch("CREATE TABLE schema_version (v INTEGER NOT NULL);
+            INSERT INTO schema_version VALUES (3);
+            INSERT INTO clines (c,name,assignment,b_ip,c_ip,slot,credential_id,invite_id,state,created_at)
+            VALUES ('child','child','saved','a','b',1,'old','id','active',0);").unwrap();
+        let store = Store::init(db).unwrap();
+        let assignment: String = store
+            .with(|db| {
+                db.query_row(
+                    "SELECT assignment FROM clines WHERE c='child' AND state='active'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(assignment, "saved");
+    }
 
     #[test]
     fn migrates_and_kv() {

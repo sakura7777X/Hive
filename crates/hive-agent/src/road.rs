@@ -4,19 +4,22 @@
 //!
 //! Networks run in up to three `easytier-core` processes ([`Process`]): the device's own
 //! network, a B's private lines, and the VPS's standby relay. Each has its own work
-//! directory and RPC port; on no-TUN machines each process only lets the road reach the
-//! agent's peer port (D-19), so they cannot reach each other's RPC portals.
+//! directory and RPC port. Only the main network can expose extra local ports, and
+//! never the agent's local API or any supervisor's RPC portal (D-19, D-24).
 
 use std::collections::HashMap;
+use std::fs;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hive_et::config::{NodeOptions, SecureKey};
+use hive_et::config::{NodeOptions, SecureKey, credential_file_name, instance_name_for};
 use hive_et::status::{PathHints, net_status};
 use hive_et::supervisor::{Supervisor, SupervisorConfig};
 use hive_proto::heartbeat::{NetStatus, RoadMode, RoadStatus};
-use hive_proto::net::{NetKind, NetworkAssignment, RoadAuth};
+use hive_proto::net::{NetKind, NetworkAssignment, OpenPorts};
+use hive_proto::ui::LocalSettings;
 use zeroize::Zeroizing;
 
 use crate::config::{AgentConfig, NoTun};
@@ -39,13 +42,60 @@ enum Process {
 impl Process {
     const ALL: [Process; 3] = [Process::Own, Process::Lines, Process::Relay];
 
-    fn of(a: &NetworkAssignment) -> Self {
-        match (&a.kind, &a.auth) {
-            (NetKind::Relay, _) => Process::Relay,
-            (NetKind::CLine { .. }, RoadAuth::Secret { .. }) => Process::Lines,
+    fn of(a: &NetworkAssignment, own: &str) -> Self {
+        match &a.kind {
+            NetKind::Relay => Process::Relay,
+            NetKind::CLine { b, .. } if b.as_str() == own => Process::Lines,
             _ => Process::Own,
         }
     }
+
+    fn work_dir(self, paths: &Paths) -> PathBuf {
+        let work = paths.et_work();
+        match self {
+            Self::Own => work,
+            Self::Relay => work.join("relay"),
+            Self::Lines => work.join("lines"),
+        }
+    }
+
+    fn rpc_port(self, base: u16) -> u16 {
+        match self {
+            Self::Own => base,
+            Self::Relay => base.wrapping_add(1),
+            Self::Lines => base.wrapping_add(2),
+        }
+    }
+}
+
+pub(crate) fn normalize_ports(cfg: &AgentConfig, ports: &OpenPorts) -> Result<OpenPorts, String> {
+    let mut reserved = vec![cfg.local_port];
+    reserved.extend(Process::ALL.map(|p| p.rpc_port(cfg.rpc_port)));
+    ports.normalized(&reserved)
+}
+
+/// Never descend into another supervisor's directory or follow a directory link.
+fn clean_credentials(dir: &Path, keep: &[String]) -> std::io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.is_dir() => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        _ => {}
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if (name == "credentials.json"
+            || name.starts_with("credentials-") && name.ends_with(".json"))
+            && !keep.iter().any(|file| file == name)
+            && entry.file_type()?.is_file()
+            && let Err(e) = fs::remove_file(entry.path())
+        {
+            tracing::warn!("could not remove stale road credentials: {e}");
+        }
+    }
+    Ok(())
 }
 
 pub struct Road {
@@ -55,13 +105,58 @@ pub struct Road {
     sups: RwLock<HashMap<Process, Supervisor>>,
     assignments: RwLock<Vec<NetworkAssignment>>,
     hostname: RwLock<String>,
+    open: RwLock<OpenPorts>,
     /// One config change at a time (review F-29).
     apply_lock: tokio::sync::Mutex<()>,
-    /// Secure-mode key pairs for the networks we join with the secret (A, S, a B's private
-    /// lines) and for the standby relay. Fresh per process start, like EasyTier's own
+    #[cfg(test)]
+    pub(crate) applies: std::sync::atomic::AtomicUsize,
+    /// Secure-mode key pairs for management nodes (A, S)
+    /// and for the standby relay. Fresh per process start, like EasyTier's own
     /// `--secure-mode`; nobody pins them yet.
     key: SecureKey,
     relay_key: SecureKey,
+}
+
+impl crate::agent::Agent {
+    pub(crate) async fn set_settings(
+        &self,
+        mut settings: LocalSettings,
+    ) -> anyhow::Result<LocalSettings> {
+        settings.road_open = normalize_ports(&self.cfg, &settings.road_open)
+            .map_err(|msg| crate::dispatch::err(hive_proto::envelope::ErrorCode::Invalid, msg))?;
+        let _guard = self.road.apply_lock.lock().await;
+        let ports = &settings.road_open;
+        self.save_settings(&settings)?;
+        if self.road.open_ports() != *ports {
+            *self.road.open.write().unwrap() = ports.clone();
+            self.audit_road_ports(ports);
+            // A stopped road picks up the new options on explicit start, not on PUT.
+            if !self.road.is_stopped() {
+                self.road.restart_main().await?;
+            }
+        }
+        Ok(settings)
+    }
+
+    /// Read and merge under the same lock as apply: adding/removing a line must not
+    /// restore a main assignment that was superseded by a concurrent desk push.
+    pub(crate) async fn apply_networks(
+        &self,
+        hostname: &str,
+        desk: Option<Vec<NetworkAssignment>>,
+    ) -> anyhow::Result<()> {
+        let _guard = self.road.apply_lock.lock().await;
+        let all = desk.unwrap_or_else(|| self.road.assignments());
+        #[cfg(feature = "manage")]
+        if self.identity().and_then(|id| id.role()) == Some(hive_proto::Role::B) {
+            let mut all = all;
+            let updates = crate::lines::merge(self, &mut all)?;
+            self.road.apply_locked(hostname, all).await?;
+            return crate::lines::save_updates(self, updates);
+        }
+        self.road.apply_locked(hostname, all).await?;
+        Ok(())
+    }
 }
 
 /// A random X25519 key pair in EasyTier's format (standard base64).
@@ -93,7 +188,7 @@ fn detect_no_tun(cfg: &AgentConfig, paths: &Paths) -> bool {
 }
 
 impl Road {
-    pub fn new(paths: Paths, cfg: AgentConfig) -> Self {
+    pub(crate) fn new(paths: Paths, cfg: AgentConfig, open: OpenPorts) -> Self {
         let no_tun = detect_no_tun(&cfg, &paths);
         let assignments = std::fs::read_to_string(paths.assignments())
             .ok()
@@ -106,7 +201,10 @@ impl Road {
             sups: RwLock::new(HashMap::new()),
             assignments: RwLock::new(assignments),
             hostname: RwLock::new(String::new()),
+            open: RwLock::new(open),
             apply_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            applies: Default::default(),
             key: secure_key(),
             relay_key: secure_key(),
         }
@@ -114,6 +212,13 @@ impl Road {
 
     pub fn no_tun(&self) -> bool {
         self.no_tun
+    }
+
+    fn open_ports(&self) -> OpenPorts {
+        self.open
+            .read()
+            .map(|ports| ports.clone())
+            .unwrap_or_default()
     }
 
     pub fn assignments(&self) -> Vec<NetworkAssignment> {
@@ -133,12 +238,7 @@ impl Road {
 
     /// How one process is run: its directory, RPC port and node options.
     fn config_for(&self, p: Process, hostname: &str) -> SupervisorConfig {
-        let work = self.paths.et_work();
-        let (work_dir, rpc_port) = match p {
-            Process::Own => (work, self.cfg.rpc_port),
-            Process::Relay => (work.join("relay"), self.cfg.rpc_port.wrapping_add(1)),
-            Process::Lines => (work.join("lines"), self.cfg.rpc_port.wrapping_add(2)),
-        };
+        let work_dir = p.work_dir(&self.paths);
         let options = match p {
             Process::Relay => NodeOptions {
                 secure_key: Some(self.relay_key.clone()),
@@ -146,6 +246,9 @@ impl Road {
             },
             Process::Own | Process::Lines => {
                 let mut o = NodeOptions::new(hostname, self.no_tun, self.cfg.peer_port);
+                if p == Process::Own {
+                    o.open = self.open_ports();
+                }
                 o.credential_file = Some(work_dir.join("credentials.json"));
                 o.secure_key = Some(self.key.clone());
                 o
@@ -155,13 +258,17 @@ impl Road {
             core_bin: self.paths.easytier_core(),
             cli_bin: self.paths.easytier_cli(),
             work_dir,
-            rpc_port,
+            rpc_port: p.rpc_port(self.cfg.rpc_port),
             options,
         }
     }
 
     fn sup(&self, p: Process) -> Option<Supervisor> {
         self.sups.read().ok()?.get(&p).cloned()
+    }
+
+    fn process_for(&self, a: &NetworkAssignment) -> Process {
+        Process::of(a, &self.hostname.read().unwrap())
     }
 
     fn all_sups(&self) -> Vec<Supervisor> {
@@ -173,8 +280,8 @@ impl Road {
 
     /// Start (or update) the road with these networks. `hostname` = our device id.
     ///
-    /// Everything is checked before anything is touched, and the new set is saved (for a
-    /// road-first restart) before it is handed to EasyTier. EasyTier itself keeps retrying
+    /// Everything is checked before anything is touched, and the new set is saved (for an
+    /// offline restart) before it is handed to EasyTier. EasyTier itself keeps retrying
     /// in the background; [`Road::wait_ready`] says when it actually runs.
     pub async fn apply(
         &self,
@@ -182,17 +289,28 @@ impl Road {
         list: Vec<NetworkAssignment>,
     ) -> anyhow::Result<bool> {
         let _one_at_a_time = self.apply_lock.lock().await;
+        self.apply_locked(hostname, list).await
+    }
+
+    async fn apply_locked(
+        &self,
+        hostname: &str,
+        list: Vec<NetworkAssignment>,
+    ) -> anyhow::Result<bool> {
         let mut groups: HashMap<Process, Vec<NetworkAssignment>> = HashMap::new();
         for a in &list {
-            groups.entry(Process::of(a)).or_default().push(a.clone());
+            groups
+                .entry(Process::of(a, hostname))
+                .or_default()
+                .push(a.clone());
         }
         for (p, nets) in &groups {
             hive_et::config::render_all(nets, &self.config_for(*p, hostname).options)?;
         }
         self.save(&list)?;
-        if let Ok(mut a) = self.assignments.write() {
-            *a = list;
-        }
+        #[cfg(test)]
+        self.applies
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The hostname is part of every process's options: a new one restarts them all.
         let new_host = self
             .hostname
@@ -204,9 +322,27 @@ impl Road {
             })
             .unwrap_or(true);
         let mut changed = false;
+        let mut cleanup = Vec::new();
         for p in Process::ALL {
             let nets = groups.remove(&p).unwrap_or_default();
+            if !nets.is_empty() || self.sup(p).is_some() {
+                let keep: Vec<_> = nets
+                    .iter()
+                    .filter(|a| a.issues_credentials())
+                    .map(|a| credential_file_name(&instance_name_for(&a.id), a.generation))
+                    .collect();
+                cleanup.push((p, keep));
+            }
             changed |= self.apply_process(p, hostname, nets, new_host).await?;
+        }
+        for (p, keep) in cleanup {
+            if let Err(e) = clean_credentials(&p.work_dir(&self.paths), &keep) {
+                tracing::warn!("could not check stale road credentials: {e}");
+            }
+        }
+        // Do not report the new generation while the old EasyTier can still answer RPC.
+        if let Ok(mut a) = self.assignments.write() {
+            *a = list;
         }
         Ok(changed)
     }
@@ -252,10 +388,10 @@ impl Road {
         let deadline = tokio::time::Instant::now() + timeout;
         for a in self.assignments() {
             let sup = self
-                .sup(Process::of(&a))
+                .sup(self.process_for(&a))
                 .ok_or_else(|| anyhow::anyhow!("road not started"))?;
             anyhow::ensure!(!sup.state().stopped_on_purpose, "road stopped on purpose");
-            let cli = sup.cli(&hive_et::config::instance_name_for(&a.id));
+            let cli = sup.cli(&instance_name_for(&a.id));
             loop {
                 if sup.state().running && cli.node_info().await.is_ok() {
                     break;
@@ -271,24 +407,56 @@ impl Road {
         Ok(())
     }
 
-    /// Start from the last saved assignments (boot, before the desk answers — plan §8.2).
+    /// Boot fallback (D-24). Check under the apply lock so a simultaneous Welcome wins
+    /// even if it arrived just as the timeout expired.
     pub async fn resume(&self, hostname: &str) {
+        let _guard = self.apply_lock.lock().await;
+        if !self.hostname.read().unwrap().is_empty() {
+            return;
+        }
         let saved = self.assignments();
         if !saved.is_empty()
-            && let Err(e) = self.apply(hostname, saved).await
+            && let Err(e) = self.apply_locked(hostname, saved).await
         {
             tracing::warn!("road resume failed: {e}");
         }
     }
 
+    /// Options belong to the supervisor, not the assignment. Recreate just the main
+    /// supervisor; don't start a saved road while boot is still waiting for Welcome.
+    async fn restart_main(&self) -> anyhow::Result<()> {
+        let hostname = self.hostname.read().unwrap().clone();
+        if hostname.is_empty() {
+            return Ok(());
+        }
+        let own: Vec<_> = self
+            .assignments()
+            .into_iter()
+            .filter(|a| Process::of(a, &hostname) == Process::Own)
+            .collect();
+        if own.iter().any(|a| a.kind == NetKind::Main) {
+            self.apply_process(Process::Own, &hostname, own, true)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// 一键断开: stop the road but keep everything else running.
     pub async fn stop(&self) {
+        let _guard = self.apply_lock.lock().await;
         for s in self.all_sups() {
             s.stop().await;
         }
     }
 
     pub async fn start(&self) {
+        let _guard = self.apply_lock.lock().await;
+        if self.is_stopped()
+            && let Err(e) = self.restart_main().await
+        {
+            tracing::warn!("road restart failed: {e}");
+            return;
+        }
         for s in self.all_sups() {
             s.start().await;
         }
@@ -297,16 +465,6 @@ impl Road {
     pub fn is_stopped(&self) -> bool {
         self.sup(Process::Own)
             .is_some_and(|s| s.state().stopped_on_purpose)
-    }
-
-    /// CLI handle for one network (`main`, `cline:<c>`, `relay`).
-    pub fn cli(&self, assignment_id: &str) -> Option<hive_et::cli::EtCli> {
-        let a = self
-            .assignments()
-            .into_iter()
-            .find(|a| a.id == assignment_id)?;
-        self.sup(Process::of(&a))
-            .map(|s| s.cli(&hive_et::config::instance_name_for(assignment_id)))
     }
 
     /// Road status for heartbeats. `vps_hostname` = the S device id (see
@@ -323,11 +481,11 @@ impl Road {
         let mut nets = Vec::new();
         let mut version = None;
         for a in self.assignments() {
-            let process = Process::of(&a);
+            let process = self.process_for(&a);
             let Some(sup) = self.sup(process) else {
                 continue;
             };
-            let cli = sup.cli(&hive_et::config::instance_name_for(&a.id));
+            let cli = sup.cli(&instance_name_for(&a.id));
             let my_ip = a
                 .ipv4
                 .split('/')
@@ -368,7 +526,7 @@ impl Road {
             mode,
             et_version: version,
             networks: nets,
-            open_ports: Default::default(),
+            open_ports: self.open_ports(),
         }
     }
 }
@@ -376,6 +534,7 @@ impl Road {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hive_proto::audit::AuditKind;
     use hive_proto::net::{AssignmentPhase, RelayData, RoadAuth};
 
     fn road(dir: &std::path::Path) -> Road {
@@ -388,7 +547,7 @@ mod tests {
             ..Default::default()
         };
         std::fs::create_dir_all(dir.join("state")).unwrap();
-        Road::new(Paths::resolve(&cfg), cfg)
+        Road::new(Paths::resolve(&cfg), cfg, OpenPorts::default())
     }
 
     fn main(revision: u64, name: &str) -> NetworkAssignment {
@@ -420,23 +579,117 @@ mod tests {
             b: hive_proto::DeviceId::parse("b2-7f3a").unwrap(),
             c: hive_proto::DeviceId::parse("c7-ab12").unwrap(),
         };
-        let mut c_side = line.clone();
+        line.secure_mode = false;
         line.auth = RoadAuth::Secret {
             network_secret: "LineSecret1".into(),
         };
         let mut relay = main(1, "hv-main");
         relay.kind = NetKind::Relay;
-        assert_eq!(Process::of(&main(1, "hv-main")), Process::Own);
-        assert_eq!(
-            Process::of(&line),
-            Process::Lines,
-            "the B holds the line's secret"
-        );
-        c_side.auth = RoadAuth::Credential {
-            credential: "x".into(),
+        assert_eq!(Process::of(&main(1, "hv-main"), "b2-7f3a"), Process::Own);
+        assert_eq!(Process::of(&line, "b2-7f3a"), Process::Lines);
+        assert_eq!(Process::of(&line, "c7-ab12"), Process::Own);
+        assert_eq!(Process::of(&relay, "s1-0001"), Process::Relay);
+    }
+
+    #[tokio::test]
+    async fn port_changes_replace_only_main_and_reach_options_audit_and_heartbeats() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let [agent, _] = crate::agent::test_pair(dir.path());
+        let id = agent.identity().unwrap().device_id;
+        let host = id.as_str();
+        let road = &agent.road;
+        let main = crate::lifecycle_tests::main_road(1);
+        let mut line = crate::lifecycle_tests::main_road(1);
+        line.id = "cline:child".into();
+        line.kind = NetKind::CLine {
+            b: id.clone(),
+            c: "child".parse().unwrap(),
         };
-        assert_eq!(Process::of(&c_side), Process::Own, "a C's only network");
-        assert_eq!(Process::of(&relay), Process::Relay);
+        line.ipv4 = "10.89.1.1/29".into();
+        road.apply(host, vec![main.clone(), line]).await.unwrap();
+        let watch = |p| road.sup(p).unwrap().watch();
+        let own = watch(Process::Own);
+        let lines = watch(Process::Lines);
+        let mut settings = agent.settings();
+        settings.road_open = OpenPorts {
+            tcp: vec![8080, 3389, 3389],
+            udp: vec![3389],
+        };
+        let saved = agent.set_settings(settings.clone()).await.unwrap();
+        assert_eq!(saved.road_open.tcp, [3389, 8080]);
+        let changed = watch(Process::Own);
+        assert!(!own.same_channel(&changed));
+        assert!(lines.same_channel(&watch(Process::Lines)));
+        let options = road.config_for(Process::Own, host).options;
+        let rendered = hive_et::config::render(&main, &options).unwrap();
+        assert!(
+            rendered
+                .toml
+                .contains(r#"tcp_whitelist = ["3389", "7443", "8080"]"#)
+        );
+        assert!(rendered.toml.contains(r#"udp_whitelist = ["9", "3389"]"#));
+        for p in [Process::Lines, Process::Relay] {
+            assert!(road.config_for(p, host).options.open.is_empty());
+        }
+        let hb = agent.heartbeat(Default::default()).await.unwrap();
+        assert_eq!(hb.road.open_ports, saved.road_open);
+        settings.notify_file_arrived = !settings.notify_file_arrived;
+        agent.set_settings(settings).await.unwrap();
+        assert!(changed.same_channel(&watch(Process::Own)));
+        let audit = agent.audit.recent(10, None);
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].kind, AuditKind::RoadPorts);
+        assert_eq!(audit[0].actor.as_ref(), Some(&id));
+        assert_eq!(audit[0].summary, "road ports: tcp 3389,8080 udp 3389");
+        let reopened = crate::agent::Agent::open(agent.cfg.clone()).unwrap();
+        assert_eq!(reopened.road.open_ports(), saved.road_open);
+        let mut moved = agent.cfg.clone();
+        moved.local_port = 3389;
+        let moved = crate::agent::Agent::open(moved).unwrap();
+        assert!(moved.road.open_ports().is_empty());
+
+        road.stop().await;
+        let mut clear = saved;
+        clear.road_open = OpenPorts::default();
+        agent.set_settings(clear).await.unwrap();
+        assert!(road.is_stopped());
+        road.start().await;
+        assert!(!road.is_stopped());
+        assert!(!changed.same_channel(&watch(Process::Own)));
+        assert!(road.config_for(Process::Own, host).options.open.is_empty());
+        road.stop().await;
+    }
+
+    #[tokio::test]
+    async fn only_accepted_generations_retire_old_credentials_in_their_own_directory() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let r = road(dir.path());
+        let work = r.paths.et_work();
+        fs::create_dir_all(work.join("lines")).unwrap();
+        let mut a = crate::lifecycle_tests::main_road(1);
+        a.secure_mode = true;
+        r.apply("a1", vec![a.clone()]).await.unwrap();
+        let legacy = work.join(credential_file_name("main", 0));
+        let old = work.join(credential_file_name("main", 1));
+        let current = work.join(credential_file_name("main", 2));
+        let unrelated = work.join("settings.json");
+        let other = work.join("lines/credentials-cline-test.json");
+        for file in [&legacy, &old, &current, &unrelated, &other] {
+            fs::write(file, b"{}").unwrap();
+        }
+        a.generation = 2;
+        let mut invalid = a.clone();
+        invalid.ipv4.clear();
+        assert!(r.apply("a1", vec![invalid]).await.is_err());
+        assert!(legacy.exists() && old.exists());
+        r.apply("a1", vec![a.clone()]).await.unwrap();
+        assert!(!legacy.exists() && !old.exists());
+        assert!(current.exists() && other.exists() && unrelated.exists());
+        a.generation = 3;
+        a.secure_mode = false;
+        r.apply("a1", vec![a]).await.unwrap();
+        assert!(!current.exists());
+        r.stop().await;
     }
 
     #[tokio::test]

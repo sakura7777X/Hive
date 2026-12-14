@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use hive_proto::badge::BadgeChain;
 use hive_proto::heartbeat::Heartbeat;
-use hive_proto::net::{NetKind, NetworkAssignment, RoadAuth};
+use hive_proto::net::{NetKind, NetworkAssignment};
 use hive_proto::revocation::{Restore, RevocationNotice};
 use hive_proto::signed::Signed;
 use serde::{Deserialize, Serialize};
@@ -19,8 +19,7 @@ use crate::agent::Agent;
 pub struct LineSyncRequest {
     pub hb: Signed<Heartbeat>,
     pub chain: BadgeChain,
-    /// Revision of the private-line config this C runs. A sync that arrives over the road
-    /// with a new revision proves the new road credential works (review F-03).
+    /// Revision of the private-line config this C runs.
     #[serde(default)]
     pub road_revision: Option<u64>,
 }
@@ -34,7 +33,7 @@ pub struct LineSyncResponse {
     pub renewed: Option<BadgeChain>,
     /// The B's display name ("已连接到 …").
     pub manager_name: String,
-    /// A newer private-line config (a fresh road credential) to switch to.
+    /// A newer private-line config with updated bootstrap peers.
     #[serde(default)]
     pub road: Option<NetworkAssignment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,7 +47,7 @@ struct Switch {
 }
 
 /// After switching, a C that cannot reach its B for this long goes back to the previous
-/// config (whose credential the B keeps valid until the new one is confirmed).
+/// bootstrap peers.
 const SWITCH_BACK_AFTER: Duration = Duration::from_secs(90);
 
 /// The private-line config this C runs.
@@ -60,15 +59,15 @@ fn line_assignment(agent: &Agent) -> Option<NetworkAssignment> {
         .find(|a| matches!(a.kind, NetKind::CLine { .. }))
 }
 
-/// Accept only a renewal of the same line from our own B: same network, same address, a
-/// credential, a higher revision. Everything else about the line is the B's to decide.
+/// A sync can only refresh bootstrap peers. Changing the secret here could strand the C.
 fn acceptable_update(current: &NetworkAssignment, new: &NetworkAssignment) -> bool {
-    new.id == current.id
-        && new.kind == current.kind
-        && new.network_name == current.network_name
-        && new.ipv4 == current.ipv4
-        && matches!(new.auth, RoadAuth::Credential { .. })
-        && new.revision > current.revision
+    new.revision > current.revision
+        && *new
+            == NetworkAssignment {
+                peers: new.peers.clone(),
+                revision: new.revision,
+                ..current.clone()
+            }
 }
 
 pub(crate) async fn request(
@@ -174,7 +173,7 @@ pub(crate) fn apply(agent: &Agent, resp: LineSyncResponse) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hive_proto::net::{AssignmentPhase, RelayData};
+    use hive_proto::net::{AssignmentPhase, BootstrapPeer, RelayData, RoadAuth};
 
     fn line(revision: u64) -> NetworkAssignment {
         NetworkAssignment {
@@ -184,15 +183,15 @@ mod tests {
                 c: hive_proto::DeviceId::parse("c7-ab12").unwrap(),
             },
             network_name: "hv-Line1".into(),
-            auth: RoadAuth::Credential {
-                credential: "OLD".into(),
+            auth: RoadAuth::Secret {
+                network_secret: "original".into(),
             },
             ipv4: "10.89.3.2/29".into(),
             peers: vec![],
             listeners: vec![],
             relay_data: RelayData::Normal,
             private_mode: true,
-            secure_mode: true,
+            secure_mode: false,
             relay_network_whitelist: None,
             revision,
             phase: AssignmentPhase::Active,
@@ -201,14 +200,22 @@ mod tests {
     }
 
     #[test]
-    fn only_a_renewal_of_the_same_line_is_accepted() {
+    fn only_a_peer_refresh_of_the_same_line_is_accepted() {
         let current = line(1);
         let mut renewed = line(2);
-        renewed.auth = RoadAuth::Credential {
-            credential: "NEW".into(),
-        };
+        renewed.peers.push(BootstrapPeer {
+            uri: "tcp://relay.invalid:11010".into(),
+            public_key: None,
+        });
         assert!(acceptable_update(&current, &renewed));
         assert!(!acceptable_update(&current, &line(1)), "not newer");
+        assert!(!acceptable_update(&current, &line(0)));
+        let mut other = renewed.clone();
+        other.id = "cline:other".into();
+        assert!(!acceptable_update(&current, &other));
+        other = renewed.clone();
+        other.kind = NetKind::Main;
+        assert!(!acceptable_update(&current, &other));
         let mut other_net = renewed.clone();
         other_net.network_name = "hv-Elsewhere".into();
         assert!(!acceptable_update(&current, &other_net));
@@ -219,9 +226,6 @@ mod tests {
         secret.auth = RoadAuth::Secret {
             network_secret: "abc".into(),
         };
-        assert!(
-            !acceptable_update(&current, &secret),
-            "a C never holds the secret"
-        );
+        assert!(!acceptable_update(&current, &secret));
     }
 }

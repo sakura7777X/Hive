@@ -107,6 +107,8 @@ hive c remove c07
 
 `invite` 的角色可选 `X`、`B`、`D`、`S`。有效期默认 24 小时，只能是整小时，最长 30 天。`web unban` 至少给 IP 或浏览器指纹中的一项。`revoke` 吊销设备工牌，和 `revoke-grant` 收回临时授权不是一回事。全网操作不是演示，请勿随意试跑。
 
+专线码里包含这条线的共享密码。领工牌只能用一次，但密码在整条线存续期间都有效。怀疑泄露时，请拆掉这条线再重新邀请。
+
 ## 日常设置
 
 ```sh
@@ -114,11 +116,18 @@ hive meta b02 --name "构建机" --note "测试专用" --avatar ./icon.png
 hive settings
 hive settings --public-shelf off        # 关闭免申请访问公共文件夹
 hive settings --public-shelf on
+hive settings --road-tcp 3389,8080 --road-udp 3389
+hive settings --road-tcp 3389           # 替换 TCP 清单，保留 UDP 清单
+hive settings --road-clear              # 关闭全部额外端口，保留管家端口
 hive road stop                          # 只停本机道路
 hive road start
 ```
 
 `meta` 可以只改一项。头像需要 PNG，转成可传输的文字后连同前缀不超过 96 KB。修改公共文件夹开关会保留其他设置。
+
+`hive settings` 显示当前额外开放的端口。只能在本机改，只影响主网，不影响专线和备用中继。改动会让本机主网短暂断开几秒，正在传的文件或远程会话可能中断。相同清单不重启。TCP 和 UDP 去重后合计最多 16 项，范围 1–65535，不能填本机接口或 EasyTier 管理端口。
+
+**开放前请确认服务本身有访问保护。** 主网里的其他设备都能连接这些端口；没有虚拟网卡时，连只监听 `127.0.0.1` 的服务也会开放。变更会记入本机审计，并随心跳上报端口清单。
 
 ## MCP
 

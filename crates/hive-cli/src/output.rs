@@ -130,12 +130,22 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
             println!("审计链完整：{}", text(&v["chain_ok"]));
             rows(&v["events"], &["/seq", "/actor", "/target", "/summary"])?;
         }
-        Settings { .. } => println!(
-            "开放公共文件夹：{}  更新时段：{}  收件通知：{}",
-            text(&v["public_shelf_open"]),
-            text(&v["update_window"]),
-            text(&v["notify_file_arrived"])
-        ),
+        Settings { .. } => {
+            println!(
+                "开放公共文件夹：{}  更新时段：{}  收件通知：{}",
+                text(&v["public_shelf_open"]),
+                text(&v["update_window"]),
+                text(&v["notify_file_arrived"])
+            );
+            let ports = &v["road_open"];
+            if ports.is_object() {
+                println!(
+                    "主网额外开放：TCP {}  UDP {}",
+                    text(&ports["tcp"]),
+                    text(&ports["udp"])
+                );
+            }
+        }
         DisconnectAll | ReconnectAll => println!("已发出通知"),
         _ => println!("已完成"),
     }
