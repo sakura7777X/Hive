@@ -19,9 +19,14 @@ pub struct MockIssuer {
     pub issued: Mutex<Vec<u64>>,
     pub pause: Mutex<Option<std::sync::Arc<Notify>>>,
     pub started: Notify,
+    /// Refuse the next issue (an RPC failure).
+    pub fail_next: std::sync::atomic::AtomicBool,
 }
 impl RoadAdmin for MockRoadAdmin {
     fn issue(&self, id: String, ttl: u64, relay: bool) -> BoxFuture<'_, Result<String>> {
+        if self.1.fail_next.swap(false, Ordering::SeqCst) {
+            return Box::pin(async { anyhow::bail!("road RPC failed") });
+        }
         self.0.lock().unwrap().insert(id, (ttl, relay));
         self.1
             .issued

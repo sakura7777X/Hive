@@ -620,3 +620,125 @@ async fn admission_selects_auth_and_public_peers_for_both_vps_nodes_and_members(
         .unwrap();
     }
 }
+
+async fn beat_main(app: &App, agent: &Agent, generation: Option<u64>, running: bool, nets: bool) {
+    let mut hb = operations::hb(agent);
+    hb.road.networks[0].generation = generation;
+    hb.road.networks[0].running = running;
+    if !nets {
+        hb.road.networks.clear();
+    }
+    app.tx(move |ctx| heartbeat::store(ctx, Device::load(ctx.db, &hb.device_id)?, hb))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_vps_not_running_the_new_road_is_not_ready_and_gets_it_again() {
+    // Review G-02 and G-01.
+    let l = Lab::new().await;
+    let s = l.a.child("vps", Role::S);
+    let mut vps = l.connect(&s).await;
+    prepare(&l.app, RoadAdmission::Credential).await;
+    rekey::advance(&l.app).await.unwrap();
+    until(
+        &mut vps,
+        |f| matches!(f, S::Assignments { assignments } if assignments[0].generation == 1),
+    )
+    .await;
+    // Saved but EasyTier did not come up: no evidence of having moved.
+    beat_main(&l.app, &s, Some(1), false, true).await;
+    rekey::advance(&l.app).await.unwrap();
+    assert_eq!(
+        overview(&l.app).await.rekey.unwrap().state,
+        RekeyState::WaitingForVps
+    );
+    // A minute later the same config is pushed again (no new revision, no card).
+    let revision = l.device(s.id()).await.revision;
+    age(&l.app, 61).await;
+    rekey::advance(&l.app).await.unwrap();
+    until(
+        &mut vps,
+        |f| matches!(f, S::Assignments { assignments } if assignments[0].generation == 1),
+    )
+    .await;
+    assert_eq!(l.device(s.id()).await.revision, revision);
+    assert!(l.app.redelivered.lock().unwrap().contains_key(s.id()));
+    beat_main(&l.app, &s, Some(1), true, true).await;
+    rekey::advance(&l.app).await.unwrap();
+    // Running it now: no longer waiting (with only the VPS, the rekey is already complete).
+    assert!(
+        overview(&l.app)
+            .await
+            .rekey
+            .is_none_or(|r| r.state == RekeyState::Moving)
+    );
+}
+
+#[tokio::test]
+async fn delivery_continues_after_the_progress_deadline() {
+    // Review G-03: the VPS comes back after more than a week and the first card for a
+    // connected member fails; the rekey's progress ends, the member still gets its card.
+    let l = Lab::new().await;
+    let s = l.a.child("vps", Role::S);
+    let b = l.a.child("worker", Role::B);
+    let _vps = l.connect(&s).await;
+    let _worker = l.connect(&b).await;
+    prepare(&l.app, RoadAdmission::Credential).await;
+    rekey::advance(&l.app).await.unwrap();
+    age(&l.app, REKEY_DONE_AFTER_SECS + 1).await;
+    l.road.1.generation.store(1, Ordering::SeqCst);
+    l.road.1.fail_next.store(true, Ordering::SeqCst);
+    beat_main(&l.app, &s, Some(1), true, true).await;
+    rekey::advance(&l.app).await.unwrap();
+    assert!(
+        overview(&l.app).await.rekey.is_none(),
+        "progress display ends"
+    );
+    assert!(!l.device(b.id()).await.assigned(1));
+    rekey::advance(&l.app).await.unwrap();
+    assert!(l.device(b.id()).await.assigned(1));
+    assert_eq!(*l.road.1.issued.lock().unwrap().last().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_new_agent_without_a_main_network_does_not_block_shared() {
+    // Review G-06: only an agent that runs a main network and reports no generation is old.
+    let l = Lab::new().await;
+    let b = l.a.child("worker", Role::B);
+    let _worker = l.connect(&b).await;
+    beat_main(&l.app, &b, None, true, false).await;
+    let actor = l.a.id().clone();
+    let shared = hive_proto::envelope::RoadRekeyParams {
+        admission: Some(RoadAdmission::Shared),
+    };
+    let applied = l
+        .app
+        .tx(move |ctx| {
+            Ok(matches!(
+                rekey::request(ctx, &actor, shared, None)?,
+                crate::holds::Outcome::Applied
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(applied);
+    let actor = l.a.id().clone();
+    beat_main(&l.app, &b, None, true, true).await;
+    let back = hive_proto::envelope::RoadRekeyParams {
+        admission: Some(RoadAdmission::Credential),
+    };
+    let old = l
+        .app
+        .tx(move |ctx| {
+            // Switching back to cards needs no new agent; switching to shared does.
+            rekey::request(ctx, &actor, back, None)?;
+            Ok(matches!(
+                rekey::request(ctx, &actor, shared, None)?,
+                crate::holds::Outcome::Incompatible(_)
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(old);
+}

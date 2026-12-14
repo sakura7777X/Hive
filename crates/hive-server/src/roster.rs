@@ -153,14 +153,27 @@ impl Device {
             .as_ref()
             .is_some_and(|a| a.generation == generation)
     }
+    /// The generation its main network **runs** (D-24): a saved config that EasyTier does
+    /// not run, or a stopped road, is no evidence of having moved (review G-02).
     pub fn reported_generation(&self) -> Option<u64> {
-        self.hb
-            .as_ref()?
-            .road
-            .networks
+        let road = &self.hb.as_ref()?.road;
+        if road.mode == hive_proto::heartbeat::RoadMode::Stopped {
+            return None;
+        }
+        road.networks
             .iter()
-            .find(|n| n.id == "main")?
+            .find(|n| n.id == "main" && n.running)?
             .generation
+    }
+    /// An agent too old to know generations: it reports a main network without one. A new
+    /// agent still waiting for its first assignment reports no main network (review G-06).
+    pub fn lacks_generations(&self) -> bool {
+        self.hb.as_ref().is_some_and(|h| {
+            h.road
+                .networks
+                .iter()
+                .any(|n| n.id == "main" && n.generation.is_none())
+        })
     }
     pub fn assign(&mut self, ctx: &mut Ctx, card: Option<Card>) -> Result<()> {
         ensure!(self.valid_main());

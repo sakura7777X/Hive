@@ -63,12 +63,7 @@ pub fn request(
         let live = ctx.app.live.lock().unwrap();
         let old: Vec<_> = devices
             .iter()
-            .filter(|d| {
-                d.valid_main()
-                    && live.contains_key(d.id())
-                    && d.hb.is_some()
-                    && d.reported_generation().is_none()
-            })
+            .filter(|d| d.valid_main() && live.contains_key(d.id()) && d.lacks_generations())
             .map(|d| d.id().to_string())
             .collect();
         if !old.is_empty() {
@@ -243,12 +238,63 @@ pub fn start_delivery(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
+/// A connected device that holds the current assignment but has not run it for this long
+/// gets it again: a push lost to a failed save is never repeated otherwise (review G-01).
+const REDELIVER_AFTER_SECS: i64 = 60;
+
+fn redeliver(ctx: &mut Ctx, r: &Rekey) -> Result<()> {
+    let t = now();
+    if t - r.started_at < REDELIVER_AFTER_SECS {
+        return Ok(());
+    }
+    let live: Vec<DeviceId> = ctx.app.live.lock().unwrap().keys().cloned().collect();
+    for id in live {
+        let Some(d) = Device::find(ctx.db, &id)? else {
+            continue;
+        };
+        let stopped =
+            d.hb.as_ref()
+                .is_some_and(|h| h.road.mode == hive_proto::heartbeat::RoadMode::Stopped);
+        if stopped
+            || !d.valid_main()
+            || !d.assigned(r.generation)
+            || d.reported_generation() == Some(r.generation)
+        {
+            continue;
+        }
+        let mut sent = ctx.app.redelivered.lock().unwrap();
+        if sent
+            .get(&id)
+            .is_some_and(|at| t - at < REDELIVER_AFTER_SECS)
+        {
+            continue;
+        }
+        sent.insert(id.clone(), t);
+        drop(sent);
+        // The stored assignment as it is: no new card, no new revision.
+        ctx.send(
+            &id,
+            hive_proto::ws::ServerFrame::Assignments {
+                assignments: d.assignments(),
+            },
+        );
+    }
+    Ok(())
+}
+
 fn pending(ctx: &mut Ctx) -> Result<Option<(u64, Vec<DeviceId>)>> {
     automatic(ctx)?;
     start_delivery(ctx)?;
-    let Some(r) = load(ctx.db)?.filter(|r| r.state == Phase::SReady) else {
+    let Some(r) = load(ctx.db)? else {
         return Ok(None);
     };
+    // While waiting for the VPS only the VPS holds the new generation, so this resends to it.
+    redeliver(ctx, &r)?;
+    // Once the VPS runs a generation, keep delivering it; `Done` only ends the progress
+    // display, not the work for a device that is still missing it (review G-03).
+    if r.state == Phase::Prepared {
+        return Ok(None);
+    }
     let ids = Device::all(ctx.db)?
         .into_iter()
         .filter(|d| d.valid_main() && !d.assigned(r.generation))

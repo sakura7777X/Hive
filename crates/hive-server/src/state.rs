@@ -35,6 +35,8 @@ pub struct AppState {
     pub pins: Arc<tokio::sync::Semaphore>,
     pub cleanup: tokio::sync::Notify,
     pub rekey: tokio::sync::Notify,
+    /// When each device last got its current road config again (rekey redelivery).
+    pub redelivered: Mutex<HashMap<DeviceId, i64>>,
     /// When this process started (unix seconds). Devices are still reconnecting for a while
     /// after a restart; the standby relay switch waits for them before switching off.
     pub started_at: i64,
@@ -73,6 +75,7 @@ impl AppState {
             pins: Arc::new(tokio::sync::Semaphore::new(2)),
             cleanup: tokio::sync::Notify::new(),
             rekey: tokio::sync::Notify::new(),
+            redelivered: Mutex::default(),
             started_at: crate::now(),
             #[cfg(test)]
             test_dir: None,

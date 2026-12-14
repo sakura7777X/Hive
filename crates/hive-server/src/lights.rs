@@ -111,7 +111,7 @@ pub fn view(d: &Device, generation: u64) -> DeviceView {
                     h.road
                         .networks
                         .iter()
-                        .any(|n| n.id == line && n.generation == Some(0))
+                        .any(|n| n.id == line && n.running && n.generation == Some(0))
                 }),
             })
         } else {
