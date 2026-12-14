@@ -17,6 +17,7 @@ DEV=(a1 b1 b2 x1 c1)
 for i in "${DEV[@]}"; do for j in "${DEV[@]}"; do [[ $i != "$j" ]] && linkcut "$i" "$j"; done; done 2>/dev/null
 start_public p1
 start_public p2
+PUB_SECURE=0 start_public p3   # plain public node, only for shared admission
 
 # --- A: appointment by the throwaway root
 mkdir -p "$H/a1/state"
