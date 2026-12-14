@@ -97,7 +97,8 @@ fn canned(r: &Recorded) -> Response {
             {"id":"abc2","state":"pending","request":{"kind":{"kind":"application","text":"test"}}}
         ]),
         "/ui/v1/local/settings" if r.method == Method::GET => json!({
-            "public_shelf_open":true, "notify_file_arrived":true, "update_window":[1,2]
+            "public_shelf_open":true, "notify_file_arrived":true, "update_window":[1,2],
+            "road_open":{"tcp":[8080],"udp":[5353]}
         }),
         "/ui/v1/local/settings" => r.json(),
         "/ui/v1/local/enroll" => {
@@ -296,7 +297,8 @@ async fn management_mapping_and_read_modify_write() {
     assert_eq!(
         api.take(Method::PUT, "/ui/v1/local/settings").json(),
         json!({
-            "public_shelf_open":false, "notify_file_arrived":true, "update_window":[1,2]
+            "public_shelf_open":false, "notify_file_arrived":true, "update_window":[1,2],
+            "road_open":{"tcp":[8080],"udp":[5353]}
         })
     );
     api.run(&["fallback", "on"], 0).await;
@@ -315,6 +317,37 @@ async fn management_mapping_and_read_modify_write() {
         api.take(Method::POST, "/cli/v1/invite").json(),
         json!({"role":"B","name":"test","ttl_hours":24})
     );
+}
+
+#[tokio::test]
+async fn road_settings_preserve_unspecified_protocol_and_clear_explicitly() {
+    let mut api = Fake::start().await;
+    let path = "/ui/v1/local/settings";
+    let display = api.run(&["settings"], 0).await;
+    api.take(Method::GET, path);
+    let display = String::from_utf8(display.stdout).unwrap();
+    assert!(display.contains("TCP [8080]") && display.contains("UDP [5353]"));
+    for (args, expected) in [
+        (
+            vec!["settings", "--road-tcp", "8080,3389,8080"],
+            json!({"tcp":[3389,8080],"udp":[5353]}),
+        ),
+        (
+            vec!["settings", "--road-tcp", "3389,8080", "--road-udp", "3389"],
+            json!({"tcp":[3389,8080],"udp":[3389]}),
+        ),
+        (vec!["settings", "--road-clear"], json!({"tcp":[],"udp":[]})),
+    ] {
+        api.run(&args, 0).await;
+        api.take(Method::GET, path);
+        let body = api.take(Method::PUT, path).json();
+        assert_eq!(body["road_open"], expected);
+        assert_eq!(body["update_window"], json!([1, 2]));
+    }
+    api.run(&["settings", "--road-clear", "--road-tcp", "80"], 2)
+        .await;
+    api.run(&["settings", "--road-udp", "0"], 2).await;
+    assert!(api.calls.is_empty());
 }
 
 #[tokio::test]
