@@ -3,6 +3,7 @@
  * front desk (`?demo` in development builds only; never shipped as a login bypass).
  */
 import type { Backend, Decision, GrantInput, LocalApi, MetaPatch, RekeyAnswer } from "../api/backend";
+import { demoEnrollLocal } from "./demo-entry";
 import type {
   ActivityPage,
   AuditEvent,
@@ -279,11 +280,13 @@ export class DemoBackend implements Backend {
   private road: RoadOverview;
   private heldItems: HeldItem[];
 
-  constructor(private data: DemoData = "demo") {
+  /** `enrolling`: this computer has not joined yet (the desktop enroll screen). */
+  constructor(private data: DemoData = "demo", opts: { enrolling?: boolean } = {}) {
     this.devs = makeData(data);
     this.road = makeRoad(data);
     this.heldItems = makeHolds(data);
     if (data === "worst") this.settingsValue = { ...this.settingsValue, road_open: { tcp: [3389, 5900], udp: [3389] } };
+    if (opts.enrolling) this.local = demoEnrollLocal(this.local, data);
   }
   private inboxItems: InboxItem[] = [
     {
