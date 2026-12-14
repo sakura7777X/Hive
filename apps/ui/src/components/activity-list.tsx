@@ -1,5 +1,5 @@
 import { Activity, Ban, FileDown, FileUp, FileX, KeyRound, LogIn, type LucideIcon, Pencil, Power, RefreshCw, Shield, ShieldAlert, ShieldOff, Terminal, UserPlus } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import type { AuditEvent, AuditKind } from "../api/types";
 import { cn, formatClock, formatFullClock, humanDuration } from "../lib/utils";
 import { Empty } from "./ui/primitives";
@@ -70,6 +70,45 @@ export interface ActivityEmpty {
   action?: ReactNode;
 }
 
+function ActivitySummary({ text, expanded, onToggle }: { text: string; expanded: boolean; onToggle: () => void }) {
+  const ref = useRef<HTMLParagraphElement>(null);
+  const [clipped, setClipped] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || expanded) return;
+    const measure = () => setClipped(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [text, expanded]);
+  return (
+    <div className="mt-1">
+      <p
+        ref={ref}
+        className={cn(
+          "font-mono text-[11px] leading-relaxed wrap-anywhere",
+          expanded ? "whitespace-pre-wrap text-fg-2" : "line-clamp-2 whitespace-pre-line text-fg-3",
+        )}
+        title={expanded ? undefined : text}
+      >
+        {text}
+      </p>
+      {clipped || expanded ? (
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-expanded={expanded}
+          className="mt-0.5 text-[11px] text-accent-text hover:underline"
+        >
+          {expanded ? "收起" : "展开完整内容"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export function ActivityList({
   events,
   nameOf,
@@ -113,7 +152,6 @@ export function ActivityList({
             ? `${formatFullClock(e.at)}（比本机快约 ${humanDuration(skewSecs)}，可能是设备时钟未同步）`
             : formatFullClock(e.at);
         const summary = e.summary.trim();
-        const expandable = summary.includes("\n") || summary.length > 96;
         const isExpanded = expanded.has(rowKey);
         return (
           <li key={rowKey} className="flex items-start gap-3 px-4 py-3 sm:px-5">
@@ -158,29 +196,7 @@ export function ActivityList({
                   {ahead ? " · 偏快" : ""}
                 </time>
               </div>
-              {summary ? (
-                <div className="mt-1">
-                  <p
-                    className={cn(
-                      "font-mono text-[11px] leading-relaxed wrap-anywhere",
-                      isExpanded ? "whitespace-pre-wrap text-fg-2" : "line-clamp-2 whitespace-pre-line text-fg-3",
-                    )}
-                    title={isExpanded ? undefined : e.summary}
-                  >
-                    {summary}
-                  </p>
-                  {expandable ? (
-                    <button
-                      type="button"
-                      onClick={() => toggle(rowKey)}
-                      aria-expanded={isExpanded}
-                      className="mt-0.5 text-[11px] text-accent-text hover:underline"
-                    >
-                      {isExpanded ? "收起" : "展开完整内容"}
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
+              {summary ? <ActivitySummary text={summary} expanded={isExpanded} onToggle={() => toggle(rowKey)} /> : null}
             </div>
           </li>
         );
