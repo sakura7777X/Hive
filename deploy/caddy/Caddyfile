@@ -7,7 +7,17 @@
 
 {$HIVE_DOMAIN} {
 	header -Server
-	reverse_proxy 127.0.0.1:8080 {
-		header_up X-Forwarded-For {remote_host}
+	# Release files (install scripts, programs, SHA256SUMS, manifest.json) for devices that
+	# cannot download from a private GitHub repository. Put them in /var/www/hive-releases
+	# (readable by the caddy user); nothing secret ever goes there. Remove this block if the
+	# release files live elsewhere.
+	handle_path /releases/* {
+		root * /var/www/hive-releases
+		file_server
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			header_up X-Forwarded-For {remote_host}
+		}
 	}
 }
