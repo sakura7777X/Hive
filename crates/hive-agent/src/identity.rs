@@ -84,7 +84,8 @@ impl std::fmt::Debug for Identity {
 }
 
 impl Identity {
-    /// Create keys if missing and a fresh identity record.
+    /// Create keys if missing and a fresh identity record. Not saved until it is installed
+    /// (`Agent::set_identity`): a code the desk then refuses leaves the old record as it was.
     pub fn create(paths: &Paths, device_id: DeviceId, name: String) -> anyhow::Result<Self> {
         let (key, enc) = load_or_create_keys(paths)?;
         let id = Identity {
@@ -100,7 +101,6 @@ impl Identity {
             chain: None,
             badge: None,
         };
-        id.save(paths)?;
         Ok(id)
     }
 
@@ -243,6 +243,8 @@ mod tests {
             "我的电脑".into(),
         )
         .unwrap();
+        assert!(Identity::load(&paths).unwrap().is_none());
+        id.save(&paths).unwrap();
         let back = Identity::load(&paths).unwrap().unwrap();
         assert_eq!(back.device_id, id.device_id);
         assert_eq!(back.key.public(), id.key.public());
