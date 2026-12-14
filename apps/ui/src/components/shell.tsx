@@ -5,9 +5,9 @@
 import { Activity, Bell, FolderOpen, Inbox, KeyRound, LayoutGrid, Link2, type LucideIcon, Moon, Send, Settings, ShieldAlert, Sun } from "lucide-react";
 import { type ReactNode, useId } from "react";
 import { Link, useLocation } from "wouter";
-import { useSummary, useViewer } from "../api/hooks";
+import { useDeviceName, useSummary, useViewer } from "../api/hooks";
 import type { Feature } from "../api/types";
-import { cn } from "../lib/utils";
+import { cn, timeAgo } from "../lib/utils";
 import { useTheme } from "../lib/theme";
 import { Badge, Button, Popover, PopoverContent, PopoverTrigger, Tip } from "./ui/primitives";
 
@@ -140,6 +140,7 @@ function ThemeToggle() {
 
 function Alerts() {
   const { data: summary } = useSummary();
+  const nameOf = useDeviceName();
   const alerts = summary?.alerts ?? [];
   return (
     <Popover>
@@ -158,7 +159,11 @@ function Alerts() {
             alerts.map((a) => (
               <div key={a.id} className="border-b border-line px-4 py-3 last:border-0">
                 <p className={cn("text-[13px] font-medium", a.level === "critical" ? "text-bad" : a.level === "warning" ? "text-warn" : "text-fg-1")}>{a.title}</p>
-                <p className="mt-0.5 text-xs text-fg-3">{a.body}</p>
+                {a.body ? <p className="mt-0.5 text-xs text-fg-2">{a.body}</p> : null}
+                <p className="mt-0.5 text-xs text-fg-3 [overflow-wrap:anywhere]">
+                  {a.device ? `${nameOf(a.device)} · ` : ""}
+                  {timeAgo(a.at, summary?.server_time)}
+                </p>
               </div>
             ))
           )}

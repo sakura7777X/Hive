@@ -80,7 +80,7 @@ pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result
     )?;
     ctx.notify(
         "rollout",
-        "Rollout started",
+        "开始推送更新",
         Some(&a.device_id),
         NotifyLevel::Warning,
     )?;
@@ -120,7 +120,7 @@ pub fn report_version(
             d.update = None;
             ctx.notify(
                 "rollback",
-                "Version changed after update",
+                "更新没成功，设备已换回原版本",
                 Some(d.id()),
                 NotifyLevel::Warning,
             )?;

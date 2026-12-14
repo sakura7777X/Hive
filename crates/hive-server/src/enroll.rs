@@ -176,7 +176,7 @@ pub async fn enroll(
             )?;
             ctx.notify(
                 "enroll",
-                "New device awaiting approval",
+                "新设备申请入网",
                 Some(&e.device),
                 NotifyLevel::Warning,
             )?;

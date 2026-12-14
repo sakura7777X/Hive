@@ -55,7 +55,7 @@ pub fn publish(ctx: &mut Ctx, notice: RevocationNotice, released: bool) -> Resul
                     "INSERT INTO holds(nonce,notice,at) VALUES(?,?,?)",
                     params![r.id.as_str(), json(&notice)?, now()],
                 )?;
-                let title = format!("Revocation held #{}", ctx.db.last_insert_rowid());
+                let title = format!("吊销已拦下，等本人放行（#{}）", ctx.db.last_insert_rowid());
                 ctx.notify("held", &title, Some(d.id()), NotifyLevel::Critical)?;
                 return ctx.audit(AuditKind::Revoke, actor.as_ref(), Some(d.id()), &title);
             }
@@ -73,12 +73,7 @@ pub fn publish(ctx: &mut Ctx, notice: RevocationNotice, released: bool) -> Resul
         Some(d.id()),
         "Device revoked",
     )?;
-    ctx.notify(
-        "revoked",
-        "Device revoked",
-        Some(d.id()),
-        NotifyLevel::Critical,
-    )?;
+    ctx.notify("revoked", "设备已吊销", Some(d.id()), NotifyLevel::Critical)?;
     apply(ctx, set)
 }
 pub fn restore(ctx: &mut Ctx, restore: Signed<Restore>) -> Result<()> {
@@ -91,7 +86,7 @@ pub fn restore(ctx: &mut Ctx, restore: Signed<Restore>) -> Result<()> {
             && set.add_restore(&restore, root)?
     );
     ctx.audit(AuditKind::Restore, None, None, "Root restore")?;
-    ctx.notify("restore", "Root restore", None, NotifyLevel::Critical)?;
+    ctx.notify("restore", "已用房产证恢复设备", None, NotifyLevel::Critical)?;
     apply(ctx, set)
 }
 fn apply(ctx: &mut Ctx, set: RevocationSet) -> Result<()> {
