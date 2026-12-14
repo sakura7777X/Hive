@@ -99,6 +99,11 @@ fn main() -> anyhow::Result<()> {
                     std::fs::write(&config_path, toml::to_string_pretty(&cfg)?)?;
                 }
                 hive_agent::service::install(&exe, &config_path)?;
+                hive_agent::service::wait_until_ready(
+                    &cfg,
+                    hive_agent::service::INSTALL_READY_TIMEOUT,
+                )
+                .await?;
                 println!("Hive agent installed and started.");
                 Ok(())
             }
