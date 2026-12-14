@@ -313,7 +313,10 @@ async fn handshake_and_cline_isolation() {
     assert_eq!(relay.kind, NetKind::Relay);
     assert_eq!(relay.ipv4, "");
     assert_eq!(relay.relay_data, RelayData::Normal);
-    assert_eq!(relay.relay_network_whitelist.as_ref().unwrap(), &["hv-123"]);
+    // The private line and the main network itself (else the relay says "avoid me").
+    let list = relay.relay_network_whitelist.as_ref().unwrap();
+    assert!(list.contains(&"hv-123".to_string()) && list.contains(&relay.network_name));
+    assert_eq!(list.len(), 2);
     assert_eq!(relay.listeners, ["tcp://0.0.0.0:11020"]);
     assert_eq!(relay.peers[0].uri, "tcp://127.0.0.1:11010");
     assert!(matches!(relay.auth, RoadAuth::Secret { .. }));

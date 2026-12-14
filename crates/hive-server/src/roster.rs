@@ -204,6 +204,10 @@ impl Device {
         if vps && road.relay_port != 0 && fallback::load(ctx.db)?.state.enabled {
             let (_, network_secret): (String, String) =
                 get(ctx.db, "system", "main")?.context("missing network")?;
+            // The main network itself must be on the list: a node whose own network is
+            // missing from its whitelist tells everyone to avoid it for data, and the black
+            // hole stays (lab: docs/findings/easytier-netns-lab.md §7).
+            let carries = relay_whitelist(ctx.db, &network_name)?;
             relay = Some(NetworkAssignment {
                 id: "relay".into(),
                 kind: NetKind::Relay,
@@ -224,7 +228,7 @@ impl Device {
                 relay_data: RelayData::Normal,
                 private_mode: false,
                 secure_mode: true,
-                relay_network_whitelist: Some(whitelist(ctx.db)?),
+                relay_network_whitelist: Some(carries),
                 phase: AssignmentPhase::Active,
                 revision: self.revision,
             });
@@ -339,6 +343,14 @@ fn bootstrap_peers(ctx: &Ctx, vps: bool) -> Vec<BootstrapPeer> {
     let mut seen = HashSet::new();
     peers.retain(|p| seen.insert(p.uri.clone()));
     peers
+}
+/// Networks the standby relay carries data for: the main network and every private line.
+fn relay_whitelist(db: &Connection, main: &str) -> Result<Vec<String>> {
+    let mut names = whitelist(db)?;
+    names.push(main.to_string());
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 fn whitelist(db: &Connection) -> Result<Vec<String>> {
     let mut names: Vec<_> = Device::all(db)?
