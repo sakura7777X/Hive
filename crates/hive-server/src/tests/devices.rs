@@ -810,7 +810,7 @@ async fn devices_seeing_each_other_only_through_the_vps_main_node_are_cut_off() 
         .await
         .unwrap();
     assert_eq!(obs.unreachable.len(), 1, "{obs:?}");
-    // Once one side reaches the other through the standby relay, the pair is fine.
+    // One side reaching the other is not enough (lab, bug 4): b2 still cannot reach b1.
     send(
         &mut w1,
         D::Heartbeat {
@@ -821,6 +821,31 @@ async fn devices_seeing_each_other_only_through_the_vps_main_node_are_cut_off() 
     for _ in 0..100 {
         let reached = l
             .device(b1.id())
+            .await
+            .hb
+            .is_some_and(|h| h.road.networks[0].peers[0].path == PathKind::Fallback);
+        if reached {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let obs = l
+        .app
+        .tx(move |ctx| crate::fallback::observe(ctx, t))
+        .await
+        .unwrap();
+    assert_eq!(obs.unreachable.len(), 1, "one-sided: {obs:?}");
+    // Both sides through the standby relay: fine.
+    send(
+        &mut w2,
+        D::Heartbeat {
+            hb: beat(&b2, &b1, PathKind::Fallback),
+        },
+    )
+    .await;
+    for _ in 0..100 {
+        let reached = l
+            .device(b2.id())
             .await
             .hb
             .is_some_and(|h| h.road.networks[0].peers[0].path == PathKind::Fallback);

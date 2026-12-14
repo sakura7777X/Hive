@@ -266,7 +266,9 @@ pub(crate) fn observe(ctx: &Ctx, t: i64) -> Result<Observation> {
     let mut obs = Observation::default();
     for (i, a) in online.iter().enumerate() {
         for b in &online[i + 1..] {
-            if !reaches(a, b, "main") && !reaches(b, a, "main") {
+            // Either side not reaching the other is enough: a device can still list a
+            // leftover route to someone who can no longer reach it (lab, bug 4).
+            if !(reaches(a, b, "main") && reaches(b, a, "main")) {
                 obs.unreachable.insert(
                     format!("{} ↔ {}", a.id(), b.id()),
                     (

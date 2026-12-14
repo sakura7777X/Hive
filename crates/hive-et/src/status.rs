@@ -60,6 +60,14 @@ pub fn net_status(
     connectors: &[ConnectorRow],
     hints: &PathHints,
 ) -> NetStatus {
+    // A neighbour counts only while there is a live connection to it: after a drop, v2.6.4
+    // keeps the route row ("PublicServer_p1 len=1 DIRECT") while the connector is still
+    // reconnecting, and `peer list` shows no tunnel protocol (lab, bug 4).
+    let live = |host: &str| {
+        peers
+            .iter()
+            .any(|p| p.hostname == host && p.tunnel_proto.is_some())
+    };
     let mut links = Vec::new();
     let mut relays = Vec::new();
     for r in routes {
@@ -69,13 +77,13 @@ pub fn net_status(
         match kind_of(&r.hostname, hints) {
             NodeKind::Member => {}
             NodeKind::Public(name) => {
-                if r.path_len == 1 {
+                if r.path_len == 1 && live(&r.hostname) {
                     relays.push(name);
                 }
                 continue;
             }
             NodeKind::Standby => {
-                if r.path_len == 1 {
+                if r.path_len == 1 && live(&r.hostname) {
                     relays.push(RELAY_HOSTNAME.to_string());
                 }
                 continue;
@@ -83,10 +91,20 @@ pub fn net_status(
             NodeKind::VpsShared => continue,
         }
         let peer = peers.iter().find(|p| p.hostname == r.hostname);
+        // The first hop must be a live connection, or the route is a leftover.
+        let first_hop = match (&r.next_hop_hostname, r.path_len) {
+            (Some(hop), 2..) => hop.as_str(),
+            _ => r.hostname.as_str(),
+        };
+        let path = if live(first_hop) {
+            classify(r, hints)
+        } else {
+            PathKind::Unreachable
+        };
         links.push(PeerLink {
             device: DeviceId::parse(&r.hostname).ok(),
             ipv4: r.ipv4.clone(),
-            path: classify(r, hints),
+            path,
             // `peer list` latency is real only for neighbours; for relayed peers v2.6.4
             // shows placeholders like 501 / 1000 ms (lab §3), so use the route's estimate.
             latency_ms: if r.path_len <= 1 {
@@ -165,6 +183,46 @@ mod tests {
         }
     }
 
+    fn live(host: &str) -> PeerRow {
+        PeerRow {
+            peer_id: "1".into(),
+            ipv4: None,
+            hostname: host.into(),
+            cost: "p2p".into(),
+            latency_ms: Some(3.0),
+            loss_rate: None,
+            rx_bytes: None,
+            tx_bytes: None,
+            tunnel_proto: Some("tcp".into()),
+            version: None,
+        }
+    }
+
+    #[test]
+    fn leftover_routes_without_a_live_connection_do_not_count() {
+        let hints = PathHints::default();
+        let routes = vec![
+            route("PublicServer_p1", None, 1),
+            route("b2-7f3a", Some("PublicServer_p1"), 2),
+            route("x1-0001", None, 1),
+        ];
+        // p1's connector is reconnecting: no tunnel; x1 is a live neighbour.
+        let mut stale = live("PublicServer_p1");
+        stale.tunnel_proto = None;
+        let st = net_status(
+            "main",
+            true,
+            None,
+            &[stale, live("x1-0001")],
+            &routes,
+            &[],
+            &hints,
+        );
+        assert!(st.relays.is_empty(), "not hanging on p1 any more");
+        assert_eq!(st.peers[0].path, PathKind::Unreachable, "via a dead p1");
+        assert_eq!(st.peers[1].path, PathKind::Direct);
+    }
+
     #[test]
     fn classifies_paths_and_lists_relays() {
         let hints = PathHints {
@@ -185,11 +243,15 @@ mod tests {
             url: "tcp://public.example:11010".into(),
             connected: true,
         }];
+        let peers: Vec<PeerRow> = ["b2-7f3a", "hive-relay", "PublicServer_node-cn-1", "s1-0001"]
+            .into_iter()
+            .map(live)
+            .collect();
         let st = net_status(
             "main",
             true,
             Some("10.88.0.7".into()),
-            &[],
+            &peers,
             &routes,
             &conns,
             &hints,
@@ -227,7 +289,11 @@ mod tests {
             route("PublicServer_hive-relay", None, 1),
             route("PublicServer_s1-0001", None, 1),
         ];
-        let st = net_status("cline:c7-ab12", true, None, &[], &routes, &[], &hints);
+        let peers: Vec<PeerRow> = ["PublicServer_hive-relay", "PublicServer_s1-0001"]
+            .into_iter()
+            .map(live)
+            .collect();
+        let st = net_status("cline:c7-ab12", true, None, &peers, &routes, &[], &hints);
         assert_eq!(st.peers.len(), 2);
         assert_eq!(st.peers[0].path, PathKind::Fallback);
         assert_eq!(st.peers[1].path, PathKind::Unreachable, "control only");
