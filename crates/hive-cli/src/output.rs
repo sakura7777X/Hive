@@ -49,14 +49,26 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
     }
     match command {
         Exec(_) => (),
-        Status { dev: None } | Enroll { .. } => println!(
-            "本机 {}  已入网：{}  前台已连接：{}  道路：{}  版本：{}",
-            text(&v["device_id"]),
-            text(&v["enrolled"]),
-            text(&v["desk_connected"]),
-            text(&v["road"]["mode"]),
-            text(&v["agent_version"])
-        ),
+        Status { dev: None } | Enroll { .. } => {
+            println!(
+                "本机 {}  已入网：{}  前台已连接：{}  道路：{}  版本：{}",
+                text(&v["device_id"]),
+                text(&v["enrolled"]),
+                text(&v["desk_connected"]),
+                text(&v["road"]["mode"]),
+                text(&v["agent_version"])
+            );
+            match v["enroll_failed"]["reason"].as_str() {
+                Some("rejected") => {
+                    println!("上次的入网申请被拒绝了；需要的话请向管理员要一个新的邀请码。")
+                }
+                Some("expired") => {
+                    println!("上次的邀请码在批准前过期了；请向管理员要一个新的邀请码。")
+                }
+                _ if !v["pending_since"].is_null() => println!("正在等待批准。"),
+                _ => (),
+            }
+        }
         Status { dev: Some(_) } => println!(
             "设备 {}  主机：{}  道路：{}  版本：{}",
             text(&v["device_id"]),
