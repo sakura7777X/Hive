@@ -395,6 +395,14 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
     // ---- flags
     let _ = writeln!(t, "\n[flags]");
     let _ = writeln!(t, "no_tun = {}", o.no_tun || relay);
+    // Windows: a fixed adapter name per network. EasyTier names its firewall rules after the
+    // adapter and replaces same-named rules on start, but removes them only on a clean exit;
+    // with its random default name every service restart or killed process left 8 more rules
+    // behind (found on the real network). macOS needs `utunN` names, and on Linux the
+    // adapter disappears with the process, so they keep EasyTier's default.
+    if cfg!(windows) && !(o.no_tun || relay) {
+        let _ = writeln!(t, "dev_name = {}", q(&format!("hive-{instance}")));
+    }
     let _ = writeln!(t, "private_mode = {}", a.private_mode);
     let _ = writeln!(t, "disable_upnp = {}", o.disable_upnp);
     if a.relay_data == RelayData::ControlOnly {
@@ -625,6 +633,29 @@ mod tests {
             r.toml
                 .contains("tcp_whitelist = [\"7443\"]\nudp_whitelist = [\"9\"]")
         );
+    }
+
+    #[test]
+    fn windows_adapters_keep_one_name_per_network() {
+        let tun = |a: &NetworkAssignment| {
+            let r = render(a, &NodeOptions::new("x1-0001", false, 7443)).unwrap();
+            let parsed: toml::Table = r.toml.parse().expect("valid toml");
+            parsed["flags"]
+                .get("dev_name")
+                .map(|v| v.as_str().unwrap().to_owned())
+        };
+        let mut line = main_member();
+        line.id = "cline:c7-ab12".into();
+        let (main, line) = (tun(&main_member()), tun(&line));
+        if cfg!(windows) {
+            assert_eq!(main.as_deref(), Some("hive-main"));
+            assert_eq!(line.as_deref(), Some("hive-cline-c7-ab12"));
+        } else {
+            assert_eq!((main, line), (None, None));
+        }
+        // No adapter without TUN, so no name either.
+        let r = render(&main_member(), &NodeOptions::new("x1-0001", true, 7443)).unwrap();
+        assert!(!r.toml.contains("dev_name"));
     }
 
     #[test]
