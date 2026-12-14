@@ -8,7 +8,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hive_crypto::DeviceKey;
-use hive_proto::envelope::{Letter, Reply};
+use hive_proto::envelope::{ErrorBody, Letter, Reply};
 use hive_proto::exec::ExecEvent;
 use hive_proto::signed::Signed;
 
@@ -46,6 +46,14 @@ impl PeerClient {
         Ok(Self { http: b.build()? })
     }
 
+    /// The peer itself answered with a typed error. That answer is final: sending the same
+    /// letter again through the front desk reaches the same device and only hides the
+    /// reason (on the real network a 403 came back as 502/422 after the detour). Only a
+    /// failed delivery (no connection, timeout, TLS) is worth the detour.
+    pub fn answered(e: &anyhow::Error) -> bool {
+        e.downcast_ref::<ErrorBody>().is_some()
+    }
+
     fn url(ip: IpAddr, port: u16, path: &str) -> String {
         match ip {
             IpAddr::V4(v4) => format!("https://{v4}:{port}{path}"),
@@ -59,6 +67,10 @@ impl PeerClient {
         }
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
+        // The peer's own typed refusal (e.g. forbidden): keep it typed, see `answered`.
+        if let Ok(body) = serde_json::from_str::<ErrorBody>(&text) {
+            return Err(body.into());
+        }
         anyhow::bail!(
             "peer answered {status}: {}",
             text.chars().take(300).collect::<String>()
@@ -178,5 +190,36 @@ impl PeerClient {
             .send()
             .await?;
         Ok(Self::check(resp).await?.json().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hive_proto::envelope::ErrorCode;
+
+    fn response(status: u16, body: &str) -> reqwest::Response {
+        axum::http::Response::builder()
+            .status(status)
+            .body(body.to_owned())
+            .unwrap()
+            .into()
+    }
+
+    #[tokio::test]
+    async fn a_typed_refusal_is_final_and_a_bare_failure_is_not() {
+        let refused = r#"{"code":"forbidden","message":"c1 may not use files.public here"}"#;
+        let e = PeerClient::check(response(403, refused)).await.unwrap_err();
+        assert!(PeerClient::answered(&e));
+        assert_eq!(
+            e.downcast_ref::<ErrorBody>().unwrap().code,
+            ErrorCode::Forbidden
+        );
+        // A proxy's or an old peer's plain error page is not the device's answer.
+        let e = PeerClient::check(response(502, "Bad Gateway"))
+            .await
+            .unwrap_err();
+        assert!(!PeerClient::answered(&e));
+        assert!(PeerClient::check(response(200, "{}")).await.is_ok());
     }
 }

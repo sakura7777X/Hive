@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::agent::{Agent, BusyGuard};
 use crate::desk::DeskAnswer;
 use crate::outgoing::{self, Target, build, grant_for, into_result};
+use crate::peer_client::PeerClient;
 
 fn file_cap(me: &DeviceId, folder: &Folder, op: FileOp) -> Capability {
     files_capability(folder, op, me, true)
@@ -224,6 +225,7 @@ pub(crate) async fn put_during(
                 let v = into_result(hive_crypto::verify_reply(&r, &t.pubkey, &letter_id)?)?;
                 return Ok(serde_json::from_value(v)?);
             }
+            Err(e) if PeerClient::answered(&e) => return Err(e),
             Err(e) => tracing::info!("road upload to {to} failed ({e}); using the front desk"),
         }
     }
@@ -301,6 +303,7 @@ pub(crate) async fn get_during(
     if let (Some(ip), Some(pc)) = (t.ip.filter(|_| !agent.road.is_stopped()), agent.peers()) {
         match pc.get(ip, t.port, &letter).await {
             Ok(resp) => return Ok(resp.bytes().await?.to_vec()),
+            Err(e) if PeerClient::answered(&e) => return Err(e),
             Err(e) => tracing::info!("road download from {to} failed ({e}); using the front desk"),
         }
     }
@@ -367,6 +370,7 @@ pub async fn exec(
         match (res, result) {
             (_, Some(r)) => return Ok(r),
             (Ok(()), None) => anyhow::bail!("the command ended without a result"),
+            (Err(e), _) if PeerClient::answered(&e) => return Err(e),
             (Err(e), _) => tracing::info!("road exec on {to} failed ({e}); using the front desk"),
         }
     }

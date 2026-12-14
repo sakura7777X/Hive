@@ -83,6 +83,7 @@ pub async fn send(agent: &Agent, t: &Target, letter: Letter) -> anyhow::Result<R
     if let (Some(ip), Some(pc)) = (road_up(agent, t), agent.peers()) {
         match pc.letter(ip, t.port, &letter).await {
             Ok(r) => return Ok(hive_crypto::verify_reply(&r, &t.pubkey, &letter_id)?),
+            Err(e) if crate::peer_client::PeerClient::answered(&e) => return Err(e),
             Err(e) => tracing::info!("road to {} failed ({e}); trying the front desk", t.id),
         }
     }
