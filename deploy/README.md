@@ -34,7 +34,7 @@ Cloudflare 令牌只给“这个域名的 DNS 编辑”权限。令牌只放在 
 
 配置里与道路有关的几项（`hive-server.toml` 的 `[road]`）：
 
-- `peers`：公益节点。**只能填开了安全模式的节点**（实测：没开安全模式的节点会拒绝我们的设备，见 `docs/findings/easytier-netns-lab.md` §2.2）。没有合适的就留空，设备会自动连 VPS 的介绍人。
+- `peers`：公益节点。**只能填开了安全模式的节点**（没开的会拒绝我们的设备）。先用 `tools/lab/probe-relays.ps1 -Relays <地址,…>` 测一遍，只填“两台设备经它互相找到”的；2026-12-14 测过能用的见 `docs/findings/community-relays.md`。没有合适的就留空，设备会自动连 VPS 的介绍人。
 - `relay_port`：备用中继端口，默认 11020。
 - `cli_bin`：EasyTier 命令行的路径（VPS 上由第 3 步装好）。
 
