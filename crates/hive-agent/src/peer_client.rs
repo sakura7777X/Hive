@@ -30,6 +30,7 @@ impl PeerClient {
         let tls = crate::tls::client_config(key, pins)?;
         let mut b = reqwest::Client::builder()
             .use_preconfigured_tls(tls)
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(60))
             .no_proxy();
@@ -144,6 +145,21 @@ impl PeerClient {
             }
         }
         Ok(())
+    }
+
+    pub(crate) async fn line_download(
+        &self,
+        ip: IpAddr,
+        port: u16,
+        request: &crate::update::LineDownload,
+    ) -> anyhow::Result<reqwest::Response> {
+        self.http
+            .post(Self::url(ip, port, "/peer/v1/line/update"))
+            .json(request)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("private line download failed"))
     }
 
     /// C → its B: enrollment over the private line (no badge yet).

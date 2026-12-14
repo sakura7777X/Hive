@@ -1,7 +1,7 @@
 //! Shared state of the running agent and its main loop.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use hive_crypto::{ReplayCache, RevocationSet};
@@ -31,9 +31,10 @@ pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Work in progress (for heartbeats and idle detection).
 #[derive(Default)]
 pub struct BusyCounters {
-    pub transfers: AtomicU32,
-    pub execs: AtomicU32,
+    transfers: Arc<AtomicU32>,
+    execs: Arc<AtomicU32>,
     pub shells: AtomicU32,
+    gate: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl BusyCounters {
@@ -42,24 +43,52 @@ impl BusyCounters {
             transfers: self.transfers.load(Ordering::Relaxed),
             execs: self.execs.load(Ordering::Relaxed),
             shells: self.shells.load(Ordering::Relaxed),
-            user_idle_secs: None,
+            user_idle_secs: crate::idle::user_idle_secs(),
         }
+    }
+
+    pub(crate) async fn transfer(&self) -> BusyGuard {
+        self.start(&self.transfers).await
+    }
+
+    pub(crate) async fn exec(&self) -> BusyGuard {
+        self.start(&self.execs).await
+    }
+
+    async fn start(&self, counter: &Arc<AtomicU32>) -> BusyGuard {
+        let permit = self.gate.clone().read_owned().await;
+        counter.fetch_add(1, Ordering::Relaxed);
+        BusyGuard {
+            counter: counter.clone(),
+            _permit: permit,
+        }
+    }
+
+    pub(crate) fn reserve(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        let permit = self.gate.try_write().ok()?;
+        (self.shells.load(Ordering::Relaxed) == 0).then_some(permit)
     }
 }
 
 /// RAII guard for one busy unit.
-pub struct BusyGuard<'a>(&'a AtomicU32);
+pub(crate) struct BusyGuard {
+    counter: Arc<AtomicU32>,
+    _permit: tokio::sync::OwnedRwLockReadGuard<()>,
+}
 
-impl<'a> BusyGuard<'a> {
-    pub fn new(c: &'a AtomicU32) -> Self {
-        c.fetch_add(1, Ordering::Relaxed);
-        Self(c)
+impl BusyGuard {
+    pub(crate) fn until_sent(self, body: axum::body::Body) -> axum::body::Body {
+        use futures::StreamExt;
+        axum::body::Body::from_stream(body.into_data_stream().map(move |chunk| {
+            let _hold = &self;
+            chunk
+        }))
     }
 }
 
-impl Drop for BusyGuard<'_> {
+impl Drop for BusyGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.counter.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -76,16 +105,24 @@ pub struct Agent {
     pub revocations: RwLock<RevocationSet>,
     pub replay: Mutex<ReplayCache>,
     pub busy: BusyCounters,
+    pub(crate) calm: Mutex<crate::idle::Calm>,
     pub execs: Mutex<HashMap<String, (DeviceId, CancellationToken)>>,
     pub ui_events: broadcast::Sender<UiEvent>,
     pub notifications: Mutex<VecDeque<Notification>>,
     pub clock_skew: AtomicI64,
     pub hb_seq: AtomicU64,
     pub last_metrics: Mutex<Option<Metrics>>,
+    pub(crate) local_bound: AtomicBool,
+    pub(crate) confirmed: AtomicBool,
+    pub(crate) installing: tokio::sync::Mutex<()>,
+    pub(crate) update_ready: tokio::sync::Notify,
+    pub(crate) rollback_order: Option<hive_proto::Nonce>,
+    pub(crate) update_key: Option<hive_proto::PublicKey>,
     pub local_token: String,
     /// Open dashboard event streams of the desktop app (drives `UiSubscribe`).
     pub ui_subscribers: AtomicUsize,
     identity: RwLock<Option<Identity>>,
+    identity_changed: tokio::sync::Notify,
     peers: RwLock<Option<PeerClient>>,
     settings: RwLock<LocalSettings>,
     next_note: AtomicU64,
@@ -127,15 +164,24 @@ impl Agent {
             revocations: RwLock::new(revocations),
             replay: Mutex::new(ReplayCache::new(100_000)),
             busy: BusyCounters::default(),
+            calm: Mutex::default(),
             execs: Mutex::new(HashMap::new()),
             ui_events,
             notifications: Mutex::new(VecDeque::new()),
             clock_skew: AtomicI64::new(0),
             hb_seq: AtomicU64::new(0),
             last_metrics: Mutex::new(None),
+            local_bound: AtomicBool::new(false),
+            confirmed: AtomicBool::new(false),
+            installing: tokio::sync::Mutex::new(()),
+            update_ready: tokio::sync::Notify::new(),
+            rollback_order: crate::startup::rollback_order(),
+            update_key: crate::update::BUILTIN_UPDATE_KEY
+                .and_then(|s| hive_proto::PublicKey::parse(s).ok()),
             local_token,
             ui_subscribers: AtomicUsize::new(0),
             identity: RwLock::new(None),
+            identity_changed: tokio::sync::Notify::new(),
             peers: RwLock::new(None),
             settings: RwLock::new(settings),
             next_note: AtomicU64::new(1),
@@ -151,6 +197,19 @@ impl Agent {
 
     pub fn identity(&self) -> Option<Identity> {
         self.identity.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(crate) async fn wait_role(&self) -> hive_proto::Role {
+        loop {
+            if let Some(role) = self
+                .identity()
+                .filter(Identity::is_ready)
+                .and_then(|i| i.role())
+            {
+                return role;
+            }
+            self.identity_changed.notified().await;
+        }
     }
 
     /// Install a (new) identity: saves it, refreshes the peer client and folders.
@@ -175,6 +234,7 @@ impl Agent {
         }
         if let Ok(mut g) = self.identity.write() {
             *g = Some(id);
+            self.identity_changed.notify_one();
         }
     }
 
@@ -301,6 +361,8 @@ impl Agent {
             seq: self.hb_seq.fetch_add(1, Ordering::Relaxed),
             at: crate::now(),
             agent_version: AGENT_VERSION.into(),
+            update_confirmed: self.confirmed.load(Ordering::Acquire),
+            rollback_order: self.rollback_order.clone(),
             platform: Platform::current(),
             hostname: crate::heartbeat::hostname(),
             metrics,

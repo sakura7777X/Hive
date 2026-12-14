@@ -158,6 +158,12 @@ pub enum ServerFrame {
     Rollout {
         manifest: Signed<ReleaseManifest>,
         order: Signed<RolloutOrder>,
+        #[serde(default)]
+        stage: Option<usize>,
+        #[serde(default)]
+        targets: Vec<DeviceId>,
+        #[serde(default)]
+        issuer_chain: Option<BadgeChain>,
     },
     Notify {
         notification: Notification,
@@ -180,6 +186,8 @@ pub enum DeviceFrame {
         chain: BadgeChain,
         sig: SignatureBytes,
         agent_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rollback_order: Option<Nonce>,
         platform: Platform,
         hostname: String,
         /// The port this agent's peer API listens on (others reach it there over the road).

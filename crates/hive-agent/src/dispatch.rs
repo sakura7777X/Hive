@@ -18,7 +18,7 @@ use hive_proto::policy::{Capability, files_capability, may_delete_entry};
 use hive_proto::signed::Signed;
 use serde::de::DeserializeOwned;
 
-use crate::agent::{Agent, BusyGuard};
+use crate::agent::Agent;
 use crate::identity::Identity;
 
 /// How a letter arrived.
@@ -299,6 +299,7 @@ async fn handle_inner(
             Ok((serde_json::to_value(listing).unwrap_or_default(), None))
         }
         Action::FilesGet => {
+            let _busy = agent.busy.transfer().await;
             // Streaming over the road is done by the peer API; here only desk relays (small files).
             let p: GetParams = params(&env.params)?;
             let cap = files_cap(agent, &me, &p.folder, FileOp::Get, &caller, &p.path)?;
@@ -344,6 +345,7 @@ async fn handle_inner(
             Ok((serde_json::json!({ "size": size }), Some(out)))
         }
         Action::FilesPut => {
+            let _busy = agent.busy.transfer().await;
             let p: PutParams = params(&env.params)?;
             let cap = files_cap(agent, &me, &p.folder, FileOp::Put, &caller, &p.path)?;
             let c = check(agent, opened, id, me, cap)?;
@@ -480,7 +482,6 @@ pub async fn put_bytes(
         .shelves
         .folder(&p.folder, c.me.role)
         .map_err(|e| err(e.code(), e.to_string()))?;
-    let _busy = BusyGuard::new(&agent.busy.transfers);
     let caller = c.opened.sender.device_id();
     let r = agent
         .shelves
@@ -527,6 +528,7 @@ pub async fn run_exec(
     p: &ExecParams,
     events: Option<tokio::sync::mpsc::Sender<hive_proto::exec::ExecEvent>>,
 ) -> hive_proto::exec::ExecResult {
+    let _busy = agent.busy.exec().await;
     let token = tokio_util::sync::CancellationToken::new();
     let key = c.opened.envelope.id.as_str().to_string();
     if let Ok(mut m) = agent.execs.lock() {
@@ -535,7 +537,6 @@ pub async fn run_exec(
             (c.opened.sender.device_id().clone(), token.clone()),
         );
     }
-    let _busy = BusyGuard::new(&agent.busy.execs);
     let started = crate::now();
     let result = crate::exec::run(p, agent.cfg.exec_user.as_deref(), token, events).await;
     if let Ok(mut m) = agent.execs.lock() {

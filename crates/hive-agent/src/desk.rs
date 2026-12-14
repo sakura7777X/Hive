@@ -274,6 +274,7 @@ async fn session(
         chain,
         sig: id.key.sign_raw(&ws_auth_message(&nonce, &id.device_id)),
         agent_version: AGENT_VERSION.into(),
+        rollback_order: agent.rollback_order.clone(),
         platform: Platform::current(),
         hostname: crate::heartbeat::hostname(),
         peer_port: Some(agent.cfg.peer_port),
@@ -528,8 +529,17 @@ async fn handle_frame(agent: Arc<Agent>, tx: mpsc::Sender<DeviceFrame>, frame: S
                 }
             }
         }
-        ServerFrame::Rollout { manifest, order } => {
-            crate::update::offer(&agent, manifest, order).await
+        ServerFrame::Rollout {
+            manifest,
+            order,
+            stage,
+            targets,
+            issuer_chain,
+        } => {
+            if crate::update::offer(&agent, manifest, order, stage, targets, issuer_chain).is_err()
+            {
+                tracing::warn!("invalid rollout delivery");
+            }
         }
         ServerFrame::Notify { notification } => {
             let _ = agent
@@ -564,7 +574,7 @@ pub async fn heartbeat_loop(agent: Arc<Agent>) {
         if !due && sig == last_sig {
             continue;
         }
-        let metrics = tokio::task::block_in_place(|| sampler.sample());
+        let metrics = tokio::task::block_in_place(|| sampler.sample_for(&agent));
         if let Some(hb) = agent.heartbeat_with(metrics, road) {
             agent.desk.send(DeviceFrame::Heartbeat { hb });
             last_sent = Some(tokio::time::Instant::now());

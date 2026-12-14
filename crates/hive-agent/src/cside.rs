@@ -37,6 +37,8 @@ pub struct LineSyncResponse {
     /// A newer private-line config (a fresh road credential) to switch to.
     #[serde(default)]
     pub road: Option<NetworkAssignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_offer: Option<crate::update::Offer>,
 }
 
 /// A C switched to a new line config and has not reached its B with it yet.
@@ -69,26 +71,36 @@ fn acceptable_update(current: &NetworkAssignment, new: &NetworkAssignment) -> bo
         && new.revision > current.revision
 }
 
+pub(crate) async fn request(
+    agent: &Agent,
+    metrics: hive_proto::heartbeat::Metrics,
+) -> Option<(crate::identity::ManagerLink, LineSyncRequest)> {
+    let id = agent.identity()?;
+    let hb = agent.heartbeat(metrics).await?;
+    Some((
+        id.manager_link?,
+        LineSyncRequest {
+            hb: id.key.sign(&hb),
+            chain: id.chain?,
+            road_revision: line_assignment(agent).map(|a| a.revision),
+        },
+    ))
+}
+
 pub async fn run(agent: Arc<Agent>) {
     let mut sampler = crate::heartbeat::Sampler::new(&agent.paths.shelves);
     let mut tick = tokio::time::interval(Duration::from_secs(hive_proto::limits::HEARTBEAT_SECS));
     let mut switch: Option<Switch> = None;
     loop {
         tick.tick().await;
-        let Some(id) = agent.identity() else { continue };
-        let (Some(link), Some(chain)) = (id.manager_link.clone(), id.chain.clone()) else {
-            continue;
-        };
-        let metrics = tokio::task::block_in_place(|| sampler.sample());
-        let Some(hb) = agent.heartbeat(metrics).await else {
+        let metrics = tokio::task::block_in_place(|| sampler.sample_for(&agent));
+        let Some((link, req)) = request(&agent, metrics).await else {
             continue;
         };
         let Some(pc) = agent.peers() else { continue };
         let Ok(ip) = link.b_ip.parse() else { continue };
-        let req = LineSyncRequest {
-            hb: id.key.sign(&hb),
-            chain,
-            road_revision: line_assignment(&agent).map(|a| a.revision),
+        let Some(me) = agent.identity().map(|i| i.device_id) else {
+            continue;
         };
         match pc
             .line_post::<_, LineSyncResponse>(ip, link.b_port, "/peer/v1/line/sync", &req)
@@ -100,7 +112,7 @@ pub async fn run(agent: Arc<Agent>) {
                     && let Some(current) = line_assignment(&agent)
                     && acceptable_update(&current, &new)
                 {
-                    match agent.road.apply(id.device_id.as_str(), vec![new]).await {
+                    match agent.road.apply(me.as_str(), vec![new]).await {
                         Ok(_) => {
                             switch = Some(Switch {
                                 previous: current,
@@ -118,17 +130,14 @@ pub async fn run(agent: Arc<Agent>) {
                     tracing::warn!(
                         "the new private-line config does not reach the B: switching back"
                     );
-                    let _ = agent
-                        .road
-                        .apply(id.device_id.as_str(), vec![s.previous])
-                        .await;
+                    let _ = agent.road.apply(me.as_str(), vec![s.previous]).await;
                 }
             }
         }
     }
 }
 
-fn apply(agent: &Agent, resp: LineSyncResponse) {
+pub(crate) fn apply(agent: &Agent, resp: LineSyncResponse) {
     if let Some(root) = agent.identity().and_then(|i| i.root) {
         let now = crate::now();
         let mut changed = false;
@@ -157,6 +166,9 @@ fn apply(agent: &Agent, resp: LineSyncResponse) {
         }
     }
     let _ = agent.store.kv_set("manager_name", &resp.manager_name);
+    if let Some(offer) = resp.update_offer {
+        let _ = crate::update::accept(agent, offer);
+    }
 }
 
 #[cfg(test)]

@@ -774,6 +774,8 @@ async fn devices_seeing_each_other_only_through_the_vps_main_node_are_cut_off() 
         },
         busy: Default::default(),
         clock_skew_secs: None,
+        rollback_order: None,
+        update_confirmed: true,
     };
     let mut w1 = l.connect(&b1).await;
     let mut w2 = l.connect(&b2).await;

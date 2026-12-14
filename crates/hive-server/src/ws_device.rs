@@ -74,6 +74,7 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
         chain,
         sig,
         agent_version,
+        rollback_order,
         platform,
         hostname,
         peer_port,
@@ -97,7 +98,7 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
             let id = &b.device_id;
             let mut d = Device::register(ctx, b.clone(), chain.clone())?;
             d.assign(ctx, card)?;
-            d.version = Some(agent_version);
+            rollout::report_version(ctx, &mut d, &agent_version, rollback_order.as_ref())?;
             d.hostname = Some(hostname);
             d.peer_port = peer_port.filter(|p| *p != 0);
             d.platform = platform;

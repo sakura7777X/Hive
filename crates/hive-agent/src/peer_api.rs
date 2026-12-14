@@ -25,7 +25,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use crate::agent::{Agent, BusyGuard};
+use crate::agent::Agent;
 use crate::dispatch::{self, Via, err};
 
 /// The TLS client key of the current connection.
@@ -45,6 +45,7 @@ pub fn router(agent: Arc<Agent>) -> Router {
     #[cfg(feature = "manage")]
     let r = r
         .route("/peer/v1/line/enroll", post(crate::lines::http_enroll))
+        .route("/peer/v1/line/update", post(crate::lines::http_update))
         .route("/peer/v1/line/sync", post(crate::lines::http_sync));
     r.with_state(agent)
 }
@@ -105,7 +106,7 @@ async fn put(
             .shelves
             .folder(&p.folder, c.me.role)
             .map_err(|e| err(e.code(), e.to_string()))?;
-        let _busy = BusyGuard::new(&agent.busy.transfers);
+        let _busy = agent.busy.transfer().await;
         let stream = body
             .into_data_stream()
             .map(|r| r.map_err(std::io::Error::other));
@@ -163,6 +164,7 @@ async fn get(
         let caller = opened.sender.device_id().clone();
         let cap = dispatch::files_cap(&agent, &me, &p.folder, FileOp::Get, &caller, &p.path)?;
         let c = dispatch::check(&agent, opened, id, me, cap)?;
+        let busy = agent.busy.transfer().await;
         let spec = agent
             .shelves
             .folder(&p.folder, c.me.role)
@@ -179,18 +181,18 @@ async fn get(
             format!("get {}", p.path),
             serde_json::json!({ "size": size, "offset": p.offset }),
         );
-        Ok((file, size, p.offset))
+        Ok((file, size, p.offset, busy))
     }
     .await;
     match res {
-        Ok((file, size, offset)) => {
+        Ok((file, size, offset, busy)) => {
             let stream = ReaderStream::new(file);
             Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "application/octet-stream")
                 .header("content-length", size.saturating_sub(offset).to_string())
                 .header("hive-file-size", size.to_string())
-                .body(Body::from_stream(stream))
+                .body(busy.until_sent(Body::from_stream(stream)))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => error_response(e),

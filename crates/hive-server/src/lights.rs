@@ -80,6 +80,7 @@ pub fn view(d: &Device) -> DeviceView {
         metrics.as_ref(),
         path.as_ref(),
         update_available.is_some(),
+        h.is_some_and(|h| h.road.ready(d.main())),
     );
     DeviceView {
         device_id: d.id().clone(),

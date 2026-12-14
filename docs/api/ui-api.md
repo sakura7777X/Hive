@@ -50,6 +50,10 @@ Errors: HTTP status + `{"code": ErrorCode, "message": "..."}` (`hive_proto::enve
 | GET | `/activity?device=&kind=&before=&limit=` | `ActivityPage` |
 | GET | `/events` | Server-Sent Events, each `data:` is a `UiEvent` JSON |
 
+`DeviceView.light`: a deliberately stopped road is disconnected/gray. A fresh beat with
+missing or failed networks is yellow; a running network need not have peers to be green.
+Local update confirmation is a separate rollout gate, not a peer path.
+
 `viewer_capabilities` is computed with `hive_proto::policy::decide` for (viewer → device),
 listing capabilities that are `Allow`, plus `NeedsGrant` ones the viewer holds a live grant
 for. **The UI shows exactly those features and nothing else** (不显差异化).
@@ -97,3 +101,6 @@ device relays are sealed end-to-end).
 | GET/PUT | `/local/settings` | `LocalSettings` |
 | POST | `/local/update/apply` | → 202 |
 | POST | `/local/road/stop`, `/local/road/start` | → 204 (owner's own machine only) |
+
+`LocalStatus.update` only advertises a newer compatible release. Stable builds exclude
+prereleases; changes to SemVer build metadata alone are not upgrades. Apply is single-flight.

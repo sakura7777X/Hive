@@ -175,12 +175,18 @@ impl Lab {
         .unwrap()
     }
 
-    async fn new() -> Self {
+    /// A desk without a listener, with every key the tests may need.
+    async fn offline_parts() -> (App, Agent, RootKey, DeviceKey, Arc<MockRoadAdmin>) {
         let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
         let a = Agent::admin(&root);
         let update = DeviceKey::generate();
         let road = Arc::new(MockRoadAdmin::default());
         let app = Self::state(&root, &update, road.clone()).await;
+        (app, a, root, update, road)
+    }
+
+    async fn new() -> Self {
+        let (app, a, root, update, road) = Self::offline_parts().await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/api/v1/device/ws", listener.local_addr().unwrap());
         let router = router(app.clone());
@@ -212,6 +218,7 @@ impl Lab {
                 chain: agent.chain.clone(),
                 sig,
                 agent_version: "1".into(),
+                rollback_order: None,
                 platform: Platform::Linux,
                 hostname: "test".into(),
                 peer_port: None,
