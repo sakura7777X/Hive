@@ -61,6 +61,18 @@ fn rows(list: &Value, fields: &[&str]) -> Result<()> {
     Ok(())
 }
 
+fn wait_text(secs: u64) -> String {
+    if secs.is_multiple_of(86_400) {
+        format!("{} 天", secs / 86_400)
+    } else if secs.is_multiple_of(3_600) {
+        format!("{} 小时", secs / 3_600)
+    } else if secs.is_multiple_of(60) {
+        format!("{} 分钟", secs / 60)
+    } else {
+        format!("{secs} 秒")
+    }
+}
+
 /// Why the last enrollment ended without a badge, from a `LocalStatus`.
 pub fn enroll_failed(status: &Value) -> Option<&'static str> {
     match status["enroll_failed"]["reason"].as_str()? {
@@ -196,6 +208,18 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
             }
         }
         DisconnectAll | ReconnectAll => println!("已发出通知"),
+        Update(crate::Update::Push { canary, wait, .. }) => {
+            let version = text(&v["version"]);
+            match v["result"]["held_id"].as_u64() {
+                Some(id) => println!("推送 {version} 已拦下，等本人用 hive held 放行（#{id}）"),
+                None if canary.is_empty() => println!("已开始推送 {version} 给全部设备"),
+                None => println!(
+                    "已开始推送 {version}：先给 {} 台金丝雀，健康 {}后推给其余设备",
+                    canary.len(),
+                    wait_text(*wait)
+                ),
+            }
+        }
         // Accepted is not done: the rekey runs in the background (review G-08).
         Rekey { .. } => match v["result"]["held_id"].as_u64() {
             Some(id) => println!(

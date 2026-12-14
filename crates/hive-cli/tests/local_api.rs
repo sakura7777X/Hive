@@ -141,6 +141,21 @@ fn canned(r: &Recorded, refused: &AtomicI64) -> Response {
                 .into_response();
         }
         "/cli/v1/exec" => return exec_stream(&r.json()),
+        "/cli/v1/rollout" => {
+            let req = r.json();
+            let manifest: hive_proto::signed::Signed<hive_proto::release::ReleaseManifest> =
+                serde_json::from_value(req["manifest"].clone()).unwrap();
+            let version = manifest.decode_unverified().unwrap().version;
+            let held = req["canary"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|d| d == "hold"));
+            let result = if held {
+                json!({"held_id": 7})
+            } else {
+                Value::Null
+            };
+            json!({"order_id": "ord-1", "version": version, "result": result})
+        }
         "/cli/v1/desk" if r.json()["action"] == "road.rekey" => {
             match r.json()["params"]["admission"].as_str() {
                 Some("shared") => json!({"ok":false,"error":{"code":"conflict",
@@ -597,4 +612,108 @@ async fn held_list_release_drop_and_refusal() {
     let out = api.run(&["held", "release", "9"], 1).await;
     api.take(Method::POST, "/ui/v1/holds/9");
     assert!(String::from_utf8(out.stderr).unwrap().contains("b02"));
+}
+
+#[tokio::test]
+async fn update_push_handles_local_manifest_canary_wait_held_json_and_non_https() {
+    let mut api = Fake::start().await;
+    let key = hive_crypto::DeviceKey::generate();
+    let manifest = key.sign(&hive_proto::release::ReleaseManifest {
+        v: 1,
+        version: "0.1.1".into(),
+        published_at: 1_700_000_000,
+        easytier_version: "2.6.4".into(),
+        notes: "bugfix".into(),
+        artifacts: vec![],
+    });
+    let manifest_json = serde_json::to_value(&manifest).unwrap();
+    std::fs::write(
+        api.dir.path().join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // No canary: rolls out to all devices with default wait_secs = 1800.
+    let out = api.run(&["update", "push", "manifest.json"], 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/cli/v1/rollout").json(),
+        json!({"manifest": manifest_json, "canary": [], "wait_secs": 1800})
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        "已开始推送 0.1.1 给全部设备"
+    );
+
+    // With canaries (including `me`) and custom `--wait`.
+    let out = api
+        .run(
+            &[
+                "update",
+                "push",
+                "manifest.json",
+                "--canary",
+                "b02",
+                "--canary",
+                "me",
+                "--wait",
+                "10m",
+            ],
+            0,
+        )
+        .await;
+    api.take(Method::GET, "/ui/v1/local");
+    assert_eq!(
+        api.take(Method::POST, "/cli/v1/rollout").json(),
+        json!({"manifest": manifest_json, "canary": ["b02", "x01"], "wait_secs": 600})
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        "已开始推送 0.1.1：先给 2 台金丝雀，健康 10 分钟后推给其余设备"
+    );
+
+    // Held by desk rate limit.
+    let out = api
+        .run(&["update", "push", "manifest.json", "--canary", "hold"], 0)
+        .await;
+    api.take(Method::POST, "/cli/v1/rollout");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        "推送 0.1.1 已拦下，等本人用 hive held 放行（#7）"
+    );
+
+    // `--json` outputs raw JSON on stdout without extra text.
+    let out = api
+        .run(
+            &[
+                "--json",
+                "update",
+                "push",
+                "manifest.json",
+                "--canary",
+                "b02",
+            ],
+            0,
+        )
+        .await;
+    assert!(out.stderr.is_empty());
+    api.take(Method::POST, "/cli/v1/rollout");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({"order_id": "ord-1", "version": "0.1.1", "result": null})
+    );
+
+    // Non-HTTPS URLs are refused locally before contacting the agent.
+    for url in [
+        "http://example.invalid/manifest.json",
+        "ftp://example.invalid/manifest.json",
+        "file:///tmp/manifest.json",
+    ] {
+        let out = api.run(&["update", "push", url], 1).await;
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8(out.stderr).unwrap().contains("https://"),
+            "{url}"
+        );
+        assert!(api.calls.is_empty());
+    }
 }
