@@ -13,6 +13,7 @@ import type {
   FolderRef,
   GrantList,
   GrantView,
+  HeldItem,
   InboxItem,
   LocalSettings,
   LocalStatus,
@@ -229,15 +230,59 @@ const ACTIVITY: Omit<AuditEvent, "seq" | "prev_hash" | "hash">[] = [
   { at: now() - 86400, kind: "badge_issue", actor: "a1-chief-7f3a", target: "c-worker-07", summary: "client 外包机 7 joined", detail: {} },
 ];
 
+function makeHolds(data: DemoData): HeldItem[] {
+  const t = now();
+  if (data === "empty") return [];
+  if (data === "one") {
+    return [
+      { id: 1, kind: "revocation", requested_by: "a1-chief-7f3a", target: "c-worker-07", reason: "项目已结束，收回外包机权限", admission: null, held_at: t - 420 },
+    ];
+  }
+  if (data !== "worst") {
+    return [
+      { id: 1, kind: "revocation", requested_by: "a1-chief-7f3a", target: "c-worker-07", reason: "项目已结束，收回外包机权限", admission: null, held_at: t - 420 },
+      { id: 2, kind: "rekey", requested_by: "a1-chief-7f3a", target: null, reason: null, admission: "shared", held_at: t - 95 },
+    ];
+  }
+  return [
+    {
+      id: 101,
+      kind: "revocation",
+      requested_by: "x-laptop-1a2b",
+      target: "b-research-02",
+      reason:
+        "外包项目第二阶段（2026-Q4 海外数据采集与清洗）已提前终止，核查发现 https://staging-build-artifacts.northwind-industries-holdings.example.com/logs/2026-12-14/audit-9f8e7d6c5b4a3210 存在异常外联记录，需立即吊销工牌并复查历史传输文件。",
+      admission: null,
+      held_at: t - 180,
+    },
+    { id: 102, kind: "revocation", requested_by: "a1-chief-7f3a", target: LONG_ID, reason: "", admission: null, held_at: t - 480 },
+    { id: 103, kind: "rekey", requested_by: "a1-chief-7f3a", target: null, reason: null, admission: "shared", held_at: t - 600 },
+    { id: 104, kind: "rekey", requested_by: "x-laptop-1a2b", target: null, reason: null, admission: "credential", held_at: null },
+    { id: 105, kind: "revocation", requested_by: null, target: "c-unknown-retired-node-00987654321", reason: "长期离线且联系不上负责人", admission: null, held_at: t - 1900 },
+    { id: 106, kind: "rekey", requested_by: "a1-chief-7f3a", target: null, reason: null, admission: null, held_at: t - 2100 },
+    ...Array.from({ length: 6 }, (_, i): HeldItem => ({
+      id: 107 + i,
+      kind: i % 2 === 0 ? "revocation" : "rekey",
+      requested_by: "a1-chief-7f3a",
+      target: i % 2 === 0 ? `c-worker-batch-${i + 1}` : null,
+      reason: i % 2 === 0 ? `批量清理第 ${i + 1} 台临时机器` : null,
+      admission: i % 2 === 1 ? (i === 1 ? "shared" : "credential") : null,
+      held_at: t - (2400 + i * 120),
+    })),
+  ];
+}
+
 export class DemoBackend implements Backend {
   readonly kind = "agent" as const;
   private devs: DeviceView[];
 
   private road: RoadOverview;
+  private heldItems: HeldItem[];
 
   constructor(private data: DemoData = "demo") {
     this.devs = makeData(data);
     this.road = makeRoad(data);
+    this.heldItems = makeHolds(data);
     if (data === "worst") this.settingsValue = { ...this.settingsValue, road_open: { tcp: [3389, 5900], udp: [3389] } };
   }
   private inboxItems: InboxItem[] = [
@@ -307,6 +352,10 @@ export class DemoBackend implements Backend {
   };
   metrics = (id: string) => this.delay(history(id.length));
   inbox = () => this.delay(this.inboxItems);
+  holds = () => this.delay(this.heldItems);
+  releaseHold = async (id: number, _release: boolean) => {
+    this.heldItems = this.heldItems.filter((h) => h.id !== id);
+  };
   activity = () => this.delay<ActivityPage>({ events: ACTIVITY.map((a, i) => ({ ...a, seq: 100 - i, prev_hash: "", hash: `h${i}` })), next_before: null });
 
   /** A rekey that the devices follow within a few seconds. */

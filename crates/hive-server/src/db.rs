@@ -29,6 +29,8 @@ CREATE TABLE notifications(id INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT);
 CREATE TABLE exec_wait(relay INTEGER PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL,
     nonce TEXT NOT NULL, client TEXT NOT NULL, expires INTEGER NOT NULL, UNIQUE(sender,nonce));
 CREATE INDEX exec_deadline ON exec_wait(recipient,expires);
+", "
+ALTER TABLE holds ADD COLUMN at INTEGER;
 "];
 
 pub fn private_file(path: &Path) -> Result<File> {

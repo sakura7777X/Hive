@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::{Command, Line};
+use crate::{Command, HeldAction, Line};
 
 fn text(v: &Value) -> String {
     match v {
@@ -154,6 +154,55 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
             ),
             None => println!("已提交换锁：设备会陆续换到新锁，在线设备断开几秒；看板会显示进度。"),
         },
+        Held { action: None } => {
+            let items = v.as_array().context("管家没有返回待放行列表")?;
+            if items.is_empty() {
+                println!("暂无待放行的操作");
+            } else {
+                println!("编号  操作  发起方  目标或详情  时间(UTC)");
+                for item in items {
+                    let id = text(&item["id"]);
+                    let kind = match item["kind"].as_str() {
+                        Some("revocation") => "吊销设备",
+                        Some("rekey") => match item["admission"].as_str() {
+                            Some("credential") => "换锁并切换为过路卡",
+                            Some("shared") => "换锁并切换为共享密码",
+                            _ => "全网换锁",
+                        },
+                        _ => "-",
+                    };
+                    let by = text(&item["requested_by"]);
+                    let detail = match item["kind"].as_str() {
+                        Some("revocation") => {
+                            let target = text(&item["target"]);
+                            let reason = text(&item["reason"]);
+                            if item["reason"]
+                                .as_str()
+                                .is_some_and(|s| !s.trim().is_empty())
+                            {
+                                format!("{target}（原因：{reason}）")
+                            } else {
+                                target
+                            }
+                        }
+                        _ => "-".into(),
+                    };
+                    let at = match item["held_at"].as_i64() {
+                        Some(t) => time::OffsetDateTime::from_unix_timestamp(t)
+                            .map(|dt| dt.to_string())
+                            .unwrap_or_else(|_| "-".into()),
+                        None => "-".into(),
+                    };
+                    println!("#{id}  {kind}  {by}  {detail}  {at}");
+                }
+            }
+        }
+        Held {
+            action: Some(HeldAction::Release { id }),
+        } => println!("已放行 #{id}"),
+        Held {
+            action: Some(HeldAction::Drop { id }),
+        } => println!("已不放行 #{id}"),
         _ => println!("已完成"),
     }
     Ok(())

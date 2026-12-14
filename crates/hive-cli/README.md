@@ -103,6 +103,9 @@ hive fallback auto                      # 恢复自动判断
 hive rekey                              # 立即给全网换锁（新网络名和密码；在线设备断几秒）
 hive rekey --admission shared           # 换锁并切换为共享密码（吊销任何设备都会全网换锁）
 hive rekey --admission cards            # 换锁并切回过路卡（默认方式）
+hive held                               # 查看被限速拦下、待本人放行的操作
+hive held release 1                     # 放行编号 #1 的操作
+hive held drop 1                        # 不放行（丢弃）编号 #1 的操作
 hive c add --name "工作机"               # 管理端创建专线，得到 HIVEC1 码
 hive c list
 hive c remove c07

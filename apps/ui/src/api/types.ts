@@ -249,6 +249,18 @@ export interface InboxItem {
   received_at: UnixTime;
 }
 
+export type HeldKind = "revocation" | "rekey";
+
+export interface HeldItem {
+  id: number;
+  kind: HeldKind;
+  requested_by: DeviceId | null;
+  target: DeviceId | null;
+  reason?: string | null;
+  admission?: RoadAdmission | null;
+  held_at?: UnixTime | null;
+}
+
 export type FileOwner = { kind: "local" } | { kind: "device"; id: DeviceId };
 
 export interface FileEntry {

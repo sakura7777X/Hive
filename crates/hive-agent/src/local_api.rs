@@ -87,6 +87,8 @@ pub fn router(agent: Arc<Agent>) -> Router {
         .route("/activity", get(activity))
         .route("/inbox", get(inbox))
         .route("/inbox/{id}/decide", post(decide))
+        .route("/holds", get(desk_proxy))
+        .route("/holds/{id}", post(hold_release))
         .route("/events", get(events))
         .route("/devices/{id}/meta", post(meta))
         .route("/devices/{id}/ps", post(ps))
@@ -834,6 +836,30 @@ async fn desk_letter(
     Ok(Json(serde_json::to_value(d).unwrap_or_default()))
 }
 
+#[derive(Deserialize)]
+struct HoldReleaseBody {
+    release: bool,
+}
+
+/// `held.release` from the desktop app or CLI: this device (role X) signs it to the desk.
+/// Returns the desk's result; a refusal becomes a 409 with the desk's message.
+async fn hold_release(
+    State(agent): State<AppState>,
+    Path(held_id): Path<u64>,
+    Json(b): Json<HoldReleaseBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let p = hive_proto::envelope::HeldReleaseParams {
+        held_id,
+        release: b.release,
+    };
+    let d = crate::outgoing::to_desk(&agent, Action::HeldRelease, &p).await?;
+    if !d.ok {
+        let msg = d.error.map_or_else(|| "refused".to_string(), |e| e.message);
+        return Err(ApiError(StatusCode::CONFLICT, msg));
+    }
+    Ok(Json(d.result))
+}
+
 /// `road.rekey` from the desktop app (D-24): this device signs it, the desk decides (A or X
 /// only). Returns the desk's result (`null`, or `{ "held_id": n }` when the owner's hourly
 /// limit held it); a refusal (e.g. agents too old for a shared secret) becomes a 409.
@@ -975,6 +1001,48 @@ pub async fn serve(agent: Arc<Agent>) -> anyhow::Result<()> {
 mod contract_tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn holds_routes_need_the_local_token_and_the_desk() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let get_holds = |authorized: bool| {
+            let mut req = Request::get("/ui/v1/holds");
+            if authorized {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                );
+            }
+            router(agent.clone()).oneshot(req.body(Body::empty()).unwrap())
+        };
+        assert_eq!(
+            get_holds(false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(!get_holds(true).await.unwrap().status().is_success());
+
+        let post_hold = |authorized: bool| {
+            let mut req =
+                Request::post("/ui/v1/holds/1").header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                );
+            }
+            router(agent.clone()).oneshot(req.body(Body::from(r#"{"release":true}"#)).unwrap())
+        };
+        assert_eq!(
+            post_hold(false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(!post_hold(true).await.unwrap().status().is_success());
+    }
 
     #[tokio::test]
     async fn road_rekey_needs_the_local_token_and_the_desk() {
