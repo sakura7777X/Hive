@@ -423,8 +423,57 @@ if ($stunSeen.Count -eq 0) {
     }
 }
 
-# Windows 安全状态（后续提交完善）
-$ErrorActionPreference = 'SilentlyContinue'
-Say 'defender_realtime' "$((Get-MpComputerStatus).RealTimeProtectionEnabled)"
+# Windows 安全状态（Defender 与防火墙，只读）
+$defenderStatus = $null
+if (Get-Command -Name 'Get-MpComputerStatus' -ErrorAction SilentlyContinue) {
+    try {
+        $mp = Get-MpComputerStatus -ErrorAction Stop
+        if ($null -ne $mp -and $null -ne $mp.RealTimeProtectionEnabled) {
+            $defenderStatus = if ($mp.RealTimeProtectionEnabled) { 'on' } else { 'off' }
+        }
+    } catch {}
+}
+if (-not $defenderStatus) {
+    $wdSvc = try { Get-Service -Name 'WinDefend' -ErrorAction Stop } catch { $null }
+    $avNames = @()
+    try {
+        $avNames = @(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName 'AntiVirusProduct' -ErrorAction Stop |
+            Where-Object { $_.displayName } |
+            ForEach-Object { $_.displayName.Trim() } |
+            Select-Object -Unique)
+    } catch {}
+    if ($wdSvc -and $wdSvc.Status -ne 'Running') {
+        $defenderStatus = ("off   (WinDefend 服务状态: {0})" -f $wdSvc.Status)
+    } elseif ($avNames.Count -gt 0) {
+        $defenderStatus = ("unavailable   (检测到其他安全软件: {0})" -f ($avNames -join ', '))
+    } elseif (-not $wdSvc) {
+        $defenderStatus = 'unavailable   (Defender 未安装或已移除)'
+    } else {
+        $defenderStatus = 'unknown'
+    }
+}
+Say 'defender_realtime' $defenderStatus
+
+try {
+    $fwProfiles = @(Get-NetFirewallProfile -ErrorAction Stop)
+    if ($fwProfiles.Count -gt 0) {
+        $hasOutBlock = $false
+        $fwParts = foreach ($fp in $fwProfiles) {
+            $state = if ($fp.Enabled) { 'on' } else { 'off' }
+            if ($fp.Enabled -and $fp.DefaultOutboundAction -eq 'Block') {
+                $hasOutBlock = $true
+                "{0}={1}(out:BLOCK)" -f $fp.Name, $state
+            } else {
+                "{0}={1}" -f $fp.Name, $state
+            }
+        }
+        $fwNote = if ($hasOutBlock) { '出站默认拦截，需放行规则' } else { '出站默认放行' }
+        Say 'firewall' ("{0}   ({1})" -f ($fwParts -join ' '), $fwNote)
+    } else {
+        Say 'firewall' 'unknown'
+    }
+} catch {
+    Say 'firewall' 'unknown'
+}
 
 Write-Output '== done =='
