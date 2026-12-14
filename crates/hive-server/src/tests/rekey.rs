@@ -1,5 +1,5 @@
 use super::*;
-use crate::{db, fallback, heartbeat, lights, rekey, revocation, road};
+use crate::{db, fallback, heartbeat, lights, rekey, revocation, road, ui_api};
 use hive_proto::{
     envelope::{ErrorCode, FallbackMode},
     limits::{REKEY_DONE_AFTER_SECS, REKEY_SETTLE_SECS, SHARED_REKEY_EVERY_SECS},
@@ -34,6 +34,130 @@ async fn age(app: &App, seconds: i64) {
         ctx.db.execute("UPDATE records SET doc=json_set(doc,'$.started_at',?) WHERE bucket='system' AND id='rekey'", [now() - seconds])?;
         Ok(())
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn offline_across_both_switches_gets_only_a_fresh_card_and_public_views_are_safe() {
+    let l = Lab::new().await;
+    let s = l.a.child("vps", Role::S);
+    let b = l.a.child("worker", Role::B);
+    let mut admin = l.connect(&l.a).await;
+    let _vps = l.connect(&s).await;
+    let mut worker = l.connect(&b).await;
+    beat(&l.app, &s, Some(0)).await;
+    beat(&l.app, &l.a, Some(0)).await;
+    beat(&l.app, &b, None).await;
+    worker.close(None).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while l.app.live.lock().unwrap().contains_key(b.id()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let old = l.device(b.id()).await;
+    let old_id = old.credential.unwrap();
+    let old_assignment = old.assignment.unwrap();
+    let original = l.device(s.id()).await.assignment.unwrap();
+    assert!(
+        desk(
+            &mut admin,
+            &l.a,
+            Action::RoadRekey,
+            json!({"admission":"shared"})
+        )
+        .await
+    );
+    l.app
+        .tx(move |ctx| {
+            let due: i64 = ctx.db.query_row(
+                "SELECT deadline FROM retire WHERE credential=?",
+                [old_id],
+                |r| r.get(0),
+            )?;
+            assert!(due <= now());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    rekey::advance(&l.app).await.unwrap();
+    let shared = l.device(b.id()).await;
+    assert!(shared.credential.is_none() && shared.expires == 0);
+    assert!(
+        lights::view(&shared, 1)
+            .road_join
+            .unwrap()
+            .card_expires
+            .is_none()
+    );
+    let shared = shared.assignment.unwrap();
+    assert!(!shared.secure_mode && shared.generation == 1);
+    assert!(shared.network_name != original.network_name && shared.auth != original.auth);
+    assert_eq!(*l.road.1.issued.lock().unwrap(), [0]);
+    l.app.retire().await.unwrap();
+    assert!(l.road.0.lock().unwrap().is_empty());
+    assert!(
+        desk(
+            &mut admin,
+            &l.a,
+            Action::RoadRekey,
+            json!({"admission":"credential"})
+        )
+        .await
+    );
+    rekey::advance(&l.app).await.unwrap();
+    assert!(l.device(b.id()).await.credential.is_none());
+    assert_eq!(*l.road.1.issued.lock().unwrap(), [0]);
+    l.road.1.generation.store(2, Ordering::SeqCst);
+    beat(&l.app, &s, Some(2)).await;
+    rekey::advance(&l.app).await.unwrap();
+    let current = l.device(b.id()).await;
+    assert!(
+        l.road
+            .0
+            .lock()
+            .unwrap()
+            .contains_key(current.credential.as_ref().unwrap())
+    );
+    let mut worker = l.hello(&b, true).await;
+    let S::Welcome { assignments, .. } = recv(&mut worker).await else {
+        panic!()
+    };
+    assert_eq!(assignments, current.assignments());
+    assert!(assignments[0].auth != old_assignment.auth && assignments[0].generation == 2);
+    assert_eq!(*l.road.1.issued.lock().unwrap(), [0, 2]);
+    beat(&l.app, &b, Some(2)).await;
+    l.app
+        .tx(move |ctx| {
+            let reader = ui_api::Reader::Device("admin".parse().unwrap());
+            let viewer = reader.viewer(ctx)?;
+            let summary = ui_api::overview(ctx, &viewer)?;
+            assert_eq!(summary.road.rekey.as_ref().unwrap().moved, 2);
+            let views = Device::all(ctx.db)?
+                .iter()
+                .map(|d| lights::for_viewer(ctx.db, d, &viewer))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let audit = crate::audit::page(ctx.db, Default::default())?;
+            let public = db::json(&(summary, views, audit))?;
+            let last = Device::load(ctx.db, s.id())?.assignment.unwrap();
+            assert!(last.network_name != shared.network_name && last.auth != shared.auth);
+            for a in [
+                original,
+                shared,
+                last,
+                old_assignment,
+                assignments[0].clone(),
+            ] {
+                let secret = match a.auth {
+                    RoadAuth::Secret { network_secret } => network_secret,
+                    RoadAuth::Credential { credential } => credential,
+                };
+                assert!(!public.contains(&a.network_name) && !public.contains(&secret));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
