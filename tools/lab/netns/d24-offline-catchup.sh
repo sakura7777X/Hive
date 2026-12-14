@@ -8,7 +8,7 @@ trap "" HUP
 for n in m3 b2; do linkcut "$n" a1; linkcut "$n" b1; linkcut "$n" x1; linkcut "$n" c1; done 2>/dev/null
 for n in m3 b2; do
   code=$(hive a1 --json invite --role X --name "T-$n" --ttl 1h | jq -r '.code // .')
-  agent_start "$n"; sleep 1
+  agent_stop "$n"; rm -rf "${H:?}/$n"; agent_start "$n"; sleep 1
   hive "$n" enroll "$code" >/dev/null && log "throwaway X in $n enrolled" || log "enroll in $n FAILED"
 done
 sleep 5
