@@ -110,7 +110,11 @@ pub fn sanitize_rel(rel: &str) -> Result<String, FileError> {
         if trimmed.is_empty() {
             return Err(FileError::InvalidPath("empty name".into()));
         }
-        if trimmed.chars().count() > 200 {
+        // Bytes, not characters: file systems cap a name at 255 bytes, and a Chinese
+        // character takes 3 (a 100-character Chinese name passed a character limit, then
+        // failed on disk with "File name too long" on the real network). 200 leaves room
+        // for the " (2)" that `numbered` adds.
+        if trimmed.len() > 200 {
             return Err(FileError::InvalidPath("name too long".into()));
         }
         let stem = trimmed.split('.').next().unwrap_or("").to_ascii_lowercase();
@@ -667,6 +671,11 @@ mod tests {
             assert!(sanitize_rel(bad).is_err(), "{bad:?}");
         }
         assert_eq!(sanitize_rel("").unwrap(), "");
+        // The limit counts bytes: 66 Chinese characters (198 bytes) fit, 67 do not.
+        let fits = format!("{}.t", "报".repeat(66));
+        assert_eq!(sanitize_rel(&fits).unwrap(), fits);
+        assert!(sanitize_rel(&format!("{}.t", "报".repeat(67))).is_err());
+        assert!(sanitize_rel(&"a".repeat(201)).is_err());
         assert_eq!(numbered("report.pdf", 2), "report (2).pdf");
         assert_eq!(numbered("dir/noext", 3), "dir/noext (3)");
         assert_eq!(numbered(".bashrc", 2), ".bashrc (2)");
