@@ -221,12 +221,16 @@ pub async fn poll(
                 });
             }
             let d = Device::load(ctx.db, &req.device_id)?;
-            ensure!(
-                !d.revoked
-                    && d.badge.pubkey == req.pubkey
-                    && d.badge.enc_pubkey == Some(req.enc_pubkey),
-                Fault(ErrorCode::Forbidden)
-            );
+            // Approved, then revoked (or the id went to another key) before the device came
+            // to collect: a final answer, so it stops asking instead of retrying forever.
+            if d.revoked
+                || d.badge.pubkey != req.pubkey
+                || d.badge.enc_pubkey != Some(req.enc_pubkey)
+            {
+                return Ok(EnrollState::Rejected {
+                    reason: "revoked".into(),
+                });
+            }
             ctx.app.verify(&d.chain)?;
             Ok(EnrollState::Issued {
                 assignments: d.assignments(),

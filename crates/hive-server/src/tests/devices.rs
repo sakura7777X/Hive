@@ -245,16 +245,14 @@ async fn enrollment_reconnect_and_proof() {
     .await;
     let path = format!("/api/v1/enroll/{id}?proof=");
     assert_eq!(l.request(&(path + "bad"), None, "").await.status(), 403);
+    // Approved in time, but the device (switched off right after enrolling) comes to collect
+    // only after the invite ran out: its first pickup still gets the badge and the road.
+    set_invite_expiry(&l.app, &id, now() - 60).await;
     let state: EnrollState = body(l.request(&poll, None, "").await).await;
     let EnrollState::Issued { chain, assignments } = state else {
-        panic!()
+        panic!("{state:?}")
     };
     assert_eq!(chain, b.chain);
-    // Approved in time but collected after the invite ran out (device switched off right
-    // after enrolling): still the badge, not "expired".
-    set_invite_expiry(&l.app, &id, now() - 60).await;
-    let late: EnrollState = body(l.request(&poll, None, "").await).await;
-    assert!(matches!(late, EnrollState::Issued { .. }));
     assert_eq!(assignments[0].ipv4, "10.88.0.3/24");
     assert!(matches!(assignments[0].auth, RoadAuth::Credential { .. }));
     assert!(
@@ -271,6 +269,18 @@ async fn enrollment_reconnect_and_proof() {
             .status(),
         409
     );
+    // Revoked before it came back: a final "rejected", not a 403 it would retry forever.
+    let device = b.id().clone();
+    l.app
+        .tx(move |ctx| {
+            let mut d = Device::load(ctx.db, &device)?;
+            d.revoked = true;
+            d.save(ctx)
+        })
+        .await
+        .unwrap();
+    let state: EnrollState = body(l.request(&poll, None, "").await).await;
+    assert!(matches!(state, EnrollState::Rejected { .. }), "{state:?}");
 }
 #[tokio::test]
 async fn handshake_and_cline_isolation() {

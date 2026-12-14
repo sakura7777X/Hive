@@ -121,7 +121,8 @@ While a main-network enrollment waits for its badge, `LocalStatus.pending_since`
 the desk answers that it was turned down or that the invite ran out before anyone approved it,
 the agent stops waiting: `pending_since` becomes `null` and `enroll_failed` is
 `{ "reason": "rejected" | "expired", "at": <unix> }` (kept across restarts, cleared by the next
-code or a badge). An enrollment approved in time is still collected after the invite's expiry.
+code or a badge). An enrollment approved in time is still collected after the invite's expiry;
+one whose device was revoked before it collected the badge is answered as rejected.
 Older agents omit `enroll_failed`.
 
 `LocalStatus.update` only advertises a newer compatible release. Stable builds exclude
