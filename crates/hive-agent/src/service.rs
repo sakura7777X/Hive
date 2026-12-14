@@ -2,9 +2,106 @@
 //! with the service control manager, auto start, restart on failure), launchd on macOS.
 //! Containers without systemd start `hive-agent run` from the platform's startup script.
 
+use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
+
+use tokio::time::Instant;
+use zeroize::Zeroizing;
 
 pub const SERVICE_NAME: &str = "HiveAgent";
+pub const INSTALL_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Wait until the installed service has written its local API token and answers
+/// authenticated requests on its configured loopback port.
+pub async fn wait_until_ready(
+    cfg: &crate::config::AgentConfig,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let token_path = crate::paths::Paths::resolve(cfg).local_token();
+    let addr = SocketAddr::from(([127, 0, 0, 1], cfg.local_port));
+    wait_for_local_api(&token_path, addr, timeout, READY_POLL_INTERVAL).await
+}
+
+async fn wait_for_local_api(
+    token_path: &Path,
+    addr: SocketAddr,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> anyhow::Result<()> {
+    crate::tls::install_provider();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::from("timed out");
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let req_timeout = remaining.min(PROBE_REQUEST_TIMEOUT);
+        match probe_local_api(&client, token_path, addr, req_timeout).await {
+            Ok(()) => return Ok(()),
+            Err(reason) => last_err = reason,
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(poll_interval)).await;
+    }
+    anyhow::bail!(
+        "Hive agent service was registered, but is not ready yet (waited {timeout:?}: {last_err}). Please wait a moment and run `hive enroll` again."
+    );
+}
+
+async fn probe_local_api(
+    client: &reqwest::Client,
+    token_path: &Path,
+    addr: SocketAddr,
+    request_timeout: Duration,
+) -> Result<(), String> {
+    let raw = match tokio::fs::read_to_string(token_path).await {
+        Ok(s) => Zeroizing::new(s),
+        Err(e) => {
+            return Err(match e.kind() {
+                std::io::ErrorKind::NotFound => "token file not created yet".into(),
+                kind => format!("token file not readable yet ({kind})"),
+            });
+        }
+    };
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err("token file is empty".into());
+    }
+    let bearer = Zeroizing::new(format!("Bearer {token}"));
+    let mut auth = reqwest::header::HeaderValue::from_str(&bearer)
+        .map_err(|_| "token file is not valid yet".to_string())?;
+    auth.set_sensitive(true);
+
+    let url = format!("http://{addr}/ui/v1/local");
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::AUTHORIZATION, auth)
+        .timeout(request_timeout)
+        .send()
+        .await
+        .map_err(|_| format!("local API on {addr} not responding yet"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "local API returned HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    resp.json::<hive_proto::ui::LocalStatus>()
+        .await
+        .map(|_| ())
+        .map_err(|_| "local API returned unexpected response".into())
+}
 
 #[cfg(target_os = "linux")]
 pub fn install(exe: &Path, config: &Path) -> anyhow::Result<()> {
@@ -220,5 +317,154 @@ pub mod win {
             std::process::exit(1);
         }
         set(ServiceState::Stopped, ServiceControlAccept::empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::Agent;
+    use crate::config::AgentConfig;
+
+    #[tokio::test]
+    async fn wait_ready_uses_config_state_dir_and_local_port() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = AgentConfig {
+            state_dir: Some(dir.path().into()),
+            local_port: port,
+            ..Default::default()
+        };
+        let agent = Agent::open(cfg.clone()).unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::local_api::router(agent)).await;
+        });
+
+        let result = wait_until_ready(&cfg, Duration::from_secs(5)).await;
+        server.abort();
+        assert!(result.is_ok(), "expected ready, got: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn wait_ready_succeeds_after_token_appears_and_matches() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = Agent::open(AgentConfig {
+            state_dir: Some(dir.path().join("agent")),
+            ..Default::default()
+        })
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_token = agent.local_token.clone();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::local_api::router(agent)).await;
+        });
+
+        let token_path = dir.path().join("delayed-local-api.token");
+        let writer_path = token_path.clone();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            std::fs::write(&writer_path, "wrong-token").unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            std::fs::write(&writer_path, expected_token).unwrap();
+        });
+
+        let result = wait_for_local_api(
+            &token_path,
+            addr,
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+        )
+        .await;
+        writer.await.unwrap();
+        server.abort();
+        assert!(result.is_ok(), "expected ready, got: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn wait_ready_times_out_when_token_missing() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let token_path = dir.path().join("missing.token");
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+
+        let err = wait_for_local_api(
+            &token_path,
+            addr,
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("registered"), "unexpected error: {err}");
+        assert!(err.contains("not ready"), "unexpected error: {err}");
+        assert!(err.contains("hive enroll"), "unexpected error: {err}");
+        assert!(
+            err.contains("token file not created yet"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_ready_times_out_without_leaking_token_on_unauthorized() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = Agent::open(AgentConfig {
+            state_dir: Some(dir.path().join("agent")),
+            ..Default::default()
+        })
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::local_api::router(agent)).await;
+        });
+
+        let secret = "never-leak-this-secret-token-value-987654";
+        let token_path = dir.path().join("wrong.token");
+        std::fs::write(&token_path, secret).unwrap();
+
+        let err = wait_for_local_api(
+            &token_path,
+            addr,
+            Duration::from_millis(150),
+            Duration::from_millis(25),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        server.abort();
+        assert!(err.contains("HTTP 401"), "unexpected error: {err}");
+        assert!(err.contains("hive enroll"), "unexpected error: {err}");
+        assert!(!err.contains(secret), "error leaked token: {err}");
+    }
+
+    #[tokio::test]
+    async fn wait_ready_rejects_unrelated_http_server() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let token_path = dir.path().join("local-api.token");
+        std::fs::write(&token_path, "dummy-token").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/ui/v1/local", axum::routing::get(|| async { "ok" }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let err = wait_for_local_api(
+            &token_path,
+            addr,
+            Duration::from_millis(150),
+            Duration::from_millis(25),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        server.abort();
+        assert!(
+            err.contains("unexpected response"),
+            "unexpected error: {err}"
+        );
     }
 }
