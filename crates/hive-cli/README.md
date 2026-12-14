@@ -91,7 +91,7 @@ hive revoke-grant all                          # 收回本机发出的所有授�
 ```sh
 hive invite --role B --name "构建机" --ttl 24h
 hive enroll "替换为收到的完整邀请码或工牌码"
-hive web invite --name "我的手机"
+hive web invite --name "我的手机"       # 打印 64 位密钥和网页入口地址
 hive web unban --ip 192.0.2.10
 hive web unban --fingerprint "替换为浏览器指纹"
 hive revoke b02 --reason "设备退役"

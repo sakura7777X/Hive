@@ -303,6 +303,14 @@ pub struct WebInviteParams {
     pub invite: Signed<crate::invite::WebInvite>,
 }
 
+/// The desk's answer to `web.invite` (`DeskReply::result`): the hidden web entry the new
+/// browser signs in at, `https://<domain>/_p/<entry token>/`. The entry token is not a login
+/// credential, but it stays out of logs and audit records like the rest of the path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebInviteResult {
+    pub entry_url: String,
+}
+
 /// `web.unban` (A → desk): lift a web-entry ban. At least one field must be set.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebUnbanParams {

@@ -67,7 +67,7 @@ sudo HIVE_RELEASE_BASE_URL=<发布地址> bash install.sh
 - 新设备：装管家 → `hive enroll <邀请码>`。A 的机器在线时几秒内自动批准。
 - C（受管的云电脑）只认它的 B：在 B 上 `hive c add --name "外包机 1"`，在 C 上用精简版安装（`install.sh --compact` / `install.ps1 -Compact`）再 `hive enroll <专线邀请码>`。
 - 你的电脑：装管家后再装桌面 App（发布页里的 `.exe` / `.msi` / `.dmg`），App 只是本机管家的窗口。
-- 手机：用网页入口（A 运行 `hive web invite` 得到 64 位密钥，浏览器打开 `https://<域名>/_p/<入口口令>/` 首次登录）。
+- 手机：用网页入口。A 运行 `hive web invite --name "我的手机"`，会打印 64 位密钥和网页入口地址（`https://<域名>/_p/<入口口令>/`）；在手机浏览器打开这个地址，粘贴密钥、设 PIN 完成首次登录。
 
 ## 6. 发布新版本（自动更新）
 

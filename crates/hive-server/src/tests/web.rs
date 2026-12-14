@@ -6,7 +6,7 @@ use hive_crypto::{
 };
 use hive_proto::{
     SignatureBytes, Signed, SignedType,
-    envelope::{Envelope, Reply, WebUnbanParams},
+    envelope::{Envelope, Reply, WebInviteResult, WebUnbanParams},
     invite::WebInvite,
     signed::signing_input,
     ui::{BrowserInfo, Viewer, WebChallenge, WebEnrollBody, WebLoginBody, web_login_message},
@@ -124,14 +124,20 @@ async fn browser_approval_bans_and_unban() {
         issued_at: now(),
         expires_at: now() + 600,
     };
-    assert!(
-        desk(
-            &mut ws,
-            a,
-            Action::WebInvite,
-            json!({"invite":a.key.sign(&i)})
-        )
-        .await
+    let r = desk_reply(
+        &mut ws,
+        a,
+        Action::WebInvite,
+        json!({"invite":a.key.sign(&i)}),
+    )
+    .await;
+    assert!(r.ok);
+    // A learns where the new browser signs in, so the owner never has to read the desk config.
+    let w: WebInviteResult = serde_json::from_value(r.result).unwrap();
+    let base = l.app.config.public_url.as_str().trim_end_matches('/');
+    assert_eq!(
+        w.entry_url,
+        format!("{base}/_p/{}/", l.app.config.web.entry_token)
     );
     let mut req = WebEnrollBody {
         pubkey: key.clone(),

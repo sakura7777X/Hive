@@ -7,7 +7,7 @@ use hive_crypto::issue::{IssuerKey, issue_badge, renew_badge};
 use hive_crypto::verify_by;
 use hive_proto::audit::AuditKind;
 use hive_proto::badge::{BadgeBody, BadgeChain, HolderKind, Issuer, default_validity_secs};
-use hive_proto::envelope::{Action, InviteRegisterParams, WebInviteParams};
+use hive_proto::envelope::{Action, InviteRegisterParams, WebInviteParams, WebInviteResult};
 use hive_proto::ids::{DeviceId, Nonce, Role};
 use hive_proto::invite::{
     INVITE_CODE_PREFIX, Invite, InviteCode, PendingEnrollment, PendingWebEnrollment, WebInvite,
@@ -174,12 +174,20 @@ pub async fn create_invite(
     Ok(encode_code(INVITE_CODE_PREFIX, &code))
 }
 
-/// `hive web invite` → the 64-character key (shown once) for a new browser.
+/// A browser invitation as `hive web invite` shows it once.
+pub struct WebInviteCreated {
+    /// The 64-character key the new browser signs in with.
+    pub key: String,
+    /// Where it signs in (`None` from a desk that does not say).
+    pub entry_url: Option<String>,
+}
+
+/// `hive web invite` → the key (shown once) and the web entry for a new browser.
 pub async fn create_web_invite(
     agent: &Arc<Agent>,
     name: &str,
     ttl_secs: i64,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<WebInviteCreated> {
     let (id, me) = require_role(agent, &[Role::A])?;
     let now = crate::now();
     let key64 = hive_crypto::proofs::new_web_key64();
@@ -217,7 +225,13 @@ pub async fn create_web_invite(
         "front desk refused the web invite: {}",
         d.error.map(|e| e.message).unwrap_or_default()
     );
-    Ok(key64.to_string())
+    let entry_url = serde_json::from_value::<WebInviteResult>(d.result)
+        .ok()
+        .map(|r| r.entry_url);
+    Ok(WebInviteCreated {
+        key: key64.to_string(),
+        entry_url,
+    })
 }
 
 /// Sign badges for enrollments whose proofs check out (automatic, no human needed).

@@ -136,7 +136,10 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
             }
         }
         Web(crate::Web::Invite { .. }) => {
-            println!("{}", v["key"].as_str().context("缺少登录密钥")?)
+            println!("{}", v["key"].as_str().context("缺少登录密钥")?);
+            if let Some(url) = v["entry_url"].as_str() {
+                println!("网页入口：{url}");
+            }
         }
         Invite { .. } | C(Line::Add { .. }) | AppointRequest { .. } => {
             println!("{}", v["code"].as_str().context("缺少返回码")?)

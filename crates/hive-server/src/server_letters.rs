@@ -17,7 +17,7 @@ use hive_proto::{
     badge::HolderKind,
     envelope::{
         Action, DeskReply, Envelope, ErrorBody, ErrorCode, InviteRegisterParams, MetaSetParams,
-        RelayFallbackParams, WebInviteParams,
+        RelayFallbackParams, WebInviteParams, WebInviteResult,
     },
     limits::AVATAR_MAX,
 };
@@ -90,11 +90,16 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
             &a,
             Ticket::Agent(from_value::<InviteRegisterParams>(p)?.invite),
         )?,
-        (Action::WebInvite, Role::A) => enroll::register(
-            ctx,
-            &a,
-            Ticket::Web(from_value::<WebInviteParams>(p)?.invite),
-        )?,
+        (Action::WebInvite, Role::A) => {
+            enroll::register(
+                ctx,
+                &a,
+                Ticket::Web(from_value::<WebInviteParams>(p)?.invite),
+            )?;
+            result = serde_json::to_value(WebInviteResult {
+                entry_url: ctx.app.config.entry_url()?.to_string(),
+            })?;
+        }
         (Action::WebUnban, Role::A) => web_auth::unban(ctx, Some(id), from_value(p)?)?,
         // Root is not a DeviceId. An owner agent can carry a root-signed envelope
         // inside its ordinary, replay-checked letter. Only the params differ.

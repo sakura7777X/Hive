@@ -946,8 +946,10 @@ async fn web_invite(
     State(agent): State<AppState>,
     Json(b): Json<NameBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let key = crate::issuer::create_web_invite(&agent, &b.name, 24 * 3600).await?;
-    Ok(Json(serde_json::json!({ "key": key })))
+    let w = crate::issuer::create_web_invite(&agent, &b.name, 24 * 3600).await?;
+    Ok(Json(
+        serde_json::json!({ "key": w.key, "entry_url": w.entry_url }),
+    ))
 }
 
 #[cfg(feature = "manage")]
