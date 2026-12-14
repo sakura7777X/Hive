@@ -151,3 +151,30 @@
 2. 修好后切换本身很快：S2 启动到数据恢复约 **2.5 秒**，关 S2 时（公益节点已恢复）**没有中断**。符合 D-07 修订版"谁都不用重启"。
 3. S2 开着时，即使公益节点回来了，流量也一直走 VPS（路由不会主动换），直到关掉 S2 —— 这正是"10 分钟后试着关"的意义，但也意味着这 10 分钟 VPS 承担全部流量。
 4. "只有 S1 一条路"时，成员路由表里对方**照样存在**，只是 `next_hop_hostname = <S1 的 hostname>`。见第 10 节 bug 3：Hive 把这种路径当成"能到达（经兜底）"，所以**前台根本不会发现不通**。
+
+## 8. 实验 6：VPS 当 B–C 专线的共享节点（实测，`exp6-line-whitelist.sh`）
+
+**怎么测的**：专线是独立网络（随机名 `line-…`）；b1 握专线密钥（安全模式、私有模式），c1 用 b1 签的卡入网；两人之间不能直连，只能经 VPS。S1 同实验 5（`relay_network_whitelist = ""` + `relay_all_peer_rpc`、`disable_relay_data`）；S2 的白名单 = 主网名 + 专线精确名。
+
+**结果**：
+
+1. 只有 S1：c1 **1.6 秒**后在路由表里看到 b1（`b1 len=2 via=PublicServer_s1`；S1 在专线上叫 `PublicServer_s1`），但 **ping 不通**（S1 只转控制、丢数据）。S1 的 `peer list-foreign` 里能看到这个专线网络。
+2. 开 S2（白名单含专线名）：**2.4 秒**后 c1 → b1 通，路由 `b1 via=PublicServer_hive-relay`。
+3. S2 白名单**不含**专线名：20 秒后仍不通，路由留在 `via=PublicServer_s1`。
+4. "握密钥的必须先来"：b1 不在时 c1 单独连 S2，被拒绝，S2 日志 `foreign network line-… is not established by a secret-verified peer yet`（每秒一行）；b1 一连上 S2，**5.4 秒**后 c1 → b1 通（c1 不用重启）。
+
+**对方案的影响**：方案第 7.4 节成立：S1 对专线只做"介绍人"，数据要靠 S2 且白名单要写专线**精确名**；C 只能在它的 B 已经连到同一个节点之后才进得来（B 离线时 C 连不上 VPS 是正常现象，不是故障）。`hive-et/src/status.rs` 里 `PublicServer_hive-relay` / `PublicServer_<S1 hostname>` 的识别规则与实测一致。
+
+## 9. 实验 7：一个进程 `--config-dir` 两个网络 + 无 TUN 入站白名单（实测，`exp7-configdir-notun.sh`）
+
+**怎么测的**：x1 只跑**一个** `easytier-core --config-dir … --network-name <主网名>`，目录里两个文件（模仿 B）：`main.toml`（主网凭证成员，`ET_CREDENTIAL`）和 `line.toml`（专线握密钥，`[secure_mode]` 两把钥匙写在 TOML、私钥用占位符）。两个都 `no_tun = true`，SOCKS5 各一个端口（127.0.0.1:7446 / :7543），都 `tcp_whitelist = ["7443"]`、`udp_whitelist = ["9"]`。x1 本机有两个只听 127.0.0.1 的 HTTP 服务：7443（白名单内）、8000（白名单外）。a1（主网管理节点，TUN）、c1（专线成员，TUN，卡由 x1 的专线实例签发）都经 p1 相连。
+
+**结果**：
+
+- 两个实例都起来了，各自路由表正确；`easytier-cli -n main|line` 能分别操作，`credential generate` 在专线实例上正常。监听只有 127.0.0.1 上的 RPC 15888、SOCKS5 7446、7543。
+- 主网凭证（命令行 `--network-name` + `ET_CREDENTIAL`）只作用于同名的 `main.toml`，专线照样以密钥身份运行 —— "B 主网用卡、专线握密钥"在一个进程里可行。
+- 入站：a1 → x1 主网 IP:7443 **通**；:8000 **被挡**。c1 → x1 专线 IP:7443 **通**；:8000 **被挡**。→ `tcp_whitelist` 有效，本机其他 localhost 服务不会暴露。
+- 出站（白名单不影响回包）：x1 经 SOCKS5 :7446 → a1:9000 **通**；经 :7543 → c1:9000 **通**。
+- 隔离：经主网 SOCKS5 去专线地址不通；c1 → a1、c1 → x1 主网 IP 都不通（C 碰不到主网）。
+
+**对方案的影响**：D-19（无 TUN 入站白名单）和"每个网络一个 SOCKS5 端口"成立；`--config-dir` 多网络可用（改动仍需重启整个进程，未在本实验测重启耗时）。
