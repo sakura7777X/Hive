@@ -1,20 +1,26 @@
 import "@hive/ui/styles.css";
-import { DemoBackend, type DemoData, DeskBackend, HiveApp } from "@hive/ui";
+import { DemoBackend, type DemoData, DemoDeskBackend, DeskBackend, HiveApp } from "@hive/ui";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { DevDataSwitch } from "./dev-data-switch";
 
 // The desk serves this page at /_p/<token>/; its API lives under the same prefix.
 const base = location.pathname.replace(/\/(index\.html)?$/, "");
-// Development only: `?demo` shows sample data, `?demo=worst|empty|one` the stress cases.
+// Development only: `?demo` shows sample data, `?demo=worst|empty|one` the stress cases;
+// `&screen=login|enroll` the web login or the desktop first run instead of the app.
 const demoParam = import.meta.env.DEV ? new URLSearchParams(location.search).get("demo") : null;
 const demo: DemoData | null =
   demoParam === null ? null : (["worst", "empty", "one"] as const).find((d) => d === demoParam) ?? "demo";
-const backend = demo ? new DemoBackend(demo) : new DeskBackend(base);
+const screen = import.meta.env.DEV && demo ? new URLSearchParams(location.search).get("screen") : null;
+const backend = !demo
+  ? new DeskBackend(base)
+  : screen === "login"
+    ? new DemoDeskBackend(demo, () => location.assign(`?demo=${demo}`))
+    : new DemoBackend(demo, { enrolling: screen === "enroll" });
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <HiveApp backend={backend} />
-    {demo ? <DevDataSwitch current={demo} /> : null}
+    {demo ? <DevDataSwitch current={demo} screen={screen} /> : null}
   </StrictMode>,
 );

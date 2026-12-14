@@ -2,7 +2,7 @@
  * Web entry login (plan §15, decision D-22): first time on a browser = 64-character key +
  * a new PIN; later = this browser's key + PIN. The page never says which part was wrong.
  */
-import { KeyRound, Loader2, LockKeyhole } from "lucide-react";
+import { KeyRound, Loader2, LockKeyhole, ShieldAlert } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { ApiError } from "../api/backend";
 import type { DeskBackend } from "../api/desk";
@@ -29,12 +29,28 @@ function PinInput({ value, onChange, autoFocus, label }: { value: string; onChan
         autoFocus={autoFocus}
         value={value}
         maxLength={12}
-        onChange={(e) => onChange(e.target.value.replace(/\D/g, ""))}
-        className="tnum h-11 text-center text-lg tracking-[0.5em]"
+        onChange={(e) => onChange(halfWidth(e.target.value).replace(/\D/g, ""))}
+        className="tnum h-11 text-center text-lg tracking-[0.3em] min-[360px]:tracking-[0.5em]"
         placeholder="••••••"
       />
     </div>
   );
+}
+
+/** Full-width digits (a Chinese input method in full-width mode) → 0–9. */
+function halfWidth(s: string): string {
+  return s.replace(/[\uFF10-\uFF19]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+}
+
+/**
+ * The 64 hex characters out of whatever was pasted. `hive web invite` prints JSON, so people
+ * copy `"login_key": "…"` — and the "e" in the label is hex too. Prefer a run of exactly 64;
+ * otherwise (typing, or a key split by spaces or dashes) keep every hex character.
+ */
+function loginKey(raw: string): string {
+  const run = (s: string) => /(?:^|[^0-9a-f])([0-9a-f]{64})(?![0-9a-f])/i.exec(s)?.[1];
+  const s = halfWidth(raw);
+  return (run(s) ?? run(s.replace(/[\s-]+/g, "")) ?? s.replace(/[^0-9a-f]/gi, "")).toLowerCase();
 }
 
 function errorText(e: unknown): string {
@@ -47,7 +63,7 @@ function errorText(e: unknown): string {
 }
 
 export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: () => void }) {
-  const [mode, setMode] = useState<"loading" | "first" | "pin">("loading");
+  const [mode, setMode] = useState<"loading" | "blocked" | "first" | "pin">("loading");
   const [key, setKey] = useState("");
   const [pin, setPin] = useState("");
   const [pin2, setPin2] = useState("");
@@ -56,10 +72,14 @@ export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: (
   const keyRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
-    void backend.hasRegisteredKey().then((has) => setMode(has ? "pin" : "first"));
+    // Storage refused (some private windows): say so before the one-time key is spent.
+    void backend.hasRegisteredKey().then(
+      (has) => setMode(has ? "pin" : "first"),
+      () => setMode("blocked"),
+    );
   }, [backend]);
 
-  const cleanKey = key.replace(/[^0-9a-fA-F]/g, "").toLowerCase();
+  const cleanKey = loginKey(key);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -89,6 +109,23 @@ export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: (
     return (
       <Frame>
         <Loader2 className="mx-auto size-5 animate-spin-fast text-fg-3" />
+      </Frame>
+    );
+  }
+
+  if (mode === "blocked") {
+    return (
+      <Frame>
+        <div className="rounded-[18px] bg-surface-2/90 p-7 shadow-pop backdrop-blur-xl hairline">
+          <span className="grid size-10 place-items-center rounded-[12px] bg-warn/15 text-warn">
+            <ShieldAlert className="size-5" />
+          </span>
+          <h1 className="mt-4 text-[17px] font-semibold text-balance">这个浏览器窗口存不了登录钥匙</h1>
+          <p className="mt-2 text-[13px] leading-relaxed text-fg-2">
+            登录要在浏览器里存一把导不出来的钥匙，这个窗口不允许（常见于无痕或隐私模式，或者关掉了网站数据）。请换一个普通窗口再打开这个网址。
+          </p>
+          <p className="mt-2 text-[13px] leading-relaxed text-fg-3">64 位密钥还没有用掉，换了窗口照样能用。</p>
+        </div>
       </Frame>
     );
   }

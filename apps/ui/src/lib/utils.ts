@@ -77,9 +77,39 @@ export function humanDuration(secs: number): string {
   return h ? `${d} 天 ${h} 小时` : `${d} 天`;
 }
 
-export function formatClock(at: number): string {
+/**
+ * Short timestamp for activity rows: "12/15 02:05" in the current year,
+ * "2025/12/15 02:05" for other years, and "—" for missing/zero timestamps.
+ */
+export function formatClock(at: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(at) || at <= 0) return "—";
   const d = new Date(at * 1000);
-  return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  if (Number.isNaN(d.getTime())) return "—";
+  const sameYear = d.getFullYear() === new Date(nowMs).getFullYear();
+  return d.toLocaleString("zh-CN", {
+    ...(sameYear ? {} : { year: "numeric" }),
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+/** Full timestamp with year and seconds for tooltips (e.g. "2026/12/15 02:05:09"). */
+export function formatFullClock(at: number): string {
+  if (!Number.isFinite(at) || at <= 0) return "未知时间";
+  const d = new Date(at * 1000);
+  if (Number.isNaN(d.getTime())) return "未知时间";
+  return d.toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
 }
 
 /** "2h" / "30m" / "1d" → seconds */
