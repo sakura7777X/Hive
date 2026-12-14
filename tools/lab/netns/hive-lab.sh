@@ -90,7 +90,7 @@ desk_start() {
 
 desk_stop() {
   for f in "$H/desk/desk.pid" "$H/desk/socat.pid"; do
-    [[ -f $f ]] && { kill "$(cat "$f")" 2>/dev/null || true; rm -f "$f"; }
+    if [[ -f $f ]]; then kill "$(cat "$f")" 2>/dev/null || true; rm -f "$f"; fi
   done
 }
 
