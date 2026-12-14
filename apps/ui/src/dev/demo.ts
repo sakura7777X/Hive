@@ -2,7 +2,7 @@
  * Demo back end with realistic fake data — for designing and testing the UI without a
  * front desk (`?demo` in development builds only; never shipped as a login bypass).
  */
-import type { Backend, Decision, GrantInput, LocalApi, MetaPatch } from "../api/backend";
+import type { Backend, Decision, GrantInput, LocalApi, MetaPatch, RekeyAnswer } from "../api/backend";
 import type {
   ActivityPage,
   AuditEvent,
@@ -310,7 +310,7 @@ export class DemoBackend implements Backend {
   activity = () => this.delay<ActivityPage>({ events: ACTIVITY.map((a, i) => ({ ...a, seq: 100 - i, prev_hash: "", hash: `h${i}` })), next_before: null });
 
   /** A rekey that the devices follow within a few seconds. */
-  rekey = async (admission?: RoadAdmission) => {
+  rekey = async (admission?: RoadAdmission): Promise<RekeyAnswer> => {
     const generation = this.road.generation + 1;
     const next = admission ?? this.road.admission;
     const total = this.devs.filter((d) => d.role !== "C").length;
@@ -331,6 +331,7 @@ export class DemoBackend implements Backend {
         if (moved < total) step(moved + 1);
       }, 900);
     step(1);
+    return null;
   };
 
   setMeta = async (device: string, patch: MetaPatch) => {

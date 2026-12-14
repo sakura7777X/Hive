@@ -128,9 +128,13 @@ function RoadCard() {
   const busy = rekey.isPending || !!road.rekey;
   const run = (admission?: RoadAdmission) =>
     rekey.mutate(admission, {
-      onSuccess: () => {
+      onSuccess: (answer) => {
         setConfirm(null);
-        toast.success(admission ? `正在切换为${ADMISSION[admission].name}` : "正在换锁", { description: "看板顶部会显示进度" });
+        if (answer?.held_id != null) {
+          toast.warning("这次换锁被拦下了", { description: "一小时内最多换锁 3 次（防止误操作或被人滥用），请过一会儿再试。" });
+        } else {
+          toast.success(admission ? `正在切换为${ADMISSION[admission].name}` : "正在换锁", { description: "看板顶部会显示进度" });
+        }
       },
     });
   return (

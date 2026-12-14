@@ -114,6 +114,12 @@ enum Command {
     ReconnectAll,
     /// 切换兜底中继
     Fallback { mode: Mode },
+    /// 立即给全网换锁（新的网络名和密码）；加 --admission 同时切换入网方式
+    Rekey {
+        /// cards = 过路卡（默认方式），shared = 共享密码
+        #[arg(long, value_parser = ["cards", "shared"])]
+        admission: Option<String>,
+    },
     /// 管理专线
     #[command(subcommand)]
     C(Line),
@@ -296,6 +302,18 @@ impl Command {
                 api.post(
                     "/cli/v1/desk",
                     &json!({"action":Action::RelayFallback,"params":{"mode":mode}}),
+                )
+                .await
+            }
+            Self::Rekey { admission } => {
+                let params = match admission.as_deref() {
+                    Some("cards") => json!({"admission":"credential"}),
+                    Some(_) => json!({"admission":"shared"}),
+                    None => json!({}),
+                };
+                api.post(
+                    "/cli/v1/desk",
+                    &json!({"action":Action::RoadRekey,"params":params}),
                 )
                 .await
             }

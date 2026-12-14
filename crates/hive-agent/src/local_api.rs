@@ -102,7 +102,8 @@ pub fn router(agent: Arc<Agent>) -> Router {
         .route("/local/enroll", post(local_enroll))
         .route("/local/settings", get(settings_get).put(settings_put))
         .route("/local/update/apply", post(update_apply))
-        .route("/local/road/{what}", post(road_switch));
+        .route("/local/road/{what}", post(road_switch))
+        .route("/road/rekey", post(road_rekey));
     let cli = Router::new()
         .route("/directory", get(directory))
         .route("/status/{id}", get(remote_status))
@@ -830,6 +831,21 @@ async fn desk_letter(
     Ok(Json(serde_json::to_value(d).unwrap_or_default()))
 }
 
+/// `road.rekey` from the desktop app (D-24): this device signs it, the desk decides (A or X
+/// only). Returns the desk's result (`null`, or `{ "held_id": n }` when the owner's hourly
+/// limit held it); a refusal (e.g. agents too old for a shared secret) becomes a 409.
+async fn road_rekey(
+    State(agent): State<AppState>,
+    Json(p): Json<hive_proto::envelope::RoadRekeyParams>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let d = crate::outgoing::to_desk(&agent, Action::RoadRekey, &p).await?;
+    if !d.ok {
+        let msg = d.error.map_or_else(|| "refused".to_string(), |e| e.message);
+        return Err(ApiError(StatusCode::CONFLICT, msg));
+    }
+    Ok(Json(d.result))
+}
+
 #[derive(Deserialize)]
 struct BroadcastBody {
     action: Action,
@@ -956,6 +972,34 @@ pub async fn serve(agent: Arc<Agent>) -> anyhow::Result<()> {
 mod contract_tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn road_rekey_needs_the_local_token_and_the_desk() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let post = |authorized: bool| {
+            let mut req =
+                Request::post("/ui/v1/road/rekey").header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                );
+            }
+            router(agent.clone())
+                .oneshot(req.body(Body::from(r#"{"admission":"shared"}"#)).unwrap())
+        };
+        assert_eq!(
+            post(false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Not enrolled, no desk: the letter cannot be signed or sent, and nothing pretends it was.
+        assert!(!post(true).await.unwrap().status().is_success());
+    }
 
     #[tokio::test]
     async fn road_ports_require_a_local_token_and_reject_reserved_or_excess_ports() {

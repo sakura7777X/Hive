@@ -35,6 +35,8 @@ export class ApiError extends Error {
   }
 }
 
+export type RekeyAnswer = { held_id?: number } | null;
+
 export interface MetaPatch {
   name?: string;
   note?: string;
@@ -88,8 +90,9 @@ export interface Backend {
   grants(device: string): Promise<GrantList>;
   createGrant(device: string, g: GrantInput): Promise<void>;
   revokeGrant(device: string, id: string | "all"): Promise<void>;
-  /** Rekey the road now, optionally switching the admission (D-24; X or A). */
-  rekey(admission?: RoadAdmission): Promise<void>;
+  /** Rekey the road now, optionally switching the admission (D-24; X or A). `held_id`: the
+   * hourly limit held it for the owner. */
+  rekey(admission?: RoadAdmission): Promise<RekeyAnswer>;
   /** Live events; returns an unsubscribe function. */
   subscribe(onEvent: (e: UiEvent) => void): () => void;
   local?: LocalApi;

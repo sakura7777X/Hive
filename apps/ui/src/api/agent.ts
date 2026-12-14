@@ -1,5 +1,5 @@
 /** Desktop back end: the local agent on 127.0.0.1 (bearer token; the agent signs letters). */
-import { type Backend, type Decision, type GrantInput, type LocalApi, type MetaPatch, folderQuery, readError } from "./backend";
+import { type Backend, type Decision, type GrantInput, type LocalApi, type MetaPatch, type RekeyAnswer, folderQuery, readError } from "./backend";
 import type {
   ActivityPage,
   DeviceDetail,
@@ -72,7 +72,7 @@ export class AgentBackend implements Backend {
   };
 
   setMeta = (device: string, patch: MetaPatch) => this.send<void>("POST", `/devices/${encodeURIComponent(device)}/meta`, { device, ...patch });
-  rekey = (admission?: RoadAdmission) => this.send<void>("POST", "/road/rekey", admission ? { admission } : {});
+  rekey = (admission?: RoadAdmission) => this.send<RekeyAnswer>("POST", "/road/rekey", admission ? { admission } : {});
   ps = (device: string, limit = 60) => this.send<ProcessInfo[]>("POST", `/devices/${encodeURIComponent(device)}/ps`, { limit });
   listFiles = (device: string, folder: FolderRef, path = "") =>
     this.get<FileListing>(`/devices/${encodeURIComponent(device)}/files?${folderQuery(folder)}&path=${encodeURIComponent(path)}`);

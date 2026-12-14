@@ -100,6 +100,9 @@ hive reconnect-all                      # 通知全网恢复道路
 hive fallback on                        # 强制打开兜底中继
 hive fallback off                       # 强制关闭兜底中继
 hive fallback auto                      # 恢复自动判断
+hive rekey                              # 立即给全网换锁（新网络名和密码；在线设备断几秒）
+hive rekey --admission shared           # 换锁并切换为共享密码（吊销任何设备都会全网换锁）
+hive rekey --admission cards            # 换锁并切回过路卡（默认方式）
 hive c add --name "工作机"               # 管理端创建专线，得到 HIVEC1 码
 hive c list
 hive c remove c07
