@@ -96,13 +96,47 @@ if ($virt -eq 'windows-sandbox') {
     Say 'service_mgr' 'unavailable'
 }
 
-# 权限
-$isAdmin = try {
-    ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-} catch {
-    $false
+# 权限与 Wintun/TUN 能力
+$isAdmin = $false
+$inAdminGroup = $false
+try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($id)
+    $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin -and $id.Groups) {
+        $inAdminGroup = ($id.Groups | ForEach-Object { $_.Value }) -contains 'S-1-5-32-544'
+    }
+} catch {}
+if ($isAdmin) {
+    Say 'admin' 'yes   (已提权管理员)'
+} elseif ($inAdminGroup) {
+    Say 'admin' 'no   (属于 Administrators 组，但未以管理员身份运行)'
+} else {
+    Say 'admin' 'no   (普通用户)'
 }
-Say 'admin' "$isAdmin"
+
+$wintunDriver = $false
+try {
+    $drv = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='wintun'" -ErrorAction SilentlyContinue
+    if ($drv) { $wintunDriver = $true }
+} catch {}
+if (-not $wintunDriver) {
+    $sysRoot = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
+    if (Test-Path -LiteralPath (Join-Path $sysRoot 'System32\drivers\wintun.sys')) {
+        $wintunDriver = $true
+    } elseif (Get-ChildItem -Path (Join-Path $sysRoot 'System32\DriverStore\FileRepository') -Filter 'wintun*' -ErrorAction SilentlyContinue) {
+        $wintunDriver = $true
+    }
+}
+if ($wintunDriver -and $isAdmin) {
+    Say 'wintun' 'driver present, admin=yes   (可用 TUN 模式)'
+} elseif ($isAdmin) {
+    Say 'wintun' 'driver not installed, admin=yes   (首次运行 EasyTier 时可自动加载 wintun)'
+} elseif ($wintunDriver) {
+    Say 'wintun' 'driver present, admin=no   (需管理员权限建网卡，否则只能用 EasyTier 无 TUN 模式)'
+} else {
+    Say 'wintun' 'missing, admin=no   (无管理员权限无法加载 wintun，只能用 EasyTier 无 TUN 模式)'
+}
 
 # 资源与“会不会被重置”
 $cores = [Environment]::ProcessorCount
