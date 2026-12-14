@@ -659,3 +659,99 @@ async fn a_device_reads_its_own_status_and_processes_without_a_letter() {
     let ps = crate::ops::ps(&agent, &me, Some(3)).await.unwrap();
     assert!(!ps.is_empty() && ps.len() <= 3);
 }
+
+#[cfg(feature = "manage")]
+#[tokio::test]
+async fn a_c_asking_its_b_again_gets_the_same_badge_and_no_one_else_does() {
+    use crate::peer_api::PeerKey;
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use hive_proto::invite::EnrollRequest;
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let b = empty(&dir.path().join("manager"));
+    manager(&b);
+    let c = empty(&dir.path().join("client"));
+    let mut lines = Vec::new();
+    for (name, expires) in [("child", now() + 600), ("late", now() - 1)] {
+        let child = Identity::create(&c.paths, name.parse().unwrap(), name.into()).unwrap();
+        let (invite, secret) = (
+            hive_crypto::new_nonce(),
+            hive_crypto::rand::random_secret_b64(),
+        );
+        crate::issuer::store_invite(
+            &b,
+            &invite,
+            "line",
+            &child.device_id,
+            Role::C,
+            name,
+            &secret,
+            expires,
+        )
+        .unwrap();
+        let assignment = serde_json::json!({
+            "id":format!("cline:{name}"),"kind":{"kind":"c_line","b":"manager","c":name},
+            "network_name":"test","auth":{"kind":"secret","network_secret":"dummy"},
+            "ipv4":"10.89.1.1/29","peers":[],"relay_data":"normal","private_mode":true,
+            "secure_mode":false,"revision":1,"phase":{"phase":"active"}
+        });
+        b.store
+            .with(|db| {
+                db.execute(
+                    "INSERT INTO clines (c, name, assignment, b_ip, c_ip, slot, credential_id, invite_id, c_chain, state, created_at)
+                     VALUES (?1,?1,?2,'10.89.1.1','10.89.1.2',1,'',?3,NULL,'invited',0)",
+                    [name.to_string(), assignment.to_string(), invite.as_str().to_string()],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        lines.push((child, invite, secret));
+    }
+    let ask = |who: &Identity,
+               (child, invite, secret): &(Identity, hive_proto::ids::Nonce, String)| {
+        let req = EnrollRequest {
+            v: 1,
+            invite_id: invite.clone(),
+            device_id: child.device_id.clone(),
+            pubkey: who.key.public(),
+            enc_pubkey: who.enc.public(),
+            proof: hive_crypto::proofs::enroll_proof(
+                secret,
+                invite,
+                &who.key.public(),
+                &who.enc.public(),
+            )
+            .unwrap(),
+            hostname: "c".into(),
+            platform: hive_proto::ids::Platform::current(),
+            agent_version: "0".into(),
+        };
+        let b = b.clone();
+        let key = who.key.public();
+        async move {
+            let r = crate::lines::http_enroll(State(b), Extension(PeerKey(key)), Json(req)).await;
+            let status = r.status().as_u16();
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
+    let child = &lines[0].0;
+    let (status, first) = ask(child, &lines[0]).await;
+    assert_eq!(status, 200, "{first}");
+    // The answer was lost on the way: asking again with the same key gets the same badge.
+    assert_eq!(ask(child, &lines[0]).await, (200, first));
+    // Someone else with the (now used) code gets nothing.
+    let elsewhere = empty(&dir.path().join("intruder"));
+    let other =
+        Identity::create(&elsewhere.paths, "child".parse().unwrap(), "child".into()).unwrap();
+    assert_ne!(other.key.public(), child.key.public());
+    let (status, refused) = ask(&other, &lines[0]).await;
+    assert_eq!((status, refused["code"].as_str()), (403, Some("forbidden")));
+    // An expired code says so, so the C can show "expired" instead of "rejected".
+    let (status, late) = ask(&lines[1].0, &lines[1]).await;
+    assert_eq!((status, late["code"].as_str()), (410, Some("expired")));
+}

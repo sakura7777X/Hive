@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use hive_crypto::issue::{IssuerKey, issue_badge};
 use hive_proto::audit::AuditKind;
 use hive_proto::badge::{BadgeBody, BadgeChain, HolderKind, Issuer, default_validity_secs};
+use hive_proto::envelope::{ErrorBody, ErrorCode};
 use hive_proto::ids::{DeviceId, Role};
 use hive_proto::invite::{C_INVITE_CODE_PREFIX, CInviteCode, EnrollRequest};
 use hive_proto::limits::BADGE_RENEW_BEFORE_SECS;
@@ -273,9 +274,21 @@ pub async fn remove(agent: &Arc<Agent>, c: &DeviceId) -> anyhow::Result<()> {
 }
 
 fn bad(status: StatusCode, msg: &str) -> Response {
+    // The C treats a typed answer as final unless it says "try again later", so a B that is
+    // still starting (503) must not call that "forbidden".
+    let code = match status {
+        StatusCode::SERVICE_UNAVAILABLE => ErrorCode::Unavailable,
+        StatusCode::INTERNAL_SERVER_ERROR => ErrorCode::Internal,
+        StatusCode::BAD_GATEWAY => ErrorCode::Unavailable,
+        StatusCode::GONE => ErrorCode::Expired,
+        _ => ErrorCode::Forbidden,
+    };
     (
         status,
-        Json(serde_json::json!({ "code": "forbidden", "message": msg })),
+        Json(ErrorBody {
+            code,
+            message: msg.into(),
+        }),
     )
         .into_response()
 }
@@ -307,22 +320,41 @@ pub async fn http_enroll(
     let Some((dev, secret, expires, used)) = row else {
         return bad(StatusCode::FORBIDDEN, "unknown code");
     };
-    let ok = used == 0
-        && expires >= crate::now()
-        && dev == req.device_id.as_str()
-        && hive_crypto::proofs::check_enroll_proof(
-            &secret,
-            &req.invite_id,
-            &req.pubkey,
-            &req.enc_pubkey,
-            &req.proof,
-        );
-    if !ok {
+    if dev != req.device_id.as_str() {
         return bad(StatusCode::FORBIDDEN, "proof does not match");
     }
     let Some(line) = list(&agent).into_iter().find(|l| l.c == req.device_id) else {
         return bad(StatusCode::FORBIDDEN, "no line");
     };
+    if used != 0 {
+        // Issued already, but the answer may have been lost on the way. The secret is gone,
+        // but the caller proved this key over TLS (checked above): the key the badge was
+        // issued to gets the same badge again, anyone else nothing (review E-17).
+        let same_key = line
+            .c_chain
+            .as_ref()
+            .and_then(|c| c.leaf())
+            .is_some_and(|b| {
+                b.decode_unverified()
+                    .is_ok_and(|body| body.pubkey == req.pubkey)
+            });
+        return match line.c_chain {
+            Some(c) if same_key => Json(c).into_response(),
+            _ => bad(StatusCode::FORBIDDEN, "code already used"),
+        };
+    }
+    if !hive_crypto::proofs::check_enroll_proof(
+        &secret,
+        &req.invite_id,
+        &req.pubkey,
+        &req.enc_pubkey,
+        &req.proof,
+    ) {
+        return bad(StatusCode::FORBIDDEN, "proof does not match");
+    }
+    if expires < crate::now() {
+        return bad(StatusCode::GONE, "code expired");
+    }
     let now = crate::now();
     let body = BadgeBody {
         v: hive_proto::PROTO_VERSION,
