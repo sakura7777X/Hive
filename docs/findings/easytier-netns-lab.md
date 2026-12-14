@@ -28,8 +28,8 @@ Hive 代码里的问题（详见第 11 节）：
 | 1 有密钥的节点安全模式没有密钥对，连不上任何人 | `crates/hive-et/src/config.rs`（render 的 `[secure_mode]`） | 已修复（feat/standby-relay `aac8376`） |
 | 2 备用中继白名单不含主网名 → 广播 `avoid_relay_data`，开了也是黑洞 | `crates/hive-server/src/roster.rs`（relay 的 `relay_network_whitelist`） | 已修复（feat/standby-relay `71eb392`） |
 | 3 经 S1 的黑洞路径被当成"能到达（经兜底）"，前台永远不开中继 | `crates/hive-et/src/status.rs` `classify` + `crates/hive-server/src/fallback.rs` `reaches` | 已修复（feat/standby-relay `82a5c6d`，本实验第 10 节实测确认） |
-| 4 关中继时只要一方说"到得了"就算通；"挂在公益节点上"只看路由表不看连接状态 → B 被黑洞 3.5 分钟 | `crates/hive-server/src/fallback.rs:269`、`crates/hive-et/src/status.rs:72` | **未修复**（只报告） |
-| 5 有专线的 B 用 `--config-dir`，触发 EasyTier 信任名单问题（9.1） | `crates/hive-et/src/supervisor.rs` | 需主会话决定 |
+| 4 关中继时只要一方说"到得了"就算通；"挂在公益节点上"只看路由表不看连接状态 → B 被黑洞 3.5 分钟 | `crates/hive-server/src/fallback.rs:269`、`crates/hive-et/src/status.rs:72` | **已修复**（main `bef7eed`，第 14 节实测：B 不再被黑洞） |
+| 5 有专线的 B 用 `--config-dir`，触发 EasyTier 信任名单问题（9.1） | `crates/hive-et/src/supervisor.rs` | **已修复**（main `a1ebc54`：专线单独进程；第 14.3 节实测问题消失） |
 
 ---
 
@@ -257,8 +257,8 @@ Hive 代码里的问题（详见第 11 节）：
 | 1 | `crates/hive-et/src/config.rs`，`render()` 写 `[secure_mode]` 的地方（原来只有 `enabled = true`） | 握密钥的节点（A、S1、S2、B 的专线）没有密钥对，`easytier-core` 每秒报 `local private key is not set`，谁也连不上（§2.1） | **已修复**（feat/standby-relay `aac8376`；本实验 c35e9da 的改编版）。第 10 节端到端里 A、S、B 专线、S2 都正常 |
 | 2 | `crates/hive-server/src/roster.rs`，备用中继 assignment 的 `relay_network_whitelist`（原来只有专线名） | S2 自己的网络名不在白名单 → EasyTier 给它打 `avoid_relay_data` → 开了 S2 路由照样走 S1，黑洞不解除（§7，hive 写法一列） | **已修复**（`71eb392`）。端到端 10.1：中继起来 2.5 秒后数据恢复 |
 | 3 | `crates/hive-et/src/status.rs` `classify()` + `crates/hive-server/src/fallback.rs` `reaches()` | 经 S1 的路径原来算 `Fallback`（=能到达），前台看不到黑洞、永远不开中继（§7 第 4 点） | **已修复**（`82a5c6d`，现在算 `Unreachable`）。端到端 10.1：前台 55 秒自动打开 |
-| 4 | `crates/hive-server/src/fallback.rs:269`（`!reaches(a,b) && !reaches(b,a)`：只要有一方说"到得了"就算通）+ `crates/hive-et/src/status.rs:72` 起（"挂在哪个公益节点上"只看 `route list` 里 `path_len == 1` 的 `PublicServer_*`，不看 `connector list` 的连接状态） | 10.1 关中继那一段：B 实际没连上 p1/p2（connector `status 1`，p1 拒绝），但它的路由表仍列着 `PublicServer_p1 len=1 DIRECT`，于是 (a) `holds_without_relay` 认为没有中继也通 → 关掉；(b) A 报告 B 不通（经 S1），B 却报告能到 A → 这一对不算不通。结果 B 黑洞 3.5 分钟，超过 90 秒观察窗口 | **未修复**（只报告）。建议：任一方报告不通就算不通；"挂在公益节点上"要求对应的 connector `up`（或者 peer list 里该节点 `cost = p2p`），不能只看路由表 |
-| 5 | 设计层面：`crates/hive-et/src/supervisor.rs`（多于一个网络就用 `--config-dir`） | 配合 EasyTier 的 9.1 问题：有 C 专线的 B 会让公益节点对主网的凭证信任名单出错，B 断线后回不来、后签的卡进不来 | 未修复，需主会话决定（见 9.1） |
+| 4 | `crates/hive-server/src/fallback.rs:269`（`!reaches(a,b) && !reaches(b,a)`：只要有一方说"到得了"就算通）+ `crates/hive-et/src/status.rs:72` 起（"挂在哪个公益节点上"只看 `route list` 里 `path_len == 1` 的 `PublicServer_*`，不看 `connector list` 的连接状态） | 10.1 关中继那一段：B 实际没连上 p1/p2（connector `status 1`，p1 拒绝），但它的路由表仍列着 `PublicServer_p1 len=1 DIRECT`，于是 (a) `holds_without_relay` 认为没有中继也通 → 关掉；(b) A 报告 B 不通（经 S1），B 却报告能到 A → 这一对不算不通。结果 B 黑洞 3.5 分钟，超过 90 秒观察窗口 | **已修复**（`bef7eed`，第 14 节实测通过） |
+| 5 | 设计层面：`crates/hive-et/src/supervisor.rs`（多于一个网络就用 `--config-dir`） | 配合 EasyTier 的 9.1 问题：有 C 专线的 B 会让公益节点对主网的凭证信任名单出错，B 断线后回不来、后签的卡进不来 | **已修复**（`a1ebc54`，第 14.3 节实测通过） |
 | 6 | 小问题：`hive c1 status <它的 B>` 返回 403 | C 能和 B 互传文件，但不能看 B 的状态 | 请确认是否有意 |
 
 ---
@@ -334,3 +334,28 @@ audit   fallback  Relay enabled / Standby relay applied (s1-…)
 **结论**：**通过**。试关失败 → 窗口内马上重开、等待翻倍，都和 `fallback.rs` 的设计一致。
 
 **小问题（不影响功能）**：90 秒观察窗口安静结束时，前台又写了一条 `Relay disabled` 审计（第一轮里 09:19:39 关、09:21:19 又一条）。原因：`crates/hive-server/src/fallback.rs` `tick()` 里 `old != c.state` 就写审计，而窗口结束时只是 `reason` 从 `Probe` 变成 `None`，摘要文字却还是 "Relay disabled"。看审计的人会以为关了两次。建议窗口结束时不写或写成 "Relay stays off"。
+
+### 14.3 实验 7c：新的进程布局下 9.1 的问题还在不在（实测，`exp7c-split-rejoin.sh`）
+
+**怎么测的**：同实验 7b，只是 x1 改成 `a1ebc54` 的布局：主网凭证成员**单独一个进程**（单个 `-c` 文件，RPC 15888），专线握密钥另一个进程（RPC 15890）。x1 入网后再给普通成员 b2 签卡；然后 x1、b2 到 p1 断 45 秒再恢复。
+
+**结果**：
+
+- p1 的信任名单里 x1 和 b2 的卡**都是 source 2（凭证）**（7b 里 b2 的卡根本不在名单里）。
+- 后签的卡正常：b2 入网，a1 → b2 通。
+- 断线恢复后：x1 **1.2 秒**回来，b2 立即可达；p1 日志里 `not trusted` 出现 **0 次**。
+- 专线断线后的重连没有单独测（脚本结束时专线进程被停掉）。
+
+**结论**：**通过**。主网凭证成员独占一个进程后，9.1 的信任名单问题不再出现。bug 5 按实测已修复；它的根本原因（EasyTier 在 `--config-dir` 多网络进程里对凭证成员的处理）仍没查清，**其他使用场景里不要让凭证成员和别的网络共用一个 `--config-dir` 进程**。
+
+### 14.4 复测小结
+
+| 项目 | 结果 |
+| --- | --- |
+| 自动开中继（切断 → 中继进程起来） | 42.6 秒 / 40.1 秒（两轮），之前 55.4 秒 |
+| 开中继时的中断（四对） | 43–44 秒（a1↔x1 43.4，a1↔b1 43.2，x1↔b1 43.4，b1↔c1 专线 43.8） |
+| 自动关中继（开满 600 秒） | 两轮都按时关；关的时候 a1↔x1 0.4 秒、a1↔b1 0.4 秒、x1↔b1 0.4 秒、b1↔c1 1.0 秒；**B 不再被黑洞** |
+| 试关失败 | 关后 19 秒（切断 x1 后 14 秒）重开，等待翻倍到 1200 秒 |
+| 7b 信任名单问题 | 新布局下没有了 |
+| 进程重启 | 两轮全程 0 次 |
+| 新发现 | 窗口结束时多写一条 "Relay disabled" 审计（`crates/hive-server/src/fallback.rs:347`/`:355`），小问题 |
