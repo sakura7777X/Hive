@@ -57,6 +57,8 @@ pub struct Road {
     hostname: RwLock<String>,
     /// One config change at a time (review F-29).
     apply_lock: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    pub(crate) applies: std::sync::atomic::AtomicUsize,
     /// Secure-mode key pairs for management nodes (A, S)
     /// and for the standby relay. Fresh per process start, like EasyTier's own
     /// `--secure-mode`; nobody pins them yet.
@@ -129,6 +131,8 @@ impl Road {
             assignments: RwLock::new(assignments),
             hostname: RwLock::new(String::new()),
             apply_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            applies: Default::default(),
             key: secure_key(),
             relay_key: secure_key(),
         }
@@ -199,8 +203,8 @@ impl Road {
 
     /// Start (or update) the road with these networks. `hostname` = our device id.
     ///
-    /// Everything is checked before anything is touched, and the new set is saved (for a
-    /// road-first restart) before it is handed to EasyTier. EasyTier itself keeps retrying
+    /// Everything is checked before anything is touched, and the new set is saved (for an
+    /// offline restart) before it is handed to EasyTier. EasyTier itself keeps retrying
     /// in the background; [`Road::wait_ready`] says when it actually runs.
     pub async fn apply(
         &self,
@@ -227,9 +231,9 @@ impl Road {
             hive_et::config::render_all(nets, &self.config_for(*p, hostname).options)?;
         }
         self.save(&list)?;
-        if let Ok(mut a) = self.assignments.write() {
-            *a = list;
-        }
+        #[cfg(test)]
+        self.applies
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The hostname is part of every process's options: a new one restarts them all.
         let new_host = self
             .hostname
@@ -244,6 +248,10 @@ impl Road {
         for p in Process::ALL {
             let nets = groups.remove(&p).unwrap_or_default();
             changed |= self.apply_process(p, hostname, nets, new_host).await?;
+        }
+        // Do not report the new generation while the old EasyTier can still answer RPC.
+        if let Ok(mut a) = self.assignments.write() {
+            *a = list;
         }
         Ok(changed)
     }
@@ -308,11 +316,16 @@ impl Road {
         Ok(())
     }
 
-    /// Start from the last saved assignments (boot, before the desk answers — plan §8.2).
+    /// Boot fallback (D-24). Check under the apply lock so a simultaneous Welcome wins
+    /// even if it arrived just as the timeout expired.
     pub async fn resume(&self, hostname: &str) {
+        let _guard = self.apply_lock.lock().await;
+        if !self.hostname.read().unwrap().is_empty() {
+            return;
+        }
         let saved = self.assignments();
         if !saved.is_empty()
-            && let Err(e) = self.apply(hostname, saved).await
+            && let Err(e) = self.apply_locked(hostname, saved).await
         {
             tracing::warn!("road resume failed: {e}");
         }
