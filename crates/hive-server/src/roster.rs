@@ -143,6 +143,20 @@ impl Device {
     pub fn assignments(&self) -> Vec<NetworkAssignment> {
         self.assignment.iter().chain(&self.relay).cloned().collect()
     }
+    pub fn assigned(&self, generation: u64) -> bool {
+        self.assignment
+            .as_ref()
+            .is_some_and(|a| a.generation == generation)
+    }
+    pub fn reported_generation(&self) -> Option<u64> {
+        self.hb
+            .as_ref()?
+            .road
+            .networks
+            .iter()
+            .find(|n| n.id == "main")?
+            .generation
+    }
     pub fn assign(&mut self, ctx: &mut Ctx, card: Option<Card>) -> Result<()> {
         ensure!(self.valid_main());
         let road = &ctx.app.config.road;
@@ -150,6 +164,10 @@ impl Device {
         let secure_mode = admission == RoadAdmission::Credential;
         let generation = road::generation(ctx.db)?;
         let vps = self.badge.role == Role::S;
+        if !vps && crate::rekey::waiting(ctx.db)? {
+            ensure!(card.is_none());
+            return Ok(());
+        }
         let (network_name, network_secret): (String, String) =
             get(ctx.db, "system", "main")?.context("missing network")?;
         let subnet = road.main_subnet;

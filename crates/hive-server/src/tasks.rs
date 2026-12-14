@@ -60,6 +60,16 @@ async fn hourly(app: &App) -> Result<()> {
     app.db.run(move |db| backup::daily(db, &dir)).await
 }
 pub fn start(app: App) {
+    let worker = app.clone();
+    tokio::spawn(async move {
+        let mut timer = interval(Duration::from_secs(ROAD_CHECK_SECS));
+        loop {
+            tokio::select! { _ = timer.tick() => (), _ = worker.rekey.notified() => () }
+            if crate::rekey::advance(&worker).await.is_err() {
+                tracing::warn!("road rekey pending; will retry");
+            }
+        }
+    });
     let a = app.clone();
     tokio::spawn(async move {
         let mut timer = interval(Duration::from_secs(ROAD_CHECK_SECS));

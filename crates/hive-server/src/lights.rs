@@ -6,7 +6,7 @@ use hive_proto::{
     device::{DeviceKind, DeviceStatus, DeviceView, compute_light},
     grant::Grant,
     heartbeat::RoadMode,
-    net::PathKind,
+    net::{PathKind, RoadJoin},
     policy::{Capability, Decision, PolicyInput, decide},
     ui::Viewer,
 };
@@ -41,7 +41,7 @@ pub fn capabilities(id: &DeviceId, role: Role, d: &Device, grants: &[Grant]) -> 
         })
         .collect()
 }
-pub fn view(d: &Device) -> DeviceView {
+pub fn view(d: &Device, generation: u64) -> DeviceView {
     let b = &d.badge;
     let h = d.hb.as_ref();
     let kind = match b.role {
@@ -103,12 +103,28 @@ pub fn view(d: &Device) -> DeviceView {
         manager: b.manager.clone(),
         badge_valid_until: Some(b.valid_until),
         viewer_capabilities: vec![],
-        road_join: None,
+        road_join: if b.role == Role::C && d.line.is_some() {
+            let line = format!("cline:{}", d.id());
+            Some(RoadJoin {
+                card_expires: None,
+                current: h.is_some_and(|h| {
+                    h.road
+                        .networks
+                        .iter()
+                        .any(|n| n.id == line && n.generation == Some(0))
+                }),
+            })
+        } else {
+            d.assignment.as_ref().map(|_| RoadJoin {
+                card_expires: d.credential.as_ref().map(|_| d.expires),
+                current: d.reported_generation() == Some(generation),
+            })
+        },
         open_ports: h.map(|h| h.road.open_ports.clone()).unwrap_or_default(),
     }
 }
 pub fn for_viewer(db: &Connection, d: &Device, viewer: &Viewer) -> Result<DeviceView> {
-    let mut v = view(d);
+    let mut v = view(d, crate::road::generation(db)?);
     if viewer.can_sign {
         v.viewer_capabilities = capabilities(&viewer.device_id, viewer.role, d, &all(db, "grant")?);
     }

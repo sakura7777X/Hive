@@ -93,6 +93,7 @@ impl AppState {
                 let mut reserved = None;
                 if member
                     && admission(ctx.db)? == RoadAdmission::Credential
+                    && !crate::rekey::waiting(ctx.db)?
                     && old.is_none_or(|d| {
                         d.credential.is_none() || d.expires < now() + CREDENTIAL_RENEW_BEFORE_SECS
                     })
@@ -165,13 +166,17 @@ impl AppState {
         self.provision(
             move |ctx| {
                 let d = Device::load(ctx.db, &id)?;
-                ensure!(!d.revoked);
+                ensure!(d.valid_main());
                 Ok(ctx.app.verify(&d.chain)?.leaf)
             },
             |ctx, b, card| {
                 let mut d = Device::load(ctx.db, &b.device_id)?;
+                let new_address = d.assignment.is_none();
                 d.assign(ctx, card)?;
                 d.save(ctx)?;
+                if new_address && d.assignment.is_some() {
+                    crate::roster::changed(ctx)?;
+                }
                 Ok(())
             },
         )

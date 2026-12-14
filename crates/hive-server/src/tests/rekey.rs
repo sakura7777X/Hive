@@ -1,9 +1,238 @@
 use super::*;
-use crate::{db, fallback, road};
+use crate::{db, fallback, heartbeat, lights, rekey, road};
 use hive_proto::{
     envelope::FallbackMode,
-    net::{RelayData, RoadAdmission, RoadAuth},
+    limits::{REKEY_DONE_AFTER_SECS, REKEY_SETTLE_SECS, SHARED_REKEY_EVERY_SECS},
+    net::{RekeyReason, RekeyState, RelayData, RoadAdmission, RoadAuth, RoadOverview},
 };
+use std::sync::atomic::Ordering;
+use tokio::sync::Notify;
+
+async fn prepare(app: &App, mode: RoadAdmission) {
+    app.tx(move |ctx| rekey::prepare(ctx, mode, RekeyReason::Manual, None))
+        .await
+        .unwrap();
+}
+
+async fn overview(app: &App) -> RoadOverview {
+    app.tx(|ctx| rekey::overview(ctx.db, &Device::all(ctx.db)?))
+        .await
+        .unwrap()
+}
+
+async fn beat(app: &App, agent: &Agent, generation: Option<u64>) {
+    let mut hb = operations::hb(agent);
+    hb.road.networks[0].generation = generation;
+    app.tx(move |ctx| heartbeat::store(ctx, Device::load(ctx.db, &hb.device_id)?, hb))
+        .await
+        .unwrap();
+}
+
+async fn age(app: &App, seconds: i64) {
+    app.tx(move |ctx| {
+        ctx.db.execute("UPDATE records SET doc=json_set(doc,'$.started_at',?) WHERE bucket='system' AND id='rekey'", [now() - seconds])?;
+        Ok(())
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_vps_main_heartbeat_unlocks_cards_and_welcome_counts_toward_progress() {
+    let l = Lab::new().await;
+    let s = l.a.child("vps", Role::S);
+    let b = l.a.child("worker", Role::B);
+    let x = l.a.child("owner", Role::X);
+    let mut vps = l.connect(&s).await;
+    let mut worker = l.connect(&b).await;
+    let owner = l.connect(&x).await;
+    let original = l.device(x.id()).await;
+    prepare(&l.app, RoadAdmission::Credential).await;
+    rekey::advance(&l.app).await.unwrap();
+    until(
+        &mut vps,
+        |f| matches!(f, S::Assignments { assignments } if assignments[0].generation == 1),
+    )
+    .await;
+    beat(&l.app, &s, Some(0)).await;
+    let mut wrong = operations::hb(&s);
+    wrong.road.networks[0].id = "relay".into();
+    wrong.road.networks[0].generation = Some(1);
+    l.app
+        .tx(move |ctx| heartbeat::store(ctx, Device::load(ctx.db, &wrong.device_id)?, wrong))
+        .await
+        .unwrap();
+    age(&l.app, REKEY_DONE_AFTER_SECS + 1).await;
+    rekey::advance(&l.app).await.unwrap();
+    assert_eq!(
+        overview(&l.app).await.rekey.unwrap().state,
+        RekeyState::WaitingForVps
+    );
+    drop(owner);
+    let mut reconnect = l.hello(&x, true).await;
+    assert!(
+        matches!(recv(&mut reconnect).await, S::Welcome{assignments,..} if assignments == original.assignments())
+    );
+    drop(reconnect);
+    assert_eq!(l.device(b.id()).await.revision, 1);
+    assert_eq!(*l.road.1.issued.lock().unwrap(), [0, 0]);
+    age(&l.app, 0).await;
+    l.road.1.generation.store(1, Ordering::SeqCst);
+    beat(&l.app, &s, Some(1)).await;
+    rekey::advance(&l.app).await.unwrap();
+    until(
+        &mut worker,
+        |f| matches!(f, S::Assignments { assignments } if assignments[0].generation == 1),
+    )
+    .await;
+    assert_eq!(*l.road.1.issued.lock().unwrap(), [0, 0, 1, 1]);
+    let progress = overview(&l.app).await.rekey.unwrap();
+    assert_eq!(
+        (progress.state, progress.moved, progress.total),
+        (RekeyState::Moving, 1, 3)
+    );
+    beat(&l.app, &b, Some(1)).await;
+    let mut owner = l.hello(&x, true).await;
+    assert!(
+        matches!(recv(&mut owner).await, S::Welcome{assignments,..} if assignments[0].generation == 1)
+    );
+    assert_eq!(overview(&l.app).await.rekey.unwrap().moved, 2);
+    beat(&l.app, &x, Some(1)).await;
+    rekey::advance(&l.app).await.unwrap();
+    assert!(overview(&l.app).await.rekey.is_none());
+    let d = l.device(x.id()).await;
+    let join = lights::view(&d, 1).road_join.unwrap();
+    assert!(join.current && join.card_expires == Some(d.expires));
+    assert!(!lights::view(&d, 2).road_join.unwrap().current);
+}
+
+async fn restart(mut app: App, road: Arc<MockRoadAdmin>) -> App {
+    let dir = Arc::get_mut(&mut app).unwrap().test_dir.take().unwrap();
+    drop(app);
+    let config = Config::load(&dir.path().join("hive-server.toml")).unwrap();
+    let mut app = AppState::new(config, road).await.unwrap();
+    Arc::get_mut(&mut app).unwrap().test_dir = Some(dir);
+    app
+}
+
+#[tokio::test]
+async fn restart_resumes_prepared_and_sready_without_reissuing() {
+    let (app, a, _, _, admin) = Lab::offline_parts().await;
+    let vps = a.child("vps", Role::S);
+    let worker = a.child("worker", Role::B);
+    let (vps, worker) = app
+        .tx(move |ctx| {
+            for d in [&vps, &worker] {
+                Device::register(ctx, d.b.clone(), d.chain.clone())?.save(ctx)?;
+            }
+            Ok((vps, worker))
+        })
+        .await
+        .unwrap();
+    prepare(&app, RoadAdmission::Credential).await;
+    let app = restart(app, admin.clone()).await;
+    rekey::advance(&app).await.unwrap();
+    assert!(admin.0.lock().unwrap().is_empty());
+    admin.1.generation.store(1, Ordering::SeqCst);
+    beat(&app, &vps, Some(1)).await;
+    let app = restart(app, admin.clone()).await;
+    rekey::advance(&app).await.unwrap();
+    rekey::advance(&app).await.unwrap();
+    assert_eq!(*admin.1.issued.lock().unwrap(), [1]);
+    app.tx(move |ctx| {
+        assert!(Device::load(ctx.db, worker.id())?.assigned(1));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    age(&app, REKEY_DONE_AFTER_SECS).await;
+    rekey::advance(&app).await.unwrap();
+    assert!(overview(&app).await.rekey.is_none());
+}
+
+#[tokio::test]
+async fn racing_rekey_commits_immediate_retirement_not_the_new_card() {
+    let (app, a, _, _, road) = Lab::offline_parts().await;
+    let worker = a.child("worker", Role::B);
+    let id = worker.id().clone();
+    app.tx(move |ctx| Device::register(ctx, worker.b, worker.chain)?.save(ctx))
+        .await
+        .unwrap();
+    let resume = Arc::new(Notify::new());
+    *road.1.pause.lock().unwrap() = Some(resume.clone());
+    let other = app.clone();
+    let job = tokio::spawn(async move { other.renew(id).await });
+    timeout(Duration::from_secs(5), road.1.started.notified())
+        .await
+        .unwrap();
+    prepare(&app, RoadAdmission::Shared).await;
+    resume.notify_one();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!(road.0.lock().unwrap().len(), 1);
+    app.retire().await.unwrap();
+    assert!(road.0.lock().unwrap().is_empty());
+    rekey::advance(&app).await.unwrap();
+    assert_eq!(
+        overview(&app).await.rekey.unwrap().state,
+        RekeyState::Moving
+    );
+    assert_eq!(*road.1.issued.lock().unwrap(), [0]);
+}
+
+#[tokio::test]
+async fn shared_rotation_and_expiry_are_once_only_and_fallback_waits() {
+    let l = Lab::new().await;
+    let b = l.a.child("worker", Role::B);
+    let _worker = l.connect(&b).await;
+    let _admin = l.connect(&l.a).await;
+    prepare(&l.app, RoadAdmission::Shared).await;
+    rekey::advance(&l.app).await.unwrap();
+    assert!(l.device(b.id()).await.assigned(1));
+    beat(&l.app, &b, Some(1)).await;
+    beat(&l.app, &l.a, Some(1)).await;
+    rekey::advance(&l.app).await.unwrap();
+    l.app
+        .tx(move |ctx| {
+            assert!(rekey::settling(ctx.db, now())?);
+            let obs = fallback::observe(ctx, now())?;
+            assert!(obs.unreachable.is_empty() && !obs.holds_without_relay);
+            fallback::tick(ctx, Some((b.id(), FallbackMode::ForceOn)))?;
+            assert!(fallback::load(ctx.db)?.state.enabled);
+            fallback::tick(ctx, Some((b.id(), FallbackMode::ForceOff)))?;
+            assert!(!fallback::load(ctx.db)?.state.enabled);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    age(&l.app, REKEY_SETTLE_SECS).await;
+    l.app
+        .tx(|ctx| {
+            assert_eq!(fallback::observe(ctx, now())?.unreachable.len(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    age(&l.app, SHARED_REKEY_EVERY_SECS).await;
+    rekey::advance(&l.app).await.unwrap();
+    assert_eq!(
+        overview(&l.app).await.rekey.unwrap().reason,
+        RekeyReason::Scheduled
+    );
+    l.app
+        .tx(|ctx| {
+            let mut d = Device::load(ctx.db, &"worker".parse().unwrap())?;
+            d.badge.valid_until = now() - 1;
+            d.save(ctx)
+        })
+        .await
+        .unwrap();
+    rekey::advance(&l.app).await.unwrap();
+    rekey::advance(&l.app).await.unwrap();
+    let p = overview(&l.app).await.rekey.unwrap();
+    assert_eq!(
+        (p.reason, p.generation, p.total),
+        (RekeyReason::BadgeExpired, 3, 1)
+    );
+    assert!(l.device(&"worker".parse().unwrap()).await.assigned(2));
+}
 
 #[tokio::test]
 async fn admission_selects_auth_and_public_peers_for_both_vps_nodes_and_members() {

@@ -73,7 +73,7 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
             }
             d.save(ctx)?;
             ctx.event(hive_proto::ui::UiEvent::Device {
-                device: Box::new(crate::lights::view(&d)),
+                device: Box::new(crate::lights::view(&d, crate::road::generation(ctx.db)?)),
             });
             roster::changed(ctx)?;
             ctx.audit(

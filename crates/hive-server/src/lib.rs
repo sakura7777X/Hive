@@ -13,6 +13,7 @@ mod mailbox;
 #[path = "../tests/common/mod.rs"]
 mod mock;
 mod notify;
+mod rekey;
 mod revocation;
 mod road;
 mod rollout;
