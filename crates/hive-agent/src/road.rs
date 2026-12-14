@@ -8,11 +8,13 @@
 //! agent's peer port (D-19), so they cannot reach each other's RPC portals.
 
 use std::collections::HashMap;
+use std::fs;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hive_et::config::{NodeOptions, SecureKey};
+use hive_et::config::{NodeOptions, SecureKey, credential_file_name, instance_name_for};
 use hive_et::status::{PathHints, net_status};
 use hive_et::supervisor::{Supervisor, SupervisorConfig};
 use hive_proto::heartbeat::{NetStatus, RoadMode, RoadStatus};
@@ -46,6 +48,47 @@ impl Process {
             _ => Process::Own,
         }
     }
+
+    fn work_dir(self, paths: &Paths) -> PathBuf {
+        let work = paths.et_work();
+        match self {
+            Self::Own => work,
+            Self::Relay => work.join("relay"),
+            Self::Lines => work.join("lines"),
+        }
+    }
+
+    fn rpc_port(self, base: u16) -> u16 {
+        match self {
+            Self::Own => base,
+            Self::Relay => base.wrapping_add(1),
+            Self::Lines => base.wrapping_add(2),
+        }
+    }
+}
+
+/// Never descend into another supervisor's directory or follow a directory link.
+fn clean_credentials(dir: &Path, keep: &[String]) -> std::io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.is_dir() => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        _ => {}
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if (name == "credentials.json"
+            || name.starts_with("credentials-") && name.ends_with(".json"))
+            && !keep.iter().any(|file| file == name)
+            && entry.file_type()?.is_file()
+            && let Err(e) = fs::remove_file(entry.path())
+        {
+            tracing::warn!("could not remove stale road credentials: {e}");
+        }
+    }
+    Ok(())
 }
 
 pub struct Road {
@@ -159,12 +202,7 @@ impl Road {
 
     /// How one process is run: its directory, RPC port and node options.
     fn config_for(&self, p: Process, hostname: &str) -> SupervisorConfig {
-        let work = self.paths.et_work();
-        let (work_dir, rpc_port) = match p {
-            Process::Own => (work, self.cfg.rpc_port),
-            Process::Relay => (work.join("relay"), self.cfg.rpc_port.wrapping_add(1)),
-            Process::Lines => (work.join("lines"), self.cfg.rpc_port.wrapping_add(2)),
-        };
+        let work_dir = p.work_dir(&self.paths);
         let options = match p {
             Process::Relay => NodeOptions {
                 secure_key: Some(self.relay_key.clone()),
@@ -181,7 +219,7 @@ impl Road {
             core_bin: self.paths.easytier_core(),
             cli_bin: self.paths.easytier_cli(),
             work_dir,
-            rpc_port,
+            rpc_port: p.rpc_port(self.cfg.rpc_port),
             options,
         }
     }
@@ -245,9 +283,23 @@ impl Road {
             })
             .unwrap_or(true);
         let mut changed = false;
+        let mut cleanup = Vec::new();
         for p in Process::ALL {
             let nets = groups.remove(&p).unwrap_or_default();
+            if !nets.is_empty() || self.sup(p).is_some() {
+                let keep: Vec<_> = nets
+                    .iter()
+                    .filter(|a| a.issues_credentials())
+                    .map(|a| credential_file_name(&instance_name_for(&a.id), a.generation))
+                    .collect();
+                cleanup.push((p, keep));
+            }
             changed |= self.apply_process(p, hostname, nets, new_host).await?;
+        }
+        for (p, keep) in cleanup {
+            if let Err(e) = clean_credentials(&p.work_dir(&self.paths), &keep) {
+                tracing::warn!("could not check stale road credentials: {e}");
+            }
         }
         // Do not report the new generation while the old EasyTier can still answer RPC.
         if let Ok(mut a) = self.assignments.write() {
@@ -300,7 +352,7 @@ impl Road {
                 .sup(self.process_for(&a))
                 .ok_or_else(|| anyhow::anyhow!("road not started"))?;
             anyhow::ensure!(!sup.state().stopped_on_purpose, "road stopped on purpose");
-            let cli = sup.cli(&hive_et::config::instance_name_for(&a.id));
+            let cli = sup.cli(&instance_name_for(&a.id));
             loop {
                 if sup.state().running && cli.node_info().await.is_ok() {
                     break;
@@ -367,7 +419,7 @@ impl Road {
             let Some(sup) = self.sup(process) else {
                 continue;
             };
-            let cli = sup.cli(&hive_et::config::instance_name_for(&a.id));
+            let cli = sup.cli(&instance_name_for(&a.id));
             let my_ip = a
                 .ipv4
                 .split('/')
@@ -470,6 +522,38 @@ mod tests {
         assert_eq!(Process::of(&line, "b2-7f3a"), Process::Lines);
         assert_eq!(Process::of(&line, "c7-ab12"), Process::Own);
         assert_eq!(Process::of(&relay, "s1-0001"), Process::Relay);
+    }
+
+    #[tokio::test]
+    async fn only_accepted_generations_retire_old_credentials_in_their_own_directory() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let r = road(dir.path());
+        let work = r.paths.et_work();
+        fs::create_dir_all(work.join("lines")).unwrap();
+        let mut a = crate::lifecycle_tests::main_road(1);
+        a.secure_mode = true;
+        r.apply("a1", vec![a.clone()]).await.unwrap();
+        let legacy = work.join(credential_file_name("main", 0));
+        let old = work.join(credential_file_name("main", 1));
+        let current = work.join(credential_file_name("main", 2));
+        let unrelated = work.join("settings.json");
+        let other = work.join("lines/credentials-cline-test.json");
+        for file in [&legacy, &old, &current, &unrelated, &other] {
+            fs::write(file, b"{}").unwrap();
+        }
+        a.generation = 2;
+        let mut invalid = a.clone();
+        invalid.ipv4.clear();
+        assert!(r.apply("a1", vec![invalid]).await.is_err());
+        assert!(legacy.exists() && old.exists());
+        r.apply("a1", vec![a.clone()]).await.unwrap();
+        assert!(!legacy.exists() && !old.exists());
+        assert!(current.exists() && other.exists() && unrelated.exists());
+        a.generation = 3;
+        a.secure_mode = false;
+        r.apply("a1", vec![a]).await.unwrap();
+        assert!(!current.exists());
+        r.stop().await;
     }
 
     #[tokio::test]
