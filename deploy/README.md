@@ -85,7 +85,15 @@ sudo HIVE_RELEASE_BASE_URL=<发布地址> bash install.sh
 
    文件要让 `caddy` 用户读得到（`0644`），否则下载报 403。这里只放公开的发布文件，不放任何钥匙。
 3. 打标签 `git tag v0.2.0 && git push origin v0.2.0`：GitHub 自动编译各平台程序和桌面安装包，用更新钥匙签名 `manifest.json`，生成 `SHA256SUMS`，发到发布页。
-4. A 用 `hive` 推送更新（分批、先金丝雀）；设备只装验证得过签名的版本，装坏了 2 分钟内自动换回（D-10）。
+4. A 推送更新（分批、先金丝雀；清单可填本地 `manifest.json` 路径或 `https://` 网址）：
+
+   ```sh
+   hive update push https://<域名>/releases/v0.2.0/manifest.json --canary <金丝雀设备编号> --wait 30m
+   # 也可以直接推本地文件；省略 --canary 则推给全部设备：
+   hive update push ./manifest.json
+   ```
+
+   设备只装验证得过签名的版本，装坏了 2 分钟内自动换回（D-10）。
 
 ## 7. 安装脚本做什么、不做什么
 
