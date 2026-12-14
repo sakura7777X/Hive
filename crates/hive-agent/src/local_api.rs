@@ -332,6 +332,8 @@ fn cached_view(viewer: Option<&(DeviceId, Role)>, p: &hive_proto::ws::PeerEntry)
         manager: p.manager.clone(),
         badge_valid_until: None,
         viewer_capabilities: capabilities,
+        road_join: None,
+        open_ports: Default::default(),
     }
 }
 

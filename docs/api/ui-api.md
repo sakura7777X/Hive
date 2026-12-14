@@ -98,7 +98,7 @@ device relays are sealed end-to-end).
 | --- | --- | --- |
 | GET | `/local` | `LocalStatus` |
 | POST | `/local/enroll` | `LocalEnrollBody` → `LocalStatus` |
-| GET/PUT | `/local/settings` | `LocalSettings` |
+| GET/PUT | `/local/settings` | `LocalSettings` (`road_open`: extra road ports, D-24; only this device can set them; a change restarts its road for a few seconds) |
 | POST | `/local/update/apply` | → 202 |
 | POST | `/local/road/stop`, `/local/road/start` | → 204 (owner's own machine only) |
 

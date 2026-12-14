@@ -18,7 +18,7 @@ use crate::grant::{AccessRequest, GrantView};
 use crate::heartbeat::RoadStatus;
 use crate::ids::{DeviceId, Nonce, Role, UnixTime};
 use crate::keys::PublicKey;
-use crate::net::FallbackState;
+use crate::net::{FallbackState, OpenPorts, RoadOverview};
 use crate::signed::Signed;
 use crate::ws::Notification;
 
@@ -68,6 +68,9 @@ pub struct Summary {
     pub online: u32,
     pub total: u32,
     pub fallback: FallbackState,
+    /// Admission, generation and a rekey in progress (D-24).
+    #[serde(default)]
+    pub road: RoadOverview,
     pub pending_inbox: u32,
     pub alerts: Vec<Notification>,
     pub server_time: UnixTime,
@@ -209,7 +212,8 @@ pub struct SessionInfo {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum UiEvent {
-    Device { device: DeviceView },
+    // Boxed: a device view is several times larger than the other events.
+    Device { device: Box<DeviceView> },
     DeviceRemoved { device_id: DeviceId },
     Summary { summary: Summary },
     Notification { notification: Notification },
@@ -256,4 +260,8 @@ pub struct LocalSettings {
     /// Quiet hours for installing updates, local time, e.g. (3, 5).
     pub update_window: Option<(u8, u8)>,
     pub notify_file_arrived: bool,
+    /// Extra ports opened on the road besides the agent port (D-24). Only this device can
+    /// change them; changing them restarts the road on this device for a few seconds.
+    #[serde(default)]
+    pub road_open: OpenPorts,
 }

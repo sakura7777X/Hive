@@ -109,6 +109,7 @@ Opened with `hive_crypto::open_letter(.., Me::Server, ..)`. Allowed senders per 
 | `web.unban` | `WebUnbanParams` | A |
 | `rollout.start` | `RolloutStartParams` | A (manifest must verify with the update key) |
 | `relay.fallback` | `RelayFallbackParams` | A or X |
+| `road.rekey` | `RoadRekeyParams` (`{ "admission": "credential" \| "shared" }`, optional) | A or X (rate-limited, §5a) |
 | `held.release` | `HeldReleaseParams` | X |
 
 After reconnect, `request.sync` returns up to 16 `{ signed: Signed<AccessRequest>, chain: BadgeChain }`
@@ -165,6 +166,33 @@ Pure state machine (`fallback.rs`, unit-tested without EasyTier), fed every 10 s
 - `relay.fallback` letters can force ON/OFF/AUTO.
 - Applying = add/remove the S device's `relay` assignment, bump its revision, notify the
   owner ("备用中继已启用：… / 已关闭").
+
+## 5a. Admission and rekeying (D-24, design `docs/spec/d24-road-admission.md`)
+
+- One switch for the main network, `RoadAdmission`: `credential` (default; secure mode, A and
+  S hold the secret, other devices a pass card) or `shared` (plain mode, every main-network
+  device holds the secret). Private lines always use a shared line secret. The VPS's nodes
+  follow the main network's admission.
+- **Direct rekey**: a new network name and secret (and, with `road.rekey { admission }`, a new
+  admission) are decided in one transaction together with a new **generation**; the S device
+  gets its new assignments first; with credential admission no pass card is issued until
+  S reports running the new generation; then every other valid main-network device gets
+  its new assignment (online now, offline ones in `Welcome`). Every `NetworkAssignment`
+  carries its `generation`; agents report the generation they run in
+  `NetStatus.generation`, and the desk counts progress from that.
+- Triggers: `road.rekey`; revoking a device that holds the current secret (credential: A, S;
+  shared: every main-network device); shared admission every `SHARED_REKEY_EVERY_SECS`
+  (30 days) and when a main-network badge expires. Triggers during a rekey that has not
+  reached the S device merge into it. `road.rekey` letters beyond `REKEY_PER_HOUR` wait
+  for the owner (`held.release`).
+- For `REKEY_SETTLE_SECS` after a rekey the fallback controller neither switches on nor
+  probes off.
+- Each generation's management nodes start with a new, empty credential file: a pass card is
+  not bound to the network name (lab X4), so this is what voids the old cards.
+- `Summary.road` (`RoadOverview`) shows admission, generation and a rekey in progress;
+  `DeviceView.road_join` how a device joins and whether it runs the current generation;
+  `DeviceView.open_ports` the extra road ports it opened itself (from its heartbeat,
+  `RoadStatus.open_ports`).
 
 ## 6. Notifications
 

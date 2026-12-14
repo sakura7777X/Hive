@@ -198,6 +198,7 @@ impl Device {
             secure_mode: true,
             relay_network_whitelist: vps.then(Vec::new),
             phase: AssignmentPhase::Active,
+            generation: 0,
             revision: self.revision,
         };
         let mut relay = None;
@@ -230,6 +231,7 @@ impl Device {
                 secure_mode: true,
                 relay_network_whitelist: Some(carries),
                 phase: AssignmentPhase::Active,
+                generation: 0,
                 revision: self.revision,
             });
         }

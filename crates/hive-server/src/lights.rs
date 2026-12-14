@@ -103,6 +103,8 @@ pub fn view(d: &Device) -> DeviceView {
         manager: b.manager.clone(),
         badge_valid_until: Some(b.valid_until),
         viewer_capabilities: vec![],
+        road_join: None,
+        open_ports: h.map(|h| h.road.open_ports.clone()).unwrap_or_default(),
     }
 }
 pub fn for_viewer(db: &Connection, d: &Device, viewer: &Viewer) -> Result<DeviceView> {

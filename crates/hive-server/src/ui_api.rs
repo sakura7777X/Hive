@@ -197,6 +197,7 @@ pub fn overview(ctx: &Ctx, viewer: &Viewer) -> Result<Summary> {
         online: online as u32,
         total: active.count() as u32,
         fallback: fallback::load(ctx.db)?.state,
+        road: Default::default(),
         pending_inbox: pending as u32,
         alerts: db::query(
             ctx.db,

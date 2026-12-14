@@ -82,6 +82,23 @@ pub const FALLBACK_RESTART_GRACE_SECS: i64 = 3 * 60;
 /// Default TCP port of the standby relay on the VPS.
 pub const RELAY_PORT: u16 = 11020;
 
+/// Rekeying the road (decision D-24). `road.rekey` letters beyond this per hour wait for the
+/// owner (rekeys caused by revocations do not count).
+pub const REKEY_PER_HOUR: u32 = 3;
+/// With shared admission the network secret is rekeyed this often.
+pub const SHARED_REKEY_EVERY_SECS: i64 = 30 * 86_400;
+/// After a rekey the standby relay controller neither switches on nor probes off for this
+/// long: devices are still moving and their reports describe the old network.
+pub const REKEY_SETTLE_SECS: i64 = 120;
+/// A rekey counts as finished when every valid device moved, or after this long.
+pub const REKEY_DONE_AFTER_SECS: i64 = 7 * 86_400;
+/// On start an agent first tries the desk this long for a fresh road config before it
+/// starts the road from its saved one (D-24: a device that missed a rekey must not join
+/// the old network, where a revoked device may wait).
+pub const BOOT_DESK_FIRST_SECS: u64 = 10;
+/// At most this many extra road ports per device (tcp + udp).
+pub const ROAD_OPEN_PORTS_MAX: usize = 16;
+
 /// Web entry (plan §15).
 pub const WEB_FIRST_LOGIN_MAX_FAILS: u32 = 3;
 pub const WEB_LOGIN_MAX_FAILS: u32 = 5;

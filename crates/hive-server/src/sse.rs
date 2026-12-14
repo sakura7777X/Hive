@@ -50,7 +50,7 @@ pub fn feed(app: App, reader: Reader) -> BoxStream<'static, UiEvent> {
                             Some(UiEvent::Device { device }) => {
                                 let d = Device::load(ctx.db, &device.device_id)?;
                                 UiEvent::Device {
-                                    device: lights::for_viewer(ctx.db, &d, &v)?,
+                                    device: Box::new(lights::for_viewer(ctx.db, &d, &v)?),
                                 }
                             }
                             Some(UiEvent::Inbox { ref item })

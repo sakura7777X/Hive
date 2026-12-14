@@ -98,6 +98,12 @@ pub struct DeviceView {
     /// What **the viewer** may do on this device. UIs show exactly these features and
     /// nothing else (没有的功能直接不出现).
     pub viewer_capabilities: Vec<Capability>,
+    /// How it joins the road (D-24); `None` before its first assignment.
+    #[serde(default)]
+    pub road_join: Option<crate::net::RoadJoin>,
+    /// Extra ports it opened on the road (its own local settings, D-24).
+    #[serde(default)]
+    pub open_ports: crate::net::OpenPorts,
 }
 
 /// A point of the 24 h / 30 d history (plan §12.4).

@@ -196,6 +196,7 @@ mod tests {
             relay_network_whitelist: None,
             revision,
             phase: AssignmentPhase::Active,
+            generation: 0,
         }
     }
 

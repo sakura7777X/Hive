@@ -170,6 +170,7 @@ pub async fn add(agent: &Arc<Agent>, name: &str) -> anyhow::Result<String> {
         relay_network_whitelist: None,
         revision: 1,
         phase: AssignmentPhase::Active,
+        generation: 0,
     };
     let invite_id = hive_crypto::new_nonce();
     agent.store.with(|c| {

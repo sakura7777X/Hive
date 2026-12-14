@@ -68,7 +68,7 @@ pub fn store(ctx: &mut Ctx, mut d: Device, h: Heartbeat) -> Result<()> {
     d.hb = Some(h);
     d.save(ctx)?;
     ctx.event(UiEvent::Device {
-        device: lights::view(&d),
+        device: Box::new(lights::view(&d)),
     });
     Ok(())
 }
@@ -78,7 +78,7 @@ pub fn alerts(ctx: &mut Ctx) -> Result<()> {
             d.red_alert = true;
             d.save(ctx)?;
             ctx.event(UiEvent::Device {
-                device: lights::view(&d),
+                device: Box::new(lights::view(&d)),
             });
             ctx.notify(
                 "device_red",

@@ -342,6 +342,7 @@ impl Road {
                     peers: vec![],
                     nodes: vec![],
                     relays: vec![],
+                    generation: Some(a.generation),
                 });
                 continue;
             }
@@ -351,7 +352,7 @@ impl Road {
                 version = cli.node_info().await.ok().map(|n| n.version);
             }
             let running = peers.is_ok();
-            nets.push(net_status(
+            let mut st = net_status(
                 &a.id,
                 running,
                 my_ip,
@@ -359,12 +360,15 @@ impl Road {
                 &routes.unwrap_or_default(),
                 &connectors.unwrap_or_default(),
                 &hints,
-            ));
+            );
+            st.generation = Some(a.generation);
+            nets.push(st);
         }
         RoadStatus {
             mode,
             et_version: version,
             networks: nets,
+            open_ports: Default::default(),
         }
     }
 }
@@ -404,6 +408,7 @@ mod tests {
             relay_network_whitelist: None,
             revision,
             phase: AssignmentPhase::Active,
+            generation: 0,
         }
     }
 

@@ -151,6 +151,7 @@ impl Agent {
                 public_shelf_open: true,
                 update_window: Some((3, 5)),
                 notify_file_arrived: true,
+                road_open: Default::default(),
             });
         let local_token = load_or_create_token(&paths)?;
         let (ui_events, _) = broadcast::channel(256);
@@ -262,6 +263,7 @@ impl Agent {
                 public_shelf_open: true,
                 update_window: None,
                 notify_file_arrived: true,
+                road_open: Default::default(),
             })
     }
 
