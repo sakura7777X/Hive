@@ -34,6 +34,7 @@ pub struct AppState {
     pub rates: Mutex<HashMap<String, (i64, u32)>>,
     pub pins: Arc<tokio::sync::Semaphore>,
     pub cleanup: tokio::sync::Notify,
+    pub rekey: tokio::sync::Notify,
     /// When this process started (unix seconds). Devices are still reconnecting for a while
     /// after a restart; the standby relay switch waits for them before switching off.
     pub started_at: i64,
@@ -71,6 +72,7 @@ impl AppState {
             rates: Mutex::default(),
             pins: Arc::new(tokio::sync::Semaphore::new(2)),
             cleanup: tokio::sync::Notify::new(),
+            rekey: tokio::sync::Notify::new(),
             started_at: crate::now(),
             #[cfg(test)]
             test_dir: None,

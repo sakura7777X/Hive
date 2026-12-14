@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Arc, Mutex, RwLock};
 
 use hive_crypto::{ReplayCache, RevocationSet};
+use hive_proto::audit::AuditKind;
 use hive_proto::badge::BadgeBody;
 use hive_proto::heartbeat::{Busy, Heartbeat, Metrics};
 use hive_proto::ids::{DeviceId, Platform};
+use hive_proto::net::OpenPorts;
 use hive_proto::ui::{LocalSettings, UiEvent};
 use hive_proto::ws::Notification;
 use tokio::sync::broadcast;
@@ -144,7 +146,7 @@ impl Agent {
         if let Ok(t) = std::fs::read_to_string(paths.directory()) {
             directory.load_json(&t);
         }
-        let settings = store
+        let mut settings = store
             .kv_get("settings")?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(LocalSettings {
@@ -153,10 +155,16 @@ impl Agent {
                 notify_file_arrived: true,
                 road_open: Default::default(),
             });
+        // Local/RPC ports can move between boots. Fail closed if they now overlap.
+        settings.road_open = crate::road::normalize_ports(&cfg, &settings.road_open)
+            .unwrap_or_else(|_| {
+                tracing::warn!("invalid saved road ports; disabling extra ports");
+                OpenPorts::default()
+            });
         let local_token = load_or_create_token(&paths)?;
         let (ui_events, _) = broadcast::channel(256);
         let agent = Arc::new(Agent {
-            road: Road::new(paths.clone(), cfg.clone()),
+            road: Road::new(paths.clone(), cfg.clone(), settings.road_open.clone()),
             audit: Audit::new(store.clone()),
             shelves: Shelves::new(paths.clone(), store.clone()),
             grants: Grants::new(store.clone()),
@@ -267,12 +275,37 @@ impl Agent {
             })
     }
 
-    pub fn set_settings(&self, s: LocalSettings) -> anyhow::Result<()> {
-        self.store.kv_set("settings", &serde_json::to_string(&s)?)?;
+    pub(crate) fn save_settings(&self, s: &LocalSettings) -> anyhow::Result<()> {
+        self.store.kv_set("settings", &serde_json::to_string(s)?)?;
         if let Ok(mut g) = self.settings.write() {
-            *g = s;
+            g.clone_from(s);
         }
         Ok(())
+    }
+
+    pub(crate) fn audit_road_ports(&self, ports: &OpenPorts) {
+        let device = self.identity().map(|id| id.device_id);
+        let mut summary = String::from("road ports:");
+        for (protocol, list) in [("tcp", &ports.tcp), ("udp", &ports.udp)] {
+            if !list.is_empty() {
+                let numbers = list
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                summary.push_str(&format!(" {protocol} {numbers}"));
+            }
+        }
+        if ports.is_empty() {
+            summary.push_str(" none");
+        }
+        self.audit.record(
+            AuditKind::RoadPorts,
+            device.as_ref(),
+            device.as_ref(),
+            summary,
+            serde_json::json!(ports),
+        );
     }
 
     pub fn policy_settings(&self) -> hive_proto::policy::TargetSettings {

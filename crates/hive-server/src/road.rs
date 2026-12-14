@@ -1,6 +1,7 @@
 use crate::{
     config::Road,
-    now,
+    db::get,
+    now, rekey,
     roster::Device,
     state::{App, AppState, Ctx},
 };
@@ -11,10 +12,19 @@ use hive_proto::{
     DeviceId, Role,
     badge::{BadgeBody, HolderKind},
     limits::{CREDENTIAL_RENEW_BEFORE_SECS, CREDENTIAL_TTL_SECS},
+    net::RoadAdmission,
 };
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use std::sync::Arc;
 use uuid::Uuid;
+
+pub fn admission(db: &Connection) -> Result<RoadAdmission> {
+    Ok(get(db, "system", "admission")?.unwrap_or_default())
+}
+
+pub fn generation(db: &Connection) -> Result<u64> {
+    Ok(get(db, "system", "generation")?.unwrap_or_default())
+}
 
 pub trait RoadAdmin: Send + Sync {
     fn issue(&self, id: String, ttl: u64, allow_relay: bool) -> BoxFuture<'_, Result<String>>;
@@ -71,7 +81,7 @@ impl AppState {
     ) -> Result<T> {
         let check = Arc::new(check);
         let first = check.clone();
-        let (badge, reserved) = self
+        let (badge, reserved, started) = self
             .tx(move |ctx| {
                 let b = first(ctx)?;
                 let member =
@@ -80,8 +90,18 @@ impl AppState {
                 if let Some(d) = &old {
                     d.matches(&b)?;
                 }
+                let mode = admission(ctx.db)?;
+                if mode == RoadAdmission::Shared && (member || b.role == Role::A) {
+                    rekey::start_delivery(ctx)?;
+                }
                 let mut reserved = None;
-                if member && old.is_none_or(|d| d.expires < now() + CREDENTIAL_RENEW_BEFORE_SECS) {
+                if member
+                    && mode == RoadAdmission::Credential
+                    && !rekey::waiting(ctx.db)?
+                    && old.is_none_or(|d| {
+                        d.credential.is_none() || d.expires < now() + CREDENTIAL_RENEW_BEFORE_SECS
+                    })
+                {
                     let id = Uuid::new_v4().to_string();
                     ctx.db.execute(
                         "INSERT INTO retire VALUES(?,?,?,NULL)",
@@ -89,7 +109,7 @@ impl AppState {
                     )?;
                     reserved = Some(id);
                 }
-                Ok((b, reserved))
+                Ok((b, reserved, generation(ctx.db)?))
             })
             .await?;
         let card = if let Some(id) = reserved {
@@ -106,10 +126,19 @@ impl AppState {
             None
         };
         self.tx(move |ctx| {
+            if generation(ctx.db)? != started {
+                if let Some(card) = card {
+                    ctx.db
+                        .execute("UPDATE retire SET deadline=0 WHERE credential=?", [card.id])?;
+                    ctx.after(|s| s.cleanup.notify_one());
+                }
+                // Commit the accelerated retirement even though the caller must retry.
+                return Ok(Err(anyhow::anyhow!("road changed; retry")));
+            }
             ensure!(check(ctx)? == badge);
-            finish(ctx, badge, card)
+            Ok(Ok(finish(ctx, badge, card)?))
         })
-        .await
+        .await?
     }
     pub async fn retire(self: &App) -> Result<()> {
         let ids = self
@@ -141,13 +170,17 @@ impl AppState {
         self.provision(
             move |ctx| {
                 let d = Device::load(ctx.db, &id)?;
-                ensure!(!d.revoked);
+                ensure!(d.valid_main());
                 Ok(ctx.app.verify(&d.chain)?.leaf)
             },
             |ctx, b, card| {
                 let mut d = Device::load(ctx.db, &b.device_id)?;
+                let new_address = d.assignment.is_none();
                 d.assign(ctx, card)?;
                 d.save(ctx)?;
+                if new_address && d.assignment.is_some() {
+                    crate::roster::changed(ctx)?;
+                }
                 Ok(())
             },
         )

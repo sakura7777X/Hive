@@ -4,6 +4,7 @@
 //! `ExecResult`. Dangerous commands are not blocked here (a blocklist is easy to bypass);
 //! protection comes from the policy table, grants and the audit log.
 
+use std::ffi::OsString;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -239,6 +240,39 @@ async fn supervise(
     (None, timed_out, cancelled)
 }
 
+/// Redact before truncating. A shell can also put an entire command in one argument.
+fn masked_command(args: &[OsString]) -> Option<String> {
+    if args.is_empty() {
+        return None;
+    }
+    let mut hide_next = false;
+    let mut parts = Vec::new();
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        let hide = hide_next;
+        hide_next = matches!(
+            arg.as_ref(),
+            "--network-name" | "--network-secret" | "--credential"
+        );
+        if hide || arg.contains("HIVEC1-") {
+            parts.push("<redacted>".to_owned());
+        } else if hide_next {
+            parts.push(arg.into_owned());
+        } else if let Some((before, _)) = arg.split_once("--network-name") {
+            parts.push(format!("{before}--network-name=<redacted>"));
+        } else {
+            parts.push(arg.into_owned());
+        }
+    }
+    Some(
+        hive_et::scrub(&parts.join(" "))
+            .trim_end()
+            .chars()
+            .take(300)
+            .collect(),
+    )
+}
+
 /// Top processes by CPU (the read-only task manager, plan §12.2).
 pub fn process_list(limit: usize) -> Vec<ProcessInfo> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind, Users};
@@ -266,18 +300,7 @@ pub fn process_list(limit: usize) -> Vec<ProcessInfo> {
                 .user_id()
                 .and_then(|u| users.as_ref().and_then(|us| us.get_user_by_id(u)))
                 .map(|u| u.name().to_string()),
-            cmd: {
-                let c: Vec<String> = p
-                    .cmd()
-                    .iter()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .collect();
-                if c.is_empty() {
-                    None
-                } else {
-                    Some(c.join(" ").chars().take(300).collect())
-                }
-            },
+            cmd: masked_command(p.cmd()),
         })
         .collect();
     list.sort_by(|a, b| {
@@ -293,6 +316,29 @@ pub fn process_list(limit: usize) -> Vec<ProcessInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_commands_never_show_network_names_or_line_invites() {
+        let cmd = masked_command(
+            &[
+                "core",
+                "--network-name",
+                "first",
+                "--network-name=second",
+                "shell --network-name third",
+                "list:hv-Fourth, hv-Fifth_2",
+                "HIVEC1-sixth",
+                "--ok",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap();
+        assert!(cmd.contains("core") && cmd.contains("--ok"));
+        for value in ["first", "second", "third", "Fourth", "Fifth", "sixth"] {
+            assert!(!cmd.contains(value));
+        }
+        assert!(masked_command(&[]).is_none());
+    }
 
     fn script(s: &str) -> ExecParams {
         ExecParams {

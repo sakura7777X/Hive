@@ -102,5 +102,17 @@ device relays are sealed end-to-end).
 | POST | `/local/update/apply` | → 202 |
 | POST | `/local/road/stop`, `/local/road/start` | → 204 (owner's own machine only) |
 
+`PUT /local/settings` replaces the full settings object. Read it first and preserve unrelated
+fields. `road_open` is `{"tcp":[3389,8080],"udp":[3389]}`; empty lists (or an omitted
+`road_open`) clear all extras. The local agent sorts and deduplicates each list before
+returning it. At most 16 TCP/UDP entries combined, 1–65535; the local API and EasyTier RPC
+ports (`rpc_port` through `rpc_port + 2`) are reserved (422). The peer port stays open.
+
+Only the local bearer-token API can change these lists. A change is audited as `road_ports`
+and restarts only this device's main network; a deliberately stopped road stays stopped.
+Private lines and the standby relay ignore the lists. Every heartbeat reports the setting in
+`road.open_ports`. Any main-network device can reach the allowed services, including services
+bound to `127.0.0.1` in no-TUN mode.
+
 `LocalStatus.update` only advertises a newer compatible release. Stable builds exclude
 prereleases; changes to SemVer build metadata alone are not upgrades. Apply is single-flight.

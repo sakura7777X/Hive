@@ -1,13 +1,41 @@
 use super::RoadAdmin;
 use anyhow::Result;
 use futures::future::BoxFuture;
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use tokio::sync::Notify;
 
 #[derive(Default)]
-pub struct MockRoadAdmin(pub std::sync::Mutex<std::collections::HashMap<String, (u64, bool)>>);
+pub struct MockRoadAdmin(pub Mutex<HashMap<String, (u64, bool)>>, pub MockIssuer);
+
+#[derive(Default)]
+pub struct MockIssuer {
+    pub generation: AtomicU64,
+    pub issued: Mutex<Vec<u64>>,
+    pub pause: Mutex<Option<std::sync::Arc<Notify>>>,
+    pub started: Notify,
+}
 impl RoadAdmin for MockRoadAdmin {
     fn issue(&self, id: String, ttl: u64, relay: bool) -> BoxFuture<'_, Result<String>> {
         self.0.lock().unwrap().insert(id, (ttl, relay));
-        Box::pin(async { Ok(hive_crypto::rand::random_secret_b64()) })
+        self.1
+            .issued
+            .lock()
+            .unwrap()
+            .push(self.1.generation.load(Ordering::SeqCst));
+        let pause = self.1.pause.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(pause) = pause {
+                self.1.started.notify_one();
+                pause.notified().await;
+            }
+            Ok(hive_crypto::rand::random_secret_b64())
+        })
     }
     fn revoke(&self, id: String) -> BoxFuture<'_, Result<()>> {
         self.0.lock().unwrap().remove(&id);

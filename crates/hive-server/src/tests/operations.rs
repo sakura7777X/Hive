@@ -163,7 +163,7 @@ async fn desktop_get_routes_and_live_capabilities() {
     assert_eq!(l.app.events.receiver_count(), 0);
 }
 
-fn hb(agent: &Agent) -> Heartbeat {
+pub(super) fn hb(agent: &Agent) -> Heartbeat {
     Heartbeat {
         v: 1,
         device_id: agent.id().clone(),
@@ -345,7 +345,7 @@ async fn broken_or_unconfirmed_canary_blocks_promotion() {
                 _ => Light::Green,
             };
             crate::heartbeat::store(ctx, Device::load(ctx.db, b.id())?, h)?;
-            assert_eq!(lights::view(&Device::load(ctx.db, b.id())?).light, light);
+            assert_eq!(lights::view(&Device::load(ctx.db, b.id())?, 0).light, light);
             rollout::tick(ctx, None)?;
             assert_eq!(Device::load(ctx.db, a.id())?.update.is_some(), case == 5);
         }
