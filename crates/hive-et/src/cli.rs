@@ -282,10 +282,19 @@ impl EtCli {
         })
     }
 
+    /// `easytier-cli` exits 0 even when the revocation is refused (`{"success": false}`,
+    /// e.g. on a node that does not hold the credential), so the answer is read, not the
+    /// exit code (lab: docs/findings/shared-secret-netns.md X7).
     pub async fn credential_revoke(&self, credential_id: &str) -> Result<(), EtError> {
-        self.run(&["credential", "revoke", credential_id])
-            .await
-            .map(|_| ())
+        let text = self.run(&["credential", "revoke", credential_id]).await?;
+        if revoke_succeeded(&text) {
+            Ok(())
+        } else {
+            Err(EtError::CliFailed {
+                cmd: "credential revoke".into(),
+                stderr: "refused (success = false)".into(),
+            })
+        }
     }
 
     /// Active credentials on this management node (empty on non-admin nodes).
@@ -415,6 +424,15 @@ pub(crate) fn parse_connectors(v: &Value) -> Option<Vec<ConnectorRow>> {
     )
 }
 
+/// `{"success": false}` is a refusal; anything else that exited 0 counts as done (no
+/// recorded success output other than the JSON object).
+pub(crate) fn revoke_succeeded(text: &str) -> bool {
+    match serde_json::from_str::<Value>(text.trim()) {
+        Ok(v) => v.get("success").and_then(Value::as_bool) != Some(false),
+        Err(_) => true,
+    }
+}
+
 pub(crate) fn parse_credential_list(text: &str) -> Option<Vec<CredentialRow>> {
     let t = text.trim();
     if t.is_empty() || t.starts_with("No active credentials") {
@@ -432,6 +450,13 @@ pub(crate) fn parse_credential_list(text: &str) -> Option<Vec<CredentialRow>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_refused_revocation_is_an_error() {
+        assert!(!revoke_succeeded("{\"success\": false}\n"));
+        assert!(revoke_succeeded("{\"success\": true}"));
+        assert!(revoke_succeeded(""));
+    }
 
     #[test]
     fn parses_recorded_shapes() {

@@ -579,8 +579,16 @@ async fn renew_road(
         Renewal::Confirm => {
             let new_id = pending?;
             if !old_id.is_empty() && cli.credential_revoke(&old_id).await.is_err() {
-                tracing::warn!("revoking the old private-line credential failed; will retry");
-                return None;
+                // A refusal can also mean it is already gone (an earlier attempt revoked
+                // it but did not get to record that): only the list can tell.
+                let gone = cli
+                    .credential_list()
+                    .await
+                    .is_ok_and(|l| l.iter().all(|r| r.credential_id != old_id));
+                if !gone {
+                    tracing::warn!("revoking the old private-line credential failed; will retry");
+                    return None;
+                }
             }
             let new_expiry = cli
                 .credential_list()
