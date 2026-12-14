@@ -160,10 +160,7 @@ async fn main_invite(agent: &Arc<Agent>, code: InviteCode) -> anyhow::Result<Enr
         since: now,
     });
     // An answer about an earlier code may have installed a badge while this one was sent.
-    anyhow::ensure!(
-        agent.update_identity(|cur| (!cur.is_some_and(Identity::is_ready)).then_some(id)),
-        "this device already has a badge; uninstall/reset it first"
-    );
+    install_unless_joined(agent, id)?;
     poll_pending(agent, Some(Duration::from_secs(20))).await
 }
 
@@ -215,11 +212,29 @@ pub async fn poll_pending(
             Err(_) => tracing::info!("desk unreachable while waiting for the badge"),
         }
         if limit.is_some_and(|l| started.elapsed() >= l) {
-            return Ok(EnrollOutcome::Pending);
+            // An answer another poll saved meanwhile counts; otherwise it is still waiting.
+            let id = agent
+                .identity()
+                .ok_or_else(|| anyhow::anyhow!("not set up"))?;
+            return if waiting_for(&id, &invite_id) {
+                Ok(EnrollOutcome::Pending)
+            } else {
+                settled(&id)
+            };
         }
         tokio::time::sleep(Duration::from_secs(wait)).await;
         wait = (wait * 2).min(60);
     }
+}
+
+/// Install a new request (a code, an appointment), saved, unless the device joined while it
+/// was being prepared (an answer about an earlier code installed a badge).
+fn install_unless_joined(agent: &Agent, id: Identity) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        agent.update_identity(|cur| (!cur.is_some_and(Identity::is_ready)).then_some(id))?,
+        "this device already has a badge; uninstall/reset it first"
+    );
+    Ok(())
 }
 
 fn waiting_for(id: &Identity, invite_id: &Nonce) -> bool {
@@ -260,7 +275,7 @@ fn end_enrollment(
             at: crate::now(),
         });
         Some(next)
-    });
+    })?;
     let id = agent
         .identity()
         .ok_or_else(|| anyhow::anyhow!("not set up"))?;
@@ -290,7 +305,7 @@ async fn finish_main(
                 None
             }
         }
-    });
+    })?;
     if let Some(e) = refused {
         return Err(e);
     }
@@ -339,7 +354,7 @@ pub fn appoint_request(agent: &Arc<Agent>, name: &str) -> anyhow::Result<String>
         since: crate::now(),
     });
     id.enroll_failed = None;
-    agent.set_identity(id);
+    install_unless_joined(agent, id)?;
     Ok(encode_code(APPOINT_REQUEST_PREFIX, &req))
 }
 
@@ -406,7 +421,7 @@ async fn line_invite(agent: &Arc<Agent>, code: CInviteCode) -> anyhow::Result<En
         since: now,
     });
     let device = id.device_id.clone();
-    agent.set_identity(id);
+    install_unless_joined(agent, id)?;
     pin_manager(agent);
     agent
         .road

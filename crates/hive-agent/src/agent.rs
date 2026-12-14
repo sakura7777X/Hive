@@ -235,27 +235,34 @@ impl Agent {
     }
 
     /// Change the identity from its current value (`None` on a machine never set up): `f`
-    /// returns the new one, or `None` to leave it as it is. Checked and installed under the
-    /// same lock as `set_identity`, so a change made meanwhile is never overwritten.
+    /// returns the new one, or `None` to leave it as it is. Checked, saved and installed
+    /// under the same lock as `set_identity`, so a change made meanwhile is never
+    /// overwritten; unlike `set_identity`, nothing changes unless it was saved.
     /// Returns whether `f` changed it.
-    pub fn update_identity(&self, f: impl FnOnce(Option<&Identity>) -> Option<Identity>) -> bool {
+    pub fn update_identity(
+        &self,
+        f: impl FnOnce(Option<&Identity>) -> Option<Identity>,
+    ) -> anyhow::Result<bool> {
         let _writing = self
             .identity_writes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match f(self.identity().as_ref()) {
-            Some(next) => {
-                self.install_identity(next);
-                true
-            }
-            None => false,
-        }
+        let Some(next) = f(self.identity().as_ref()) else {
+            return Ok(false);
+        };
+        next.save(&self.paths)?;
+        self.activate_identity(next);
+        Ok(true)
     }
 
     fn install_identity(&self, id: Identity) {
         if let Err(e) = id.save(&self.paths) {
             tracing::error!("saving identity failed: {e}");
         }
+        self.activate_identity(id);
+    }
+
+    fn activate_identity(&self, id: Identity) {
         if let Some(role) = id.role() {
             self.shelves.ensure_layout(role);
         }

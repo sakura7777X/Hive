@@ -593,3 +593,56 @@ async fn asking_for_an_appointment_forgets_an_old_refusal() {
     assert_eq!(status.enroll_failed, None);
     assert!(status.pending_since.is_some());
 }
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_saved_changes_nothing() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let agent = empty(dir.path());
+    let server = fake_desk(
+        serde_json::json!({"state": "rejected", "reason": "Rejected"}),
+        || {},
+    )
+    .await;
+    waiting(&agent, &server);
+    // The identity file cannot be replaced (its temporary file's name is taken by a folder).
+    let blocker = agent.paths.identity().with_extension("tmp-write");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(
+        enroll::poll_pending(&agent, Some(Duration::from_secs(5)))
+            .await
+            .is_err()
+    );
+    // Not reported as ended while the disk still says "waiting".
+    let id = agent.identity().unwrap();
+    assert!(matches!(id.pending, Some(Pending::Main { .. })));
+    assert_eq!(id.enroll_failed, None);
+    std::fs::remove_dir(&blocker).unwrap();
+}
+
+#[tokio::test]
+async fn a_wait_that_times_out_reports_an_answer_saved_meanwhile() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let agent = empty(dir.path());
+    // The desk still says "pending" to this poll, but the daemon's poll has just saved a
+    // refusal (simulated here while the request is being answered).
+    let joiner = Arc::downgrade(&agent);
+    let server = fake_desk(serde_json::json!({"state": "pending"}), move || {
+        if let Some(agent) = joiner.upgrade() {
+            agent
+                .update_identity(|cur| {
+                    let mut next = cur?.clone();
+                    next.pending = None;
+                    next.enroll_failed = Some(hive_proto::ui::EnrollFailed {
+                        reason: EnrollFailReason::Rejected,
+                        at: now(),
+                    });
+                    Some(next)
+                })
+                .unwrap();
+        }
+    })
+    .await;
+    waiting(&agent, &server);
+    let late = enroll::poll_pending(&agent, Some(Duration::ZERO)).await;
+    assert!(late.unwrap_err().to_string().contains("rejected"));
+}

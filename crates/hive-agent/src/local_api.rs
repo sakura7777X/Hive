@@ -703,9 +703,22 @@ async fn local_enroll(
     State(agent): State<AppState>,
     Json(b): Json<LocalEnrollBody>,
 ) -> ApiResult<Json<LocalStatus>> {
-    crate::enroll::enroll(&agent, &b.code).await?;
-    let a2 = agent.clone();
-    tokio::spawn(async move { crate::enroll::resume(a2).await });
+    // Runs to the end even if the caller goes away, and whatever request is then waiting
+    // keeps being asked about in the background, however this attempt ended.
+    let a = agent.clone();
+    let outcome = tokio::spawn(async move {
+        let outcome = crate::enroll::enroll(&a, &b.code).await;
+        tokio::spawn(crate::enroll::resume(a));
+        outcome
+    })
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "enrollment stopped".into(),
+        )
+    })?;
+    outcome?;
     Ok(local_status(State(agent)).await)
 }
 
