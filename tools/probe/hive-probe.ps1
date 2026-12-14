@@ -185,9 +185,50 @@ if (Test-Path -LiteralPath $mark) {
     }
 }
 
-# 代理与网络（后续提交完善）
+# 代理（环境变量 + WinINET + WinHTTP，用户名密码打码）
+function Mask-ProxyValue {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return '' }
+    $parts = $Value -split ';' | ForEach-Object {
+        $p = $_.Trim()
+        $p = $p -replace '(^|://|=)[^/;=\s]+@', '${1}***@'
+        $p = $p -replace '\?.*$', '?***'
+        $p
+    }
+    return ($parts -join ';')
+}
+
+$proxies = @()
+try {
+    Get-ChildItem Env: | Where-Object { $_.Name -match '^(https?|all)_proxy$' -and $_.Value } | Sort-Object Name | ForEach-Object {
+        $proxies += ("{0}={1}" -f $_.Name, (Mask-ProxyValue $_.Value))
+    }
+} catch {}
+try {
+    $inet = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction Stop
+    if ($inet.ProxyEnable -eq 1 -and $inet.ProxyServer) {
+        $proxies += ("wininet={0}" -f (Mask-ProxyValue ([string]$inet.ProxyServer)))
+    }
+    if ($inet.AutoConfigURL) {
+        $proxies += ("pac={0}" -f (Mask-ProxyValue ([string]$inet.AutoConfigURL)))
+    }
+} catch {}
+try {
+    $wh = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections' -Name 'WinHttpSettings' -ErrorAction Stop).WinHttpSettings
+    if ($wh -is [byte[]] -and $wh.Length -ge 16 -and (($wh[8] -band 0x02) -ne 0)) {
+        $whLen = [BitConverter]::ToInt32($wh, 12)
+        if ($whLen -gt 0 -and (16 + $whLen) -le $wh.Length) {
+            $whStr = [System.Text.Encoding]::ASCII.GetString($wh, 16, $whLen).Trim()
+            if ($whStr) {
+                $proxies += ("winhttp={0}" -f (Mask-ProxyValue $whStr))
+            }
+        }
+    }
+} catch {}
+Say 'proxy' $(if ($proxies.Count -gt 0) { $proxies -join ' ' } else { 'none' })
+
+# 网络（后续提交完善）
 $ErrorActionPreference = 'SilentlyContinue'
-Say 'proxy' "$((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings').ProxyServer)"
 Say 'tcp_11010' "$((Test-NetConnection public.easytier.cn -Port 11010 -WarningAction SilentlyContinue).TcpTestSucceeded)"
 Say 'tcp_443' "$((Test-NetConnection github.com -Port 443 -WarningAction SilentlyContinue).TcpTestSucceeded)"
 $trace = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 'https://www.cloudflare.com/cdn-cgi/trace').Content
