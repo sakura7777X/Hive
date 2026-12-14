@@ -202,8 +202,9 @@ pub async fn add(agent: &Arc<Agent>, name: &str) -> anyhow::Result<String> {
     let assignment = serde_json::to_string(&b_side)?;
     agent.store.with(|c| {
         c.execute(
-            "INSERT INTO clines (c, name, assignment, b_ip, c_ip, slot, invite_id, c_chain, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 'invited', ?8)",
+            // `credential_*` only for a rolled-back older agent: no card, never due for renewal.
+            "INSERT INTO clines (c, name, assignment, b_ip, c_ip, slot, credential_id, credential_expires, invite_id, c_chain, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 9223372036854775807, ?7, NULL, 'invited', ?8)",
             params![c_id.as_str(), name, assignment, b_ip, c_ip, slot as i64, invite_id.as_str(), crate::now()],
         )
         .map(|_| ())

@@ -106,6 +106,9 @@ pub struct Road {
     assignments: RwLock<Vec<NetworkAssignment>>,
     hostname: RwLock<String>,
     open: RwLock<OpenPorts>,
+    /// 一键断开 was asked for and not undone. Kept apart from the supervisors: it must
+    /// also hold before any process exists (the boot window, review G-07).
+    user_stop: std::sync::atomic::AtomicBool,
     /// One config change at a time (review F-29).
     apply_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -202,6 +205,7 @@ impl Road {
             assignments: RwLock::new(assignments),
             hostname: RwLock::new(String::new()),
             open: RwLock::new(open),
+            user_stop: Default::default(),
             apply_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             applies: Default::default(),
@@ -308,6 +312,16 @@ impl Road {
             hive_et::config::render_all(nets, &self.config_for(*p, hostname).options)?;
         }
         self.save(&list)?;
+        if self.user_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            // Stopped on purpose: keep the newest config for the explicit start, run nothing.
+            if let Ok(mut h) = self.hostname.write() {
+                *h = hostname.to_string();
+            }
+            if let Ok(mut a) = self.assignments.write() {
+                *a = list;
+            }
+            return Ok(false);
+        }
         #[cfg(test)]
         self.applies
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -411,7 +425,9 @@ impl Road {
     /// even if it arrived just as the timeout expired.
     pub async fn resume(&self, hostname: &str) {
         let _guard = self.apply_lock.lock().await;
-        if !self.hostname.read().unwrap().is_empty() {
+        if !self.hostname.read().unwrap().is_empty()
+            || self.user_stop.load(std::sync::atomic::Ordering::SeqCst)
+        {
             return;
         }
         let saved = self.assignments();
@@ -441,16 +457,33 @@ impl Road {
         Ok(())
     }
 
-    /// 一键断开: stop the road but keep everything else running.
+    /// 一键断开: stop the road but keep everything else running. It stays stopped (also
+    /// across configs pushed meanwhile and the boot fallback) until [`Road::start`].
     pub async fn stop(&self) {
         let _guard = self.apply_lock.lock().await;
+        self.user_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         for s in self.all_sups() {
             s.stop().await;
         }
     }
 
-    pub async fn start(&self) {
+    /// Undo 一键断开 with the newest config (saved while stopped, or the saved one when the
+    /// stop came before anything ran). `hostname` = our device id.
+    pub async fn start(&self, hostname: &str) {
         let _guard = self.apply_lock.lock().await;
+        if self
+            .user_stop
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let list = self.assignments();
+            if !list.is_empty()
+                && let Err(e) = self.apply_locked(hostname, list).await
+            {
+                tracing::warn!("road restart failed: {e}");
+                return;
+            }
+        }
         if self.is_stopped()
             && let Err(e) = self.restart_main().await
         {
@@ -463,8 +496,10 @@ impl Road {
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.sup(Process::Own)
-            .is_some_and(|s| s.state().stopped_on_purpose)
+        self.user_stop.load(std::sync::atomic::Ordering::SeqCst)
+            || self
+                .sup(Process::Own)
+                .is_some_and(|s| s.state().stopped_on_purpose)
     }
 
     /// Road status for heartbeats. `vps_hostname` = the S device id (see
@@ -653,7 +688,7 @@ mod tests {
         clear.road_open = OpenPorts::default();
         agent.set_settings(clear).await.unwrap();
         assert!(road.is_stopped());
-        road.start().await;
+        road.start(host).await;
         assert!(!road.is_stopped());
         assert!(!changed.same_channel(&watch(Process::Own)));
         assert!(road.config_for(Process::Own, host).options.open.is_empty());

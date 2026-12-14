@@ -97,11 +97,9 @@ const MIGRATIONS: &[&str] = &[
     UPDATE clines SET credential_expires = created_at + 2592000 WHERE credential_expires = 0;",
     // 3 — depot files carry a generation so expiry never removes a fresh replacement (F-09)
     "ALTER TABLE files ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
-    // 4 — D-24 keeps the line and its revision in assignment, not a pair of pass cards.
-    "ALTER TABLE clines DROP COLUMN credential_id;
-     ALTER TABLE clines DROP COLUMN credential_expires;
-     ALTER TABLE clines DROP COLUMN pending_credential_id;
-     ALTER TABLE clines DROP COLUMN c_revision;",
+    // (D-24 no longer uses the `clines` card columns, but keeps them: an automatic rollback
+    // restores the previous binary, not the database, and that binary still reads and
+    // writes them (review G-04). New lines fill them so the old code never renews a card.)
 ];
 
 /// Thread-safe handle to the database.
@@ -188,26 +186,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrating_card_columns_preserves_existing_lines() {
-        let db = Connection::open_in_memory().unwrap();
-        for migration in &MIGRATIONS[..3] {
-            db.execute_batch(migration).unwrap();
-        }
-        db.execute_batch("CREATE TABLE schema_version (v INTEGER NOT NULL);
-            INSERT INTO schema_version VALUES (3);
-            INSERT INTO clines (c,name,assignment,b_ip,c_ip,slot,credential_id,invite_id,state,created_at)
-            VALUES ('child','child','saved','a','b',1,'old','id','active',0);").unwrap();
-        let store = Store::init(db).unwrap();
-        let assignment: String = store
-            .with(|db| {
-                db.query_row(
-                    "SELECT assignment FROM clines WHERE c='child' AND state='active'",
-                    [],
-                    |r| r.get(0),
-                )
-            })
-            .unwrap();
-        assert_eq!(assignment, "saved");
+    fn legacy_card_columns_stay_for_a_rolled_back_agent() {
+        // The previous agent (D-23) still selects and updates these columns (review G-04).
+        let s = Store::open_in_memory().unwrap();
+        s.with(|db| {
+            db.prepare(
+                "SELECT credential_id, credential_expires, pending_credential_id, c_revision FROM clines",
+            )
+            .map(|_| ())
+        })
+        .unwrap();
     }
 
     #[test]

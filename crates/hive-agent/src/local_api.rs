@@ -747,7 +747,10 @@ async fn road_switch(
 ) -> ApiResult<StatusCode> {
     match what.as_str() {
         "stop" => agent.road.stop().await,
-        "start" => agent.road.start().await,
+        "start" => {
+            let me = agent.identity().map(|i| i.device_id.to_string());
+            agent.road.start(me.as_deref().unwrap_or_default()).await
+        }
         _ => return Err(bad_request("stop or start")),
     }
     Ok(StatusCode::NO_CONTENT)

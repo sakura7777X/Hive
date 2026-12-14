@@ -600,7 +600,8 @@ fn reach_signature(road: &hive_proto::heartbeat::RoadStatus) -> String {
     use hive_proto::net::PathKind;
     let mut parts: Vec<String> = Vec::new();
     for n in &road.networks {
-        parts.push(format!("{}:{}", n.id, n.running));
+        // The generation too: the desk waits for it during a rekey (review G-02).
+        parts.push(format!("{}:{}:{:?}", n.id, n.running, n.generation));
         for p in &n.peers {
             if p.path != PathKind::Unreachable {
                 let who = p
@@ -694,6 +695,47 @@ mod tests {
             assert_eq!(a.road.assignments()[0].generation, generation);
             a.road.stop().await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_in_the_boot_window_sticks_until_start() {
+        use crate::lifecycle_tests::main_road;
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let [saved, _] = crate::agent::test_pair(dir.path());
+        crate::paths::write_private(
+            &saved.paths.assignments(),
+            &serde_json::to_vec(&[main_road(1)]).unwrap(),
+        )
+        .unwrap();
+        let agent = Agent::open(saved.cfg.clone()).unwrap();
+        let id = agent.identity().unwrap().device_id;
+        let fallback = tokio::spawn(crate::boot_fallback(agent.clone(), id.clone()));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        agent.road.stop().await;
+        assert!(agent.road.is_stopped());
+        tokio::time::advance(Duration::from_secs(
+            hive_proto::limits::BOOT_DESK_FIRST_SECS,
+        ))
+        .await;
+        fallback.await.unwrap();
+        // A Welcome while stopped is kept, not run (review G-07).
+        let welcome = ServerFrame::Welcome {
+            device_id: id.clone(),
+            server_time: crate::now(),
+            assignments: vec![main_road(2)],
+            directory: vec![],
+            revocations: vec![],
+            restores: vec![],
+        };
+        apply_welcome(&agent, id.as_str(), welcome).await.unwrap();
+        assert_eq!(agent.road.applies.load(Ordering::Relaxed), 0);
+        assert!(agent.road.is_stopped());
+        agent.road.start(id.as_str()).await;
+        assert!(!agent.road.is_stopped());
+        assert_eq!(agent.road.applies.load(Ordering::Relaxed), 1);
+        assert_eq!(agent.road.assignments()[0].generation, 2);
+        agent.road.stop().await;
     }
 
     #[tokio::test(start_paused = true)]

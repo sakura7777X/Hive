@@ -443,7 +443,8 @@ async fn handle_inner(
                 if stop {
                     agent2.road.stop().await
                 } else {
-                    agent2.road.start().await
+                    let me = agent2.identity().map(|i| i.device_id.to_string());
+                    agent2.road.start(me.as_deref().unwrap_or_default()).await
                 }
             });
             agent.audit.record(

@@ -253,8 +253,8 @@ async fn c_only_canary_survives_manager_restart_and_schedules_only_c() {
     b.store
         .with(|db| {
             db.execute(
-                "INSERT INTO clines (c, name, assignment, b_ip, c_ip, slot, invite_id, c_chain, state, created_at)
-                 VALUES ('child','child',?1,'10.89.1.1','10.89.1.2',1,'',?2,'active',0)",
+                "INSERT INTO clines (c, name, assignment, b_ip, c_ip, slot, credential_id, invite_id, c_chain, state, created_at)
+                 VALUES ('child','child',?1,'10.89.1.1','10.89.1.2',1,'','',?2,'active',0)",
                 [
                     assignment.to_string(),
                     serde_json::to_string(&child.chain).unwrap(),
