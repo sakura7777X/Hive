@@ -1,16 +1,18 @@
 //! Durable owner approvals. A release is a fresh signed X action, not a replay
 //! of the original envelope. Keep the nonce even when the owner drops a hold.
-use crate::{db::json, rekey, revocation, roster::Device, state::Ctx};
+use crate::{db::json, now, rekey, revocation, roster::Device, state::Ctx};
 use anyhow::{Result, ensure};
 use hive_proto::{
     DeviceId, Nonce, Role,
     audit::AuditKind,
+    badge::Issuer,
     envelope::{HeldReleaseParams, RoadRekeyParams},
     net::RoadAdmission,
     revocation::RevocationNotice,
+    ui::{HeldItem, HeldKind},
     ws::NotifyLevel,
 };
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 // Untagged so existing holds.notice rows (raw signed revocation notices) still work.
@@ -30,6 +32,56 @@ pub enum Outcome {
     Incompatible(Vec<String>),
 }
 
+/// Pending holds, oldest first, projected into `HeldItem` (no signed docs, signatures or secrets).
+pub fn pending(db: &Connection) -> Result<Vec<HeldItem>> {
+    let mut stmt =
+        db.prepare("SELECT id, notice, at FROM holds WHERE notice IS NOT NULL ORDER BY id ASC")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, u64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, doc, held_at) = row?;
+        let item = match serde_json::from_str::<Held>(&doc)? {
+            Held::Revocation(notice) => {
+                let r = notice.revocation.decode_unverified()?;
+                let requested_by = match r.issuer {
+                    Issuer::Device(id) => Some(id),
+                    Issuer::Root => notice
+                        .issuer_chain
+                        .leaf()
+                        .and_then(|b| b.decode_unverified().ok())
+                        .map(|b| b.device_id),
+                };
+                HeldItem {
+                    id,
+                    kind: HeldKind::Revocation,
+                    requested_by,
+                    target: Some(r.target_device),
+                    reason: (!r.reason.is_empty()).then_some(r.reason),
+                    admission: None,
+                    held_at,
+                }
+            }
+            Held::Rekey { actor, params } => HeldItem {
+                id,
+                kind: HeldKind::Rekey,
+                requested_by: Some(actor),
+                target: None,
+                reason: None,
+                admission: params.admission,
+                held_at,
+            },
+        };
+        out.push(item);
+    }
+    Ok(out)
+}
+
 pub fn hold_rekey(
     ctx: &mut Ctx,
     actor: &DeviceId,
@@ -41,10 +93,11 @@ pub fn hold_rekey(
         params,
     };
     ctx.db.execute(
-        "INSERT INTO holds(nonce,notice) VALUES(?,?)",
+        "INSERT INTO holds(nonce,notice,at) VALUES(?,?,?)",
         params![
             format!("road.rekey:{actor}:{}", nonce.as_str()),
-            json(&held)?
+            json(&held)?,
+            now()
         ],
     )?;
     let id = ctx.db.last_insert_rowid() as u64;

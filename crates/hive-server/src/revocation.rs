@@ -52,8 +52,8 @@ pub fn publish(ctx: &mut Ctx, notice: RevocationNotice, released: bool) -> Resul
             )?;
             if !released && count >= A_REVOCATIONS_PER_HOUR {
                 ctx.db.execute(
-                    "INSERT INTO holds(nonce,notice) VALUES(?,?)",
-                    params![r.id.as_str(), json(&notice)?],
+                    "INSERT INTO holds(nonce,notice,at) VALUES(?,?,?)",
+                    params![r.id.as_str(), json(&notice)?, now()],
                 )?;
                 let title = format!("Revocation held #{}", ctx.db.last_insert_rowid());
                 ctx.notify("held", &title, Some(d.id()), NotifyLevel::Critical)?;
