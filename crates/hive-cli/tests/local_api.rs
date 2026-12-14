@@ -1,5 +1,7 @@
 use std::process::{Output, Stdio};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
@@ -38,16 +40,18 @@ impl Fake {
         std::fs::write(dir.path().join("local-api.token"), format!("{dummy}\r\n")).unwrap();
         let expected = format!("Bearer {dummy}");
         let (tx, calls) = mpsc::unbounded_channel();
+        // This fake agent's saved enrollment outcome (unix time of a refusal, 0 = none).
+        let refused = Arc::new(AtomicI64::new(0));
         let app = Router::new().fallback(
             move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
-                let tx = tx.clone();
+                let (tx, refused) = (tx.clone(), refused.clone());
                 let authorized = headers.get("authorization").is_some_and(|v| v == &expected);
                 async move {
                     if !authorized {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
                     let rec = Recorded { method, uri, body };
-                    let response = canned(&rec);
+                    let response = canned(&rec, &refused);
                     tx.send(rec).unwrap();
                     response
                 }
@@ -87,10 +91,14 @@ impl Fake {
     }
 }
 
-fn canned(r: &Recorded) -> Response {
+fn canned(r: &Recorded, refused: &AtomicI64) -> Response {
     let path = r.uri.path();
     let value = match path {
-        "/ui/v1/local" => json!({"device_id":"x01","enrolled":true}),
+        "/ui/v1/local" => match refused.load(Ordering::SeqCst) {
+            0 => json!({"device_id":"x01","enrolled":true}),
+            at => json!({"device_id":"x01","enrolled":false,
+                "enroll_failed":{"reason":"rejected","at":at}}),
+        },
         "/ui/v1/inbox" => json!([
             {"id":"abc1full","state":"pending","cc_owner":true,"request":{"to":"b02","from":"b03",
                 "kind":{"kind":"access","scopes":["exec","files.read"],"ttl_secs":7200}}},
@@ -114,6 +122,16 @@ fn canned(r: &Recorded) -> Response {
         }),
         "/ui/v1/local/settings" => r.json(),
         "/ui/v1/local/enroll" => {
+            // The desk refused this attempt (or, for "stale-code", an earlier one).
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            match r.json()["code"].as_str() {
+                Some("refused-code") => refused.store(now, Ordering::SeqCst),
+                Some("stale-code") => refused.store(now - 3600, Ordering::SeqCst),
+                _ => (),
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
@@ -191,6 +209,22 @@ async fn token_overrides_and_json() {
     assert!(out.stdout.is_empty());
     let message = String::from_utf8(out.stderr).unwrap();
     assert!(message.contains("502") && !message.contains("example-only"));
+}
+
+#[tokio::test]
+async fn enroll_says_why_the_desk_refused_this_attempt() {
+    let api = Fake::start().await;
+    // A refusal saved before this attempt is not its reason.
+    let out = api.run(&["enroll", "stale-code"], 1).await;
+    let message = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        message.contains("502") && !message.contains("拒绝"),
+        "{message}"
+    );
+    let out = api.run(&["enroll", "refused-code"], 1).await;
+    let message = String::from_utf8(out.stderr).unwrap();
+    assert!(message.contains("这次的入网申请被拒绝了"), "{message}");
+    assert!(!message.contains("refused-code"));
 }
 
 #[tokio::test]

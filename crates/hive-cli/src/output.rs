@@ -34,6 +34,15 @@ fn rows(list: &Value, fields: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Why the last enrollment ended without a badge, from a `LocalStatus`.
+pub fn enroll_failed(status: &Value) -> Option<&'static str> {
+    match status["enroll_failed"]["reason"].as_str()? {
+        "rejected" => Some("的入网申请被拒绝了；需要的话请向管理员要一个新的邀请码。"),
+        "expired" => Some("的邀请码在批准前过期了；请向管理员要一个新的邀请码。"),
+        _ => None,
+    }
+}
+
 pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
     use Command::*;
     match command {
@@ -58,15 +67,10 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
                 text(&v["road"]["mode"]),
                 text(&v["agent_version"])
             );
-            match v["enroll_failed"]["reason"].as_str() {
-                Some("rejected") => {
-                    println!("上次的入网申请被拒绝了；需要的话请向管理员要一个新的邀请码。")
-                }
-                Some("expired") => {
-                    println!("上次的邀请码在批准前过期了；请向管理员要一个新的邀请码。")
-                }
-                _ if !v["pending_since"].is_null() => println!("正在等待批准。"),
-                _ => (),
+            match enroll_failed(v) {
+                Some(why) => println!("上次{why}"),
+                None if !v["pending_since"].is_null() => println!("正在等待批准。"),
+                None => (),
             }
         }
         Status { dev: Some(_) } => println!(

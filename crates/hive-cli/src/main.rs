@@ -376,7 +376,25 @@ impl Command {
                 )
                 .await
             }
-            Self::Enroll { code } => api.post("/ui/v1/local/enroll", &json!({"code":code})).await,
+            Self::Enroll { code } => {
+                let since = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                match api.post("/ui/v1/local/enroll", &json!({"code":code})).await {
+                    // The agent's error text is never shown (it can echo the code); the
+                    // outcome it saved during this attempt is.
+                    Err(e) => match api.get("/ui/v1/local").await {
+                        Ok(s) if s["enroll_failed"]["at"].as_i64() >= Some(since) => {
+                            match output::enroll_failed(&s) {
+                                Some(why) => anyhow::bail!("这次{why}"),
+                                None => Err(e),
+                            }
+                        }
+                        _ => Err(e),
+                    },
+                    ok => ok,
+                }
+            }
             Self::AppointRequest { name } => {
                 api.post("/cli/v1/appoint-request", &json!({"name":name}))
                     .await
