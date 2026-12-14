@@ -4,8 +4,10 @@
 # One-time setup (see deploy/README.md):
 #   - secret   HIVE_UPDATE_SEED        private seed from `hive-release keygen`
 #   - variable HIVE_UPDATE_PUBKEY      its public key (compiled into every agent)
-#   - variable HIVE_RELEASE_BASE_URL   where devices download the files; leave unset to use
-#                                      this release's GitHub download URL (needs a public repo)
+#   - variable HIVE_RELEASE_BASE_URL   root URL where release folders live (e.g.
+#                                      https://<domain>/releases); CI appends /<tag>
+#                                      automatically. Leave unset to use this release's
+#                                      GitHub download URL (needs a public repo)
 name: Release
 
 on:
@@ -149,7 +151,11 @@ jobs:
           set -euo pipefail
           test -n "$HIVE_UPDATE_SEED" || { echo "set the repository secret HIVE_UPDATE_SEED"; exit 1; }
           version="${GITHUB_REF_NAME#v}"
-          base="${BASE_URL:-https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}}"
+          if [ -n "$BASE_URL" ]; then
+            base="${BASE_URL%/}/${GITHUB_REF_NAME}"
+          else
+            base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          fi
           args=()
           for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin; do
             ext=""; [ "$t" = "x86_64-pc-windows-msvc" ] && ext=".exe"
