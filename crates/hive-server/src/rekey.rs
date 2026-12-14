@@ -226,22 +226,28 @@ fn automatic(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
-fn pending(ctx: &mut Ctx) -> Result<Option<(u64, Vec<DeviceId>)>> {
-    automatic(ctx)?;
+// A hello can win the race with the worker just after commit. Deliver S first in
+// that case too, so a shared-mode Welcome never hands back the previous card.
+pub fn start_delivery(ctx: &mut Ctx) -> Result<()> {
     let Some(mut r) = load(ctx.db)? else {
-        return Ok(None);
+        return Ok(());
     };
-    if r.state == Phase::Done {
-        return Ok(None);
-    }
     if r.state == Phase::Prepared {
         roster::refresh_vps(ctx)?;
-        if r.target_admission == RoadAdmission::Credential {
-            return Ok(None);
+        if r.target_admission == RoadAdmission::Shared {
+            r.state = Phase::SReady;
+            put(ctx.db, "system", "rekey", &r)?;
         }
-        r.state = Phase::SReady;
-        put(ctx.db, "system", "rekey", &r)?;
     }
+    Ok(())
+}
+
+fn pending(ctx: &mut Ctx) -> Result<Option<(u64, Vec<DeviceId>)>> {
+    automatic(ctx)?;
+    start_delivery(ctx)?;
+    let Some(r) = load(ctx.db)?.filter(|r| r.state == Phase::SReady) else {
+        return Ok(None);
+    };
     let ids = Device::all(ctx.db)?
         .into_iter()
         .filter(|d| d.valid_main() && !d.assigned(r.generation))

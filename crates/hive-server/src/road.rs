@@ -1,7 +1,7 @@
 use crate::{
     config::Road,
     db::get,
-    now,
+    now, rekey,
     roster::Device,
     state::{App, AppState, Ctx},
 };
@@ -90,10 +90,14 @@ impl AppState {
                 if let Some(d) = &old {
                     d.matches(&b)?;
                 }
+                let mode = admission(ctx.db)?;
+                if mode == RoadAdmission::Shared && (member || b.role == Role::A) {
+                    rekey::start_delivery(ctx)?;
+                }
                 let mut reserved = None;
                 if member
-                    && admission(ctx.db)? == RoadAdmission::Credential
-                    && !crate::rekey::waiting(ctx.db)?
+                    && mode == RoadAdmission::Credential
+                    && !rekey::waiting(ctx.db)?
                     && old.is_none_or(|d| {
                         d.credential.is_none() || d.expires < now() + CREDENTIAL_RENEW_BEFORE_SECS
                     })

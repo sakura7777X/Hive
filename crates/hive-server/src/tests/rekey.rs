@@ -37,6 +37,30 @@ async fn age(app: &App, seconds: i64) {
 }
 
 #[tokio::test]
+async fn shared_hello_before_the_worker_updates_both_vps_nodes_first() {
+    let l = Lab::new().await;
+    let s = l.a.child("vps", Role::S);
+    let b = l.a.child("worker", Role::B);
+    let mut vps = l.connect(&s).await;
+    let _worker = l.connect(&b).await;
+    let actor = l.a.id().clone();
+    l.app
+        .tx(move |ctx| fallback::tick(ctx, Some((&actor, FallbackMode::ForceOn))))
+        .await
+        .unwrap();
+    prepare(&l.app, RoadAdmission::Shared).await;
+    let mut reconnect = l.hello(&b, true).await;
+    let S::Welcome { assignments, .. } = recv(&mut reconnect).await else {
+        panic!()
+    };
+    assert!(assignments[0].generation == 1 && !assignments[0].secure_mode);
+    assert!(matches!(assignments[0].auth, RoadAuth::Secret { .. }));
+    until(&mut vps, |f| matches!(f, S::Assignments { assignments }
+        if assignments.len() == 2 && assignments.iter().all(|a| !a.secure_mode && a.generation == 1))).await;
+    assert_eq!(*l.road.1.issued.lock().unwrap(), [0]);
+}
+
+#[tokio::test]
 async fn offline_across_both_switches_gets_only_a_fresh_card_and_public_views_are_safe() {
     let l = Lab::new().await;
     let s = l.a.child("vps", Role::S);
