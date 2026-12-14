@@ -20,7 +20,23 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  # The manifest takes its version from the tag, the programs report Cargo.toml's: a tag
+  # that does not match would make every device report the old version after updating
+  # (and the desk would treat that as a failed update). Found while preparing the trial run.
+  version:
+    name: Tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          test "${GITHUB_REF_NAME#v}" = "$cargo_version" || {
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_version"; exit 1; }
+
   agent:
+    needs: [version]
     name: Programs (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -78,6 +94,7 @@ jobs:
           if-no-files-found: error
 
   desktop:
+    needs: [version]
     name: Desktop app (${{ matrix.os }})
     strategy:
       fail-fast: false
