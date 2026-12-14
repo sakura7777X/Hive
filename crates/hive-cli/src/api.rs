@@ -112,6 +112,26 @@ impl Api {
         json_response(self.request(Method::POST, path).json(body)).await
     }
 
+    /// POST to a route whose 409 Conflict body carries a safe desk refusal message
+    /// (e.g. `POST /ui/v1/holds/{id}`).
+    pub async fn post_with_conflict(&self, path: &str, body: &impl Serialize) -> Result<Value> {
+        let response = self
+            .request(Method::POST, path)
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("无法连接本机管家，请检查服务和 --api"))?;
+        if response.status() == StatusCode::CONFLICT {
+            let err: Value = response.json().await.unwrap_or(Value::Null);
+            if let Some(why) = err["message"].as_str().filter(|s| !s.is_empty()) {
+                bail!("前台拒绝了请求：{why}");
+            }
+            bail!("HTTP 409：当前状态不允许此操作");
+        }
+        check_status(response.status())?;
+        parse_json(response).await
+    }
+
     pub async fn device(&self, id: &str) -> Result<String> {
         if id == "me" {
             return self.get("/ui/v1/local").await?["device_id"]
@@ -133,12 +153,7 @@ pub fn segment(s: &str) -> Result<&str> {
     Ok(s)
 }
 
-pub async fn send(req: RequestBuilder) -> Result<Response> {
-    let response = req
-        .send()
-        .await
-        .map_err(|_| anyhow::anyhow!("无法连接本机管家，请检查服务和 --api"))?;
-    let status = response.status();
+fn check_status(status: StatusCode) -> Result<()> {
     // Error bodies can contain echoed input (e.g. an enrollment code).
     if !status.is_success() {
         let hint = match status.as_u16() {
@@ -154,11 +169,19 @@ pub async fn send(req: RequestBuilder) -> Result<Response> {
         };
         bail!("HTTP {}：{hint}", status.as_u16());
     }
+    Ok(())
+}
+
+pub async fn send(req: RequestBuilder) -> Result<Response> {
+    let response = req
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("无法连接本机管家，请检查服务和 --api"))?;
+    check_status(response.status())?;
     Ok(response)
 }
 
-pub async fn json_response(req: RequestBuilder) -> Result<Value> {
-    let response = send(req).await?;
+async fn parse_json(response: Response) -> Result<Value> {
     if response.status() == StatusCode::NO_CONTENT {
         return Ok(json!({"ok":true}));
     }
@@ -171,6 +194,10 @@ pub async fn json_response(req: RequestBuilder) -> Result<Value> {
         }
     }
     Ok(value)
+}
+
+pub async fn json_response(req: RequestBuilder) -> Result<Value> {
+    parse_json(send(req).await?).await
 }
 
 #[cfg(test)]

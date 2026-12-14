@@ -120,6 +120,11 @@ enum Command {
         #[arg(long, value_parser = ["cards", "shared"])]
         admission: Option<String>,
     },
+    /// 查看或处理被拦下的高危操作（仅本人可用）
+    Held {
+        #[command(subcommand)]
+        action: Option<HeldAction>,
+    },
     /// 管理专线
     #[command(subcommand)]
     C(Line),
@@ -180,6 +185,14 @@ enum Web {
         #[arg(long)]
         fingerprint: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum HeldAction {
+    /// 放行指定编号的操作
+    Release { id: u64 },
+    /// 不放行指定编号的操作
+    Drop { id: u64 },
 }
 
 #[derive(Subcommand)]
@@ -317,6 +330,19 @@ impl Command {
                 )
                 .await
             }
+            Self::Held { action: None } => api.get("/ui/v1/holds").await,
+            Self::Held {
+                action: Some(HeldAction::Release { id }),
+            } => {
+                api.post_with_conflict(&format!("/ui/v1/holds/{id}"), &json!({"release":true}))
+                    .await
+            }
+            Self::Held {
+                action: Some(HeldAction::Drop { id }),
+            } => {
+                api.post_with_conflict(&format!("/ui/v1/holds/{id}"), &json!({"release":false}))
+                    .await
+            }
             Self::C(Line::Add { name }) => api.post("/cli/v1/c/add", &json!({"name":name})).await,
             Self::C(Line::List) => api.get("/cli/v1/c").await,
             Self::C(Line::Remove { c }) => api.post("/cli/v1/c/remove", &json!({"c":c})).await,
@@ -443,6 +469,10 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["hive", "exec", "b02"]).is_err());
         assert!(Cli::try_parse_from(["hive", "invite", "--role", "A", "--name", "new"]).is_err());
+        assert!(Cli::try_parse_from(["hive", "held"]).is_ok());
+        assert!(Cli::try_parse_from(["hive", "held", "release", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["hive", "held", "drop", "2"]).is_ok());
+        assert!(Cli::try_parse_from(["hive", "held", "release", "abc"]).is_err());
         assert_eq!(invite_hours("2d").unwrap(), 48);
         assert!(invite_hours("90m").is_err());
     }

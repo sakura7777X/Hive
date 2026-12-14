@@ -96,6 +96,18 @@ fn canned(r: &Recorded) -> Response {
                 "kind":{"kind":"access","scopes":["exec","files.read"],"ttl_secs":7200}}},
             {"id":"abc2","state":"pending","request":{"kind":{"kind":"application","text":"test"}}}
         ]),
+        "/ui/v1/holds" => json!([
+            {"id":1,"kind":"revocation","requested_by":"a01","target":"c07","reason":"项目结束","admission":null,"held_at":1700000000},
+            {"id":2,"kind":"rekey","requested_by":"a01","target":null,"reason":null,"admission":"shared","held_at":null}
+        ]),
+        "/ui/v1/holds/9" => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"conflict","message":"Upgrade these devices before switching: b02"})),
+            )
+                .into_response();
+        }
+        _ if path.starts_with("/ui/v1/holds/") && r.method == Method::POST => Value::Null,
         "/ui/v1/local/settings" if r.method == Method::GET => json!({
             "public_shelf_open":true, "notify_file_arrived":true, "update_window":[1,2],
             "road_open":{"tcp":[8080],"udp":[5353]}
@@ -488,5 +500,47 @@ async fn rekey_says_accepted_held_or_why_refused() {
     let held = String::from_utf8(out.stdout).unwrap();
     assert!(held.contains("拦下") && held.contains("#7"));
     let out = api.run(&["rekey", "--admission", "shared"], 1).await;
+    assert!(String::from_utf8(out.stderr).unwrap().contains("b02"));
+}
+
+#[tokio::test]
+async fn held_list_release_drop_and_refusal() {
+    let mut api = Fake::start().await;
+    let out = api.run(&["held"], 0).await;
+    api.take(Method::GET, "/ui/v1/holds");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("#1")
+            && text.contains("吊销设备")
+            && text.contains("c07")
+            && text.contains("项目结束")
+    );
+    assert!(text.contains("#2") && text.contains("换锁并切换为共享密码"));
+
+    let out = api.run(&["--json", "held"], 0).await;
+    api.take(Method::GET, "/ui/v1/holds");
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+
+    let out = api.run(&["held", "release", "1"], 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/ui/v1/holds/1").json(),
+        json!({"release": true})
+    );
+    assert!(String::from_utf8(out.stdout).unwrap().contains("已放行 #1"));
+
+    let out = api.run(&["held", "drop", "2"], 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/ui/v1/holds/2").json(),
+        json!({"release": false})
+    );
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("已不放行 #2")
+    );
+
+    let out = api.run(&["held", "release", "9"], 1).await;
+    api.take(Method::POST, "/ui/v1/holds/9");
     assert!(String::from_utf8(out.stderr).unwrap().contains("b02"));
 }
