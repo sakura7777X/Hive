@@ -1,0 +1,78 @@
+# 部署 Hive：从零到能用
+
+这份说明按顺序走一遍：先准备 VPS（前台 + 介绍人 + 备用中继），再任命第一个 A，最后让其他设备入伙。每一步都可以停下检查。**动真实的 VPS 和设备之前，先和管理员（你）确认。**
+
+> 名词对照：前台 = `hive-server`；管家 = `hive-agent`；房产证 = 根钥匙的 24 个单词；工牌 = 设备证书；过路卡 = EasyTier 凭证。
+
+## 0. 准备
+
+| 需要 | 说明 |
+| --- | --- |
+| 一台有公网 IP 的 VPS（Linux，systemd） | 跑前台、Caddy、EasyTier 的“介绍人”和“备用中继” |
+| 一个域名，DNS 托管在 Cloudflare | 只用 DNS，**不开代理**（橙色云关掉） |
+| 放发布文件的地方 | GitHub 发布页（仓库公开时）或你自己的网址，见第 5 节 |
+| 一台平时离线的电脑 | 只在“任命 A / 吊销 / 找回”时用房产证 |
+
+VPS 防火墙放行：TCP 80、443（Caddy），TCP/UDP 11010、TCP 11012（介绍人），TCP 11020（备用中继）。
+
+## 1. 域名跟着 VPS 走（DDNS）
+
+VPS 重启会换 IP，所有程序只认域名（决定 3）。
+
+```sh
+sudo install -m 0755 deploy/ddns/cloudflare-ddns.sh /usr/local/bin/hive-ddns
+sudo install -m 0600 /dev/null /etc/hive-ddns.env   # 然后填 CF_API_TOKEN / CF_ZONE_ID / HIVE_DOMAIN
+sudo install -m 0644 deploy/ddns/hive-ddns.service deploy/ddns/hive-ddns.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now hive-ddns.timer
+```
+
+Cloudflare 令牌只给“这个域名的 DNS 编辑”权限。令牌只放在 `/etc/hive-ddns.env`，不进仓库、不发给任何 agent。
+
+## 2. 前台（hive-server）和 Caddy
+
+按 `crates/hive-server/README.md` 初始化和运行：`hive-server init --data-dir /var/lib/hive-server --public-url https://<域名> --root-pubkey <房产证的公钥>`，然后用 `deploy/systemd/hive-server.service` 常驻，`deploy/caddy/Caddyfile`（环境变量 `HIVE_DOMAIN`）提供 HTTPS。
+
+配置里与道路有关的几项（`hive-server.toml` 的 `[road]`）：
+
+- `peers`：公益节点。**只能填开了安全模式的节点**（实测：没开安全模式的节点会拒绝我们的设备，见 `docs/findings/easytier-netns-lab.md` §2.2）。没有合适的就留空，设备会自动连 VPS 的介绍人。
+- `relay_port`：备用中继端口，默认 11020。
+- `cli_bin`：EasyTier 命令行的路径（VPS 上由第 3 步装好）。
+
+## 3. VPS 上的管家（角色 S）
+
+VPS 自己也是一台设备：它的管家运行“介绍人”（常开，只帮设备互相认识、从不搬数据）和需要时的“备用中继”（D-07）。
+
+```sh
+curl -fsSLO <发布地址>/install.sh   # 或者直接用仓库里的 deploy/install/install.sh
+sudo HIVE_RELEASE_BASE_URL=<发布地址> bash install.sh
+```
+
+装好后由 A 给它发一张 S 工牌（`hive invite --role S --name "前台 VPS"`，在 VPS 上 `sudo hive enroll <邀请码>`）。
+
+## 4. 第一个 A：用房产证任命
+
+完整步骤见 `crates/hive-cli/README.md` 的“本人离线使用：房产证”。要点：
+
+1. 只在第一次运行 `hive root init`；24 个单词抄在纸上、存进密码管理器，**不拍照、不发给任何人或 agent**。
+2. 在要当 A 的机器上装好管家（第 3 节的安装脚本），运行 `hive appoint-request --name "总管"`，得到 `HIVEAPPT1-…`。
+3. 在离线电脑上 `hive root appoint "HIVEAPPT1-…" --server https://<域名> --years 3`，核对设备编号和指纹后输入单词。
+4. 把得到的 `HIVEBADGE1-…` 交回 A 的机器：`hive enroll "HIVEBADGE1-…"`。
+
+## 5. 其他设备入伙
+
+- A 发邀请：`hive invite --role B --name "研究员" --ttl 24h`（X、D、S 同理）。
+- 新设备：装管家 → `hive enroll <邀请码>`。A 的机器在线时几秒内自动批准。
+- C（受管的云电脑）只认它的 B：在 B 上 `hive c add --name "外包机 1"`，在 C 上用精简版安装（`install.sh --compact` / `install.ps1 -Compact`）再 `hive enroll <专线邀请码>`。
+- 你的电脑：装管家后再装桌面 App（发布页里的 `.exe` / `.msi` / `.dmg`），App 只是本机管家的窗口。
+- 手机：用网页入口（A 运行 `hive web invite` 得到 64 位密钥，浏览器打开 `https://<域名>/_p/<入口口令>/` 首次登录）。
+
+## 6. 发布新版本（自动更新）
+
+1. 只做一次：在你自己的电脑上 `cargo run -p hive-release -- keygen update-seed.txt`。把文件内容存进 GitHub 仓库的 **Secret** `HIVE_UPDATE_SEED`，然后删掉文件；把打印的公钥存进仓库 **Variable** `HIVE_UPDATE_PUBKEY`，也写进前台配置的 `update_pubkey`。
+2. 设备从哪里下载：仓库 **Variable** `HIVE_RELEASE_BASE_URL`。不填就用 GitHub 发布页——**仓库是私有的话设备下载不到**，需要换成设备能访问的地址（例如把发布文件复制到 VPS 上由 Caddy 提供）。
+3. 打标签 `git tag v0.2.0 && git push origin v0.2.0`：GitHub 自动编译各平台程序和桌面安装包，用更新钥匙签名 `manifest.json`，生成 `SHA256SUMS`，发到发布页。
+4. A 用 `hive` 推送更新（分批、先金丝雀）；设备只装验证得过签名的版本，装坏了 2 分钟内自动换回（D-10）。
+
+## 7. 安装脚本做什么、不做什么
+
+`deploy/install/install.sh`（Linux、macOS）和 `install.ps1`（Windows）：下载程序并按 `SHA256SUMS` 核对；下载官方 EasyTier v2.6.4 并按写死的 SHA-256 核对；装到 `/opt/hive` 或 `C:\Program Files\Hive`；注册系统服务。**不改防火墙、不加杀毒白名单**（D-09），不藏进程，不改别的系统设置。

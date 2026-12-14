@@ -1,0 +1,12 @@
+[Unit]
+Description=Hive: point the desk's domain at this VPS (Cloudflare DNS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hive-ddns
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

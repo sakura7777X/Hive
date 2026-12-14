@@ -1152,6 +1152,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-release"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "hive-crypto",
+ "hive-proto",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "hive-server"
 version = "0.1.0"
 dependencies = [

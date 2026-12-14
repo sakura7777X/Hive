@@ -85,15 +85,21 @@ docs/     spec/（方案）  frontend.md  findings/（实测记录）  DESIGN.md
 - 界面：React + TypeScript + Vite + Tailwind CSS v4 + shadcn/ui（Radix 底座）+ Lucide，外壳用 Tauri 2（Windows、macOS）；iPhone 上用同一套界面的网页版。安装步骤和使用规则见 `docs/frontend.md`。
 - 做界面的子代理先装技能包（命令见 `docs/frontend.md` 第 3 节），做任何界面前先读 emil-design-eng。
 
-## 11. 常用命令（建好工程后按实际补全这一节）
+## 11. 常用命令
 
 ```bash
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-pnpm -r lint && pnpm -r test
-pnpm -C apps/desktop tauri dev
+cargo build -p hive-agent --no-default-features   # C 的精简版必须能编译
+pnpm install
+pnpm -C apps/ui exec tsc --noEmit -p .              # 界面类型检查
+pnpm -C apps/web build                              # 网页入口
+pnpm -C apps/desktop tauri dev                      # 桌面 App（需要本机在跑管家）
 ```
+
+- 调试构建只保留行号信息（根 `Cargo.toml` 的 `[profile.dev]`），否则每个 target 目录 10–20 GB，曾把磁盘写满。并行工作区请用各自的 `CARGO_TARGET_DIR`，用完删掉。
+- CI：`.github/workflows/ci.yml`；发布与签名：`.github/workflows/release.yml` + `crates/hive-release`（说明在 `deploy/README.md` 第 6 节）。
 
 ## 12. 测试要求
 

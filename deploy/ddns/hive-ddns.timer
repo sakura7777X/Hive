@@ -1,0 +1,10 @@
+[Unit]
+Description=Hive: re-check the desk's DNS records every 2 minutes
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,27 @@
+[package]
+name = "hive-release"
+description = "Signs release manifests in CI with the update key (plan §13.4); never runs on the VPS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hive-release"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+hive-crypto.workspace = true
+hive-proto.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
