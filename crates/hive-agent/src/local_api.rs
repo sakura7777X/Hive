@@ -515,11 +515,9 @@ async fn ps(
     let to = resolve_id(&agent, &id)?;
     let limit = body.and_then(|b| b.limit);
     if Some(&to) == agent.identity().map(|i| i.device_id).as_ref() {
-        let list = tokio::task::spawn_blocking(move || {
-            crate::exec::process_list(limit.unwrap_or(50) as usize)
-        })
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let list = crate::ops::own_processes(limit)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         return Ok(Json(list).into_response());
     }
     Ok(Json(crate::ops::ps(&agent, &to, limit).await?).into_response())
@@ -1317,5 +1315,95 @@ mod contract_tests {
             post(true).await.unwrap().status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+
+    #[tokio::test]
+    async fn ps_route_for_me_and_own_id_uses_own_processes_and_enforces_cap() {
+        use axum::body::to_bytes;
+        use hive_proto::exec::ProcessInfo;
+
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let post_ps = |target: &str, body: &str| {
+            let req = Request::post(format!("/ui/v1/devices/{target}/ps"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                )
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            router(agent.clone()).oneshot(req)
+        };
+
+        // Before setup, `me` still returns 409 Conflict.
+        assert_eq!(
+            post_ps("me", r#"{"limit":600}"#).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+
+        // Even before a badge is installed, an existing local identity still answers
+        // local `ps` requests via `ops::own_processes` (preserving unenrolled behavior).
+        let mut id =
+            crate::identity::Identity::create(&agent.paths, "b01".parse().unwrap(), "B".into())
+                .unwrap();
+        let own_id = id.device_id.to_string();
+        agent.set_identity(id.clone());
+
+        for target in ["me", own_id.as_str()] {
+            let resp = post_ps(target, r#"{"limit":1000}"#).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+            let list: Vec<ProcessInfo> = serde_json::from_slice(&bytes).unwrap();
+            assert!(!list.is_empty() && list.len() <= crate::ops::PS_LIMIT_MAX as usize);
+        }
+
+        // Install a badge (enrolled state) and verify both `me` and the real device id
+        // stay capped at 500 when given a limit > 500, and honor smaller limits too.
+        let root = hive_crypto::RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+        id.root = Some(root.public());
+        let chain = hive_crypto::issue::issue_badge(
+            hive_crypto::issue::IssuerKey::Root(&root),
+            hive_proto::badge::BadgeBody {
+                v: 1,
+                device_id: id.device_id.clone(),
+                name: id.name.clone(),
+                role: Role::B,
+                manager: None,
+                holder: hive_proto::badge::HolderKind::Agent,
+                pubkey: id.key.public(),
+                enc_pubkey: Some(id.enc.public()),
+                issuer: hive_proto::badge::Issuer::Root,
+                issued_at: crate::now(),
+                valid_until: crate::now() + 86_400,
+                serial: hive_crypto::new_serial(),
+            },
+        )
+        .unwrap();
+        id.install_chain(chain, &Default::default(), crate::now())
+            .unwrap();
+        agent.set_identity(id);
+
+        assert_eq!(crate::ops::clamp_ps_limit(Some(1000)), 500);
+        assert_eq!(crate::ops::clamp_ps_limit(None), 50);
+
+        for target in ["me", own_id.as_str()] {
+            let resp = post_ps(target, r#"{"limit":1000}"#).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+            let list: Vec<ProcessInfo> = serde_json::from_slice(&bytes).unwrap();
+            assert!(!list.is_empty() && list.len() <= 500);
+
+            let small = post_ps(target, r#"{"limit":3}"#).await.unwrap();
+            assert_eq!(small.status(), StatusCode::OK);
+            let bytes = to_bytes(small.into_body(), 1024 * 1024).await.unwrap();
+            let list: Vec<ProcessInfo> = serde_json::from_slice(&bytes).unwrap();
+            assert!(!list.is_empty() && list.len() <= 3);
+        }
     }
 }
