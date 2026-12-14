@@ -6,6 +6,9 @@
 import { Loader2, RefreshCw, ServerOff } from "lucide-react";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Toaster } from "sonner";
+// Sonner also injects these rules as a <style> tag at runtime, which the web entry's strict
+// CSP (style-src 'self') blocks; bundling them keeps toasts styled there (found on the real desk).
+import "sonner/dist/styles.css";
 import { Route, Router, Switch } from "wouter";
 import { useHashLocation } from "wouter/use-hash-location";
 import type { Backend } from "./api/backend";
