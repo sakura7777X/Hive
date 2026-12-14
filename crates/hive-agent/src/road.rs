@@ -1,7 +1,13 @@
 //! The agent's view of the road: which networks it should run, whether it runs them in
 //! TUN or no-TUN mode, and the status it reports in heartbeats. All EasyTier work is
 //! delegated to `hive-et`.
+//!
+//! Networks run in up to three `easytier-core` processes ([`Process`]): the device's own
+//! network, a B's private lines, and the VPS's standby relay. Each has its own work
+//! directory and RPC port; on no-TUN machines each process only lets the road reach the
+//! agent's peer port (D-19), so they cannot reach each other's RPC portals.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::RwLock;
 
@@ -10,20 +16,43 @@ use hive_et::config::{NodeOptions, SecureKey};
 use hive_et::status::{PathHints, net_status};
 use hive_et::supervisor::{Supervisor, SupervisorConfig};
 use hive_proto::heartbeat::{NetStatus, RoadMode, RoadStatus};
-use hive_proto::net::{NetKind, NetworkAssignment};
+use hive_proto::net::{NetKind, NetworkAssignment, RoadAuth};
 use zeroize::Zeroizing;
 
 use crate::config::{AgentConfig, NoTun};
 use crate::paths::{Paths, write_private};
 
+/// Which EasyTier process a network runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Process {
+    /// The device's own network: the main network, or a C's private line.
+    Own,
+    /// A B's private lines (it holds their secrets). Not in the main network's process:
+    /// with v2.6.4, a credential member inside a multi-network process breaks a shared
+    /// node's trust list for its network, and the B cannot rejoin public nodes after a
+    /// drop (lab test 7b, bug 5).
+    Lines,
+    /// The VPS's standby relay (D-07, revised): switching it never touches the main node.
+    Relay,
+}
+
+impl Process {
+    const ALL: [Process; 3] = [Process::Own, Process::Lines, Process::Relay];
+
+    fn of(a: &NetworkAssignment) -> Self {
+        match (&a.kind, &a.auth) {
+            (NetKind::Relay, _) => Process::Relay,
+            (NetKind::CLine { .. }, RoadAuth::Secret { .. }) => Process::Lines,
+            _ => Process::Own,
+        }
+    }
+}
+
 pub struct Road {
     paths: Paths,
     cfg: AgentConfig,
     no_tun: bool,
-    sup: RwLock<Option<Supervisor>>,
-    /// The VPS's standby relay (only on the S device, only while the fallback is on). Its
-    /// own process, so switching it never touches the main node (decision D-07, revised).
-    relay_sup: RwLock<Option<Supervisor>>,
+    sups: RwLock<HashMap<Process, Supervisor>>,
     assignments: RwLock<Vec<NetworkAssignment>>,
     hostname: RwLock<String>,
     /// One config change at a time (review F-29).
@@ -74,8 +103,7 @@ impl Road {
             paths,
             cfg,
             no_tun,
-            sup: RwLock::new(None),
-            relay_sup: RwLock::new(None),
+            sups: RwLock::new(HashMap::new()),
             assignments: RwLock::new(assignments),
             hostname: RwLock::new(String::new()),
             apply_lock: tokio::sync::Mutex::new(()),
@@ -103,58 +131,44 @@ impl Road {
             .collect()
     }
 
-    fn options(&self, hostname: &str) -> NodeOptions {
-        let mut o = NodeOptions::new(hostname, self.no_tun, self.cfg.peer_port);
-        o.credential_file = Some(self.paths.et_work().join("credentials.json"));
-        o.secure_key = Some(self.key.clone());
-        o
-    }
-
-    fn relay_options(&self) -> NodeOptions {
-        NodeOptions {
-            secure_key: Some(self.relay_key.clone()),
-            ..NodeOptions::relay()
+    /// How one process is run: its directory, RPC port and node options.
+    fn config_for(&self, p: Process, hostname: &str) -> SupervisorConfig {
+        let work = self.paths.et_work();
+        let (work_dir, rpc_port) = match p {
+            Process::Own => (work, self.cfg.rpc_port),
+            Process::Relay => (work.join("relay"), self.cfg.rpc_port.wrapping_add(1)),
+            Process::Lines => (work.join("lines"), self.cfg.rpc_port.wrapping_add(2)),
+        };
+        let options = match p {
+            Process::Relay => NodeOptions {
+                secure_key: Some(self.relay_key.clone()),
+                ..NodeOptions::relay()
+            },
+            Process::Own | Process::Lines => {
+                let mut o = NodeOptions::new(hostname, self.no_tun, self.cfg.peer_port);
+                o.credential_file = Some(work_dir.join("credentials.json"));
+                o.secure_key = Some(self.key.clone());
+                o
+            }
+        };
+        SupervisorConfig {
+            core_bin: self.paths.easytier_core(),
+            cli_bin: self.paths.easytier_cli(),
+            work_dir,
+            rpc_port,
+            options,
         }
     }
 
-    fn supervisor(&self) -> Option<Supervisor> {
-        self.sup.read().ok().and_then(|s| s.clone())
+    fn sup(&self, p: Process) -> Option<Supervisor> {
+        self.sups.read().ok()?.get(&p).cloned()
     }
 
-    fn relay_supervisor(&self) -> Option<Supervisor> {
-        self.relay_sup.read().ok().and_then(|s| s.clone())
-    }
-
-    /// Start, update or stop the standby relay process.
-    async fn apply_relay(&self, relay: Option<NetworkAssignment>) -> anyhow::Result<()> {
-        match (relay, self.relay_supervisor()) {
-            (Some(a), Some(sup)) => {
-                sup.apply(vec![a]).await?;
-            }
-            (Some(a), None) => {
-                let sup = Supervisor::spawn(
-                    SupervisorConfig {
-                        core_bin: self.paths.easytier_core(),
-                        cli_bin: self.paths.easytier_cli(),
-                        work_dir: self.paths.et_work().join("relay"),
-                        rpc_port: self.cfg.rpc_port.wrapping_add(1),
-                        options: self.relay_options(),
-                    },
-                    vec![a],
-                );
-                if let Ok(mut s) = self.relay_sup.write() {
-                    *s = Some(sup);
-                }
-            }
-            (None, Some(sup)) => {
-                if let Ok(mut s) = self.relay_sup.write() {
-                    *s = None;
-                }
-                sup.stop().await;
-            }
-            (None, None) => {}
-        }
-        Ok(())
+    fn all_sups(&self) -> Vec<Supervisor> {
+        self.sups
+            .read()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Start (or update) the road with these networks. `hostname` = our device id.
@@ -168,22 +182,63 @@ impl Road {
         list: Vec<NetworkAssignment>,
     ) -> anyhow::Result<bool> {
         let _one_at_a_time = self.apply_lock.lock().await;
-        let (relay, list): (Vec<_>, Vec<_>) =
-            list.into_iter().partition(|a| a.kind == NetKind::Relay);
-        let relay = relay.into_iter().next();
-        hive_et::config::render_all(&list, &self.options(hostname))?;
-        if let Some(r) = &relay {
-            hive_et::config::render(r, &self.relay_options())?;
+        let mut groups: HashMap<Process, Vec<NetworkAssignment>> = HashMap::new();
+        for a in &list {
+            groups.entry(Process::of(a)).or_default().push(a.clone());
         }
-        let mut all = list.clone();
-        all.extend(relay.clone());
-        self.save(&all)?;
+        for (p, nets) in &groups {
+            hive_et::config::render_all(nets, &self.config_for(*p, hostname).options)?;
+        }
+        self.save(&list)?;
         if let Ok(mut a) = self.assignments.write() {
-            *a = all;
+            *a = list;
         }
-        let changed = self.apply_networks(hostname, list).await?;
-        self.apply_relay(relay).await?;
+        // The hostname is part of every process's options: a new one restarts them all.
+        let new_host = self
+            .hostname
+            .write()
+            .map(|mut h| {
+                let changed = *h != hostname;
+                *h = hostname.to_string();
+                changed
+            })
+            .unwrap_or(true);
+        let mut changed = false;
+        for p in Process::ALL {
+            let nets = groups.remove(&p).unwrap_or_default();
+            changed |= self.apply_process(p, hostname, nets, new_host).await?;
+        }
         Ok(changed)
+    }
+
+    async fn apply_process(
+        &self,
+        p: Process,
+        hostname: &str,
+        nets: Vec<NetworkAssignment>,
+        restart: bool,
+    ) -> anyhow::Result<bool> {
+        match (self.sup(p), nets.is_empty()) {
+            (None, true) => Ok(false),
+            (Some(sup), true) => {
+                if let Ok(mut m) = self.sups.write() {
+                    m.remove(&p);
+                }
+                sup.stop().await;
+                Ok(true)
+            }
+            (Some(sup), false) if !restart => Ok(sup.apply(nets).await?),
+            (old, false) => {
+                if let Some(old) = old {
+                    old.stop().await;
+                }
+                let sup = Supervisor::spawn(self.config_for(p, hostname), nets);
+                if let Ok(mut m) = self.sups.write() {
+                    m.insert(p, sup);
+                }
+                Ok(true)
+            }
+        }
     }
 
     fn save(&self, list: &[NetworkAssignment]) -> anyhow::Result<()> {
@@ -196,12 +251,9 @@ impl Road {
     pub async fn wait_ready(&self, timeout: std::time::Duration) -> anyhow::Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         for a in self.assignments() {
-            let sup = if a.kind == NetKind::Relay {
-                self.relay_supervisor()
-            } else {
-                self.supervisor()
-            };
-            let sup = sup.ok_or_else(|| anyhow::anyhow!("road not started"))?;
+            let sup = self
+                .sup(Process::of(&a))
+                .ok_or_else(|| anyhow::anyhow!("road not started"))?;
             anyhow::ensure!(!sup.state().stopped_on_purpose, "road stopped on purpose");
             let cli = sup.cli(&hive_et::config::instance_name_for(&a.id));
             loop {
@@ -219,44 +271,6 @@ impl Road {
         Ok(())
     }
 
-    async fn apply_networks(
-        &self,
-        hostname: &str,
-        list: Vec<NetworkAssignment>,
-    ) -> anyhow::Result<bool> {
-        let existing = self.supervisor();
-        let same_host = self
-            .hostname
-            .read()
-            .map(|h| *h == hostname)
-            .unwrap_or(false);
-        match existing {
-            Some(sup) if same_host => Ok(sup.apply(list).await?),
-            _ => {
-                if let Some(old) = existing {
-                    old.stop().await;
-                }
-                if let Ok(mut h) = self.hostname.write() {
-                    *h = hostname.to_string();
-                }
-                let sup = Supervisor::spawn(
-                    SupervisorConfig {
-                        core_bin: self.paths.easytier_core(),
-                        cli_bin: self.paths.easytier_cli(),
-                        work_dir: self.paths.et_work(),
-                        rpc_port: self.cfg.rpc_port,
-                        options: self.options(hostname),
-                    },
-                    list,
-                );
-                if let Ok(mut s) = self.sup.write() {
-                    *s = Some(sup);
-                }
-                Ok(true)
-            }
-        }
-    }
-
     /// Start from the last saved assignments (boot, before the desk answers — plan §8.2).
     pub async fn resume(&self, hostname: &str) {
         let saved = self.assignments();
@@ -269,46 +283,35 @@ impl Road {
 
     /// 一键断开: stop the road but keep everything else running.
     pub async fn stop(&self) {
-        for s in [self.supervisor(), self.relay_supervisor()]
-            .into_iter()
-            .flatten()
-        {
+        for s in self.all_sups() {
             s.stop().await;
         }
     }
 
     pub async fn start(&self) {
-        for s in [self.supervisor(), self.relay_supervisor()]
-            .into_iter()
-            .flatten()
-        {
+        for s in self.all_sups() {
             s.start().await;
         }
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.supervisor()
+        self.sup(Process::Own)
             .is_some_and(|s| s.state().stopped_on_purpose)
     }
 
     /// CLI handle for one network (`main`, `cline:<c>`, `relay`).
     pub fn cli(&self, assignment_id: &str) -> Option<hive_et::cli::EtCli> {
-        let relay = self
+        let a = self
             .assignments()
-            .iter()
-            .any(|a| a.id == assignment_id && a.kind == NetKind::Relay);
-        if relay {
-            self.relay_supervisor()
-        } else {
-            self.supervisor()
-        }
-        .map(|s| s.cli(&hive_et::config::instance_name_for(assignment_id)))
+            .into_iter()
+            .find(|a| a.id == assignment_id)?;
+        self.sup(Process::of(&a))
+            .map(|s| s.cli(&hive_et::config::instance_name_for(assignment_id)))
     }
 
     /// Road status for heartbeats. `vps_hostname` = the S device id (see
     /// [`crate::agent::Agent::vps_hostname`]).
     pub async fn status(&self, vps_hostname: Option<String>) -> RoadStatus {
-        let sup = self.supervisor();
         let mode = if self.is_stopped() {
             RoadMode::Stopped
         } else if self.no_tun {
@@ -316,23 +319,12 @@ impl Road {
         } else {
             RoadMode::Tun
         };
-        let Some(sup) = sup else {
-            return RoadStatus {
-                mode,
-                et_version: None,
-                networks: vec![],
-            };
-        };
         let hints = PathHints { vps_hostname };
         let mut nets = Vec::new();
         let mut version = None;
         for a in self.assignments() {
-            let relay = a.kind == NetKind::Relay;
-            let Some(sup) = (if relay {
-                self.relay_supervisor()
-            } else {
-                Some(sup.clone())
-            }) else {
+            let process = Process::of(&a);
+            let Some(sup) = self.sup(process) else {
                 continue;
             };
             let cli = sup.cli(&hive_et::config::instance_name_for(&a.id));
@@ -355,7 +347,7 @@ impl Road {
             }
             let (peers, routes, connectors) =
                 tokio::join!(cli.peers(), cli.routes(), cli.connectors());
-            if version.is_none() && !relay {
+            if version.is_none() && process == Process::Own {
                 version = cli.node_info().await.ok().map(|n| n.version);
             }
             let running = peers.is_ok();
@@ -413,6 +405,33 @@ mod tests {
             revision,
             phase: AssignmentPhase::Active,
         }
+    }
+
+    #[test]
+    fn a_bs_private_lines_run_apart_from_its_main_network() {
+        let mut line = main(1, "hv-line");
+        line.id = "cline:c7-ab12".into();
+        line.kind = NetKind::CLine {
+            b: hive_proto::DeviceId::parse("b2-7f3a").unwrap(),
+            c: hive_proto::DeviceId::parse("c7-ab12").unwrap(),
+        };
+        let mut c_side = line.clone();
+        line.auth = RoadAuth::Secret {
+            network_secret: "LineSecret1".into(),
+        };
+        let mut relay = main(1, "hv-main");
+        relay.kind = NetKind::Relay;
+        assert_eq!(Process::of(&main(1, "hv-main")), Process::Own);
+        assert_eq!(
+            Process::of(&line),
+            Process::Lines,
+            "the B holds the line's secret"
+        );
+        c_side.auth = RoadAuth::Credential {
+            credential: "x".into(),
+        };
+        assert_eq!(Process::of(&c_side), Process::Own, "a C's only network");
+        assert_eq!(Process::of(&relay), Process::Relay);
     }
 
     #[tokio::test]

@@ -25,7 +25,11 @@ use hive_proto::signed::Signed;
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
-#[command(name = "hive-release", version, about = "Sign Hive release manifests with the update key")]
+#[command(
+    name = "hive-release",
+    version,
+    about = "Sign Hive release manifests with the update key"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -122,7 +126,12 @@ fn keygen(seed_file: &Path) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(seed_file)
-        .with_context(|| format!("{} already exists or cannot be created", seed_file.display()))?;
+        .with_context(|| {
+            format!(
+                "{} already exists or cannot be created",
+                seed_file.display()
+            )
+        })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

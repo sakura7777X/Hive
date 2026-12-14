@@ -279,7 +279,14 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
     }
     let admin = matches!(a.auth, RoadAuth::Secret { .. });
     if admin && let Some(cf) = &o.credential_file {
-        let _ = writeln!(t, "credential_file = {}", q(&cf.to_string_lossy()));
+        // One file per network: each instance keeps its own issued credentials, and
+        // several management instances in one process must not overwrite each other's.
+        let file = if instance == "main" {
+            cf.clone()
+        } else {
+            cf.with_file_name(format!("credentials-{instance}.json"))
+        };
+        let _ = writeln!(t, "credential_file = {}", q(&file.to_string_lossy()));
     }
 
     // ---- identity
@@ -549,14 +556,13 @@ mod tests {
         };
         line.ipv4 = "10.89.3.1/29".into();
         line.listeners = vec![];
-        let all = render_all(
-            &[main_member(), line],
-            &keyed(NodeOptions::new("b2-7f3a", false, 7443)),
-        )
-        .unwrap();
+        let mut o = keyed(NodeOptions::new("b2-7f3a", false, 7443));
+        o.credential_file = Some(PathBuf::from("/var/lib/hive/et/lines/credentials.json"));
+        let all = render_all(&[main_member(), line], &o).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[1].instance_name, "cline-c7-ab12");
         assert!(all[1].toml.contains("listeners = []"));
+        assert!(all[1].toml.contains("credentials-cline-c7-ab12.json"));
         assert!(
             all[1]
                 .env
