@@ -344,7 +344,7 @@ pub fn tick(ctx: &mut Ctx, request: Option<(&DeviceId, FallbackMode)>) -> Result
         };
         ctx.notify(key, &title, None, NotifyLevel::Warning)?;
     }
-    if request.is_some() || old != c.state {
+    if worth_auditing(&old, &c.state, request.is_some()) {
         ctx.audit(
             AuditKind::Fallback,
             request.map(|(id, _)| id),
@@ -359,10 +359,48 @@ pub fn tick(ctx: &mut Ctx, request: Option<(&DeviceId, FallbackMode)>) -> Result
     Ok(())
 }
 
+/// An audit entry for every request and every real change (on/off, mode). The reason and
+/// the time stamp also change when a quiet probe window ends; that is not a new event and
+/// used to leave a second "Relay disabled" entry (lab: docs/findings/easytier-netns-lab.md
+/// §14.2).
+fn worth_auditing(old: &FallbackState, new: &FallbackState, requested: bool) -> bool {
+    requested || old.enabled != new.enabled || old.mode != new.mode
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use FallbackMode::*;
+
+    #[test]
+    fn a_quiet_probe_window_end_is_not_audited() {
+        let off = FallbackState {
+            enabled: false,
+            mode: Auto,
+            since: Some(100),
+            reason: Some("Probe".into()),
+        };
+        let quiet = FallbackState {
+            reason: None,
+            since: Some(190),
+            ..off.clone()
+        };
+        assert!(!worth_auditing(&off, &quiet, false));
+        assert!(
+            worth_auditing(&off, &quiet, true),
+            "a request is always audited"
+        );
+        let on = FallbackState {
+            enabled: true,
+            ..off.clone()
+        };
+        assert!(worth_auditing(&off, &on, false));
+        let forced = FallbackState {
+            mode: ForceOff,
+            ..off.clone()
+        };
+        assert!(worth_auditing(&off, &forced, false));
+    }
 
     fn obs(pairs: &[(&str, i64)], holds: bool) -> Observation {
         Observation {
