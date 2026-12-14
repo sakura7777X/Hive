@@ -3,8 +3,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Loader2, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { LocalApi } from "../api/backend";
+import type { EnrollFailed } from "../api/types";
 import { Button, Textarea } from "../components/ui/primitives";
-import { humanDuration } from "../lib/utils";
+import { formatClock, humanDuration } from "../lib/utils";
 
 /** After this long, the waiting screen says what to do and offers a new code. */
 const LONG_WAIT_SECS = 30 * 60;
@@ -17,6 +18,13 @@ function inviteCode(raw: string): string {
   return raw.match(/HIVE(?:C|BADGE)?1-[A-Za-z0-9_\-\s]+/)?.[0].trim() ?? raw.trim();
 }
 
+/** What the desk said about the last request, while the form waits for a new code. */
+function failedText(f: EnrollFailed): string {
+  return f.reason === "rejected"
+    ? `上次的申请被拒绝了（${formatClock(f.at)}）。如果是误会，请找给你邀请码的人重新发一个。`
+    : `上次的邀请码在批准前过期了（${formatClock(f.at)}）。请找管理员重新要一个。`;
+}
+
 /** The agent answers in English (enroll.rs); say it in words the person can act on. */
 function enrollError(e: unknown): string {
   // fetch() itself failed: the local service, not the desk.
@@ -24,6 +32,7 @@ function enrollError(e: unknown): string {
   const m = e instanceof Error ? e.message : String(e);
   if (/not a Hive invite code|expected prefix|bad base64|damaged invite|invalid code/i.test(m))
     return "这不是一个完整的邀请码。请把管理员发来的整段邀请码原样复制过来再试。";
+  if (/rejected/i.test(m)) return "申请被拒绝了。如果是误会，请找给你邀请码的人重新发一个。";
   if (/expired/i.test(m)) return "这个邀请码已经过期了，请找管理员重新要一个。";
   if (/refused the enrollment/i.test(m)) return "前台没有接受这个邀请码：它可能已经用过、被收回或过期了。请找管理员重新要一个。";
   if (/already has a badge/i.test(m)) return "这台电脑已经加入过了。";
@@ -82,6 +91,9 @@ export function EnrollPage({ local, onReady }: { local: LocalApi; onReady: () =>
                 <p className="text-xs text-fg-3">粘贴管理员给你的邀请码</p>
               </div>
             </div>
+            {status?.enroll_failed && !error ? (
+              <p className="mb-3 rounded-[10px] bg-warn/10 px-3 py-2 text-[13px] leading-relaxed text-warn">{failedText(status.enroll_failed)}</p>
+            ) : null}
             {/* A code has no words to wrap at: break anywhere instead of at every "-". */}
             <Textarea
               value={raw}
@@ -128,7 +140,7 @@ function Waiting({ since, onAnother }: { since: number; onAnother: () => void })
         <h1 className="text-[17px] font-semibold">等待批准</h1>
         <p className="mt-1 text-[13px] leading-relaxed text-fg-3">
           {long
-            ? "已经等了很久。请联系给你邀请码的人，确认负责批准的设备在线；申请也可能被拒绝了，或者邀请码在批准前过期了。"
+            ? "已经等了很久。请联系给你邀请码的人，确认负责批准的设备在线。"
             : "申请已经送到。负责批准的设备一上线就会自动通过，通常几秒钟；它在休眠的话会等它醒来。"}
         </p>
         <p className="tnum mt-2 text-[11px] text-fg-4">{waited < 60 ? "刚刚送出" : `已等待 ${humanDuration(waited)}`}</p>
