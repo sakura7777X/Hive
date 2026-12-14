@@ -1,5 +1,6 @@
 mod devices;
 mod operations;
+mod rekey;
 mod storage;
 mod web;
 
