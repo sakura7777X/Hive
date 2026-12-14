@@ -273,6 +273,27 @@ pub struct LocalStatus {
     /// Waiting for a badge after enrolling.
     pub pending_since: Option<UnixTime>,
     pub update: Option<LocalUpdate>,
+    /// The last enrollment ended without a badge: the desk said it was turned down or ran
+    /// out before approval. Cleared by the next code. Absent from older agents.
+    #[serde(default)]
+    pub enroll_failed: Option<EnrollFailed>,
+}
+
+/// How a main-network enrollment ended without a badge (`EnrollState::Rejected` / `Expired`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollFailed {
+    pub reason: EnrollFailReason,
+    /// When the agent learned it.
+    pub at: UnixTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnrollFailReason {
+    /// The approving A turned it down.
+    Rejected,
+    /// The invite ran out before anyone approved it.
+    Expired,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
