@@ -87,10 +87,14 @@ pub fn net_status(
             device: DeviceId::parse(&r.hostname).ok(),
             ipv4: r.ipv4.clone(),
             path: classify(r, hints),
-            latency_ms: peer
-                .and_then(|p| p.latency_ms)
-                .or(r.path_latency_ms)
-                .map(|x| x.round().max(0.0) as u32),
+            // `peer list` latency is real only for neighbours; for relayed peers v2.6.4
+            // shows placeholders like 501 / 1000 ms (lab §3), so use the route's estimate.
+            latency_ms: if r.path_len <= 1 {
+                peer.and_then(|p| p.latency_ms).or(r.path_latency_ms)
+            } else {
+                r.path_latency_ms
+            }
+            .map(|x| x.round().max(0.0) as u32),
             loss_pct: peer.and_then(|p| p.loss_rate).map(|x| x as f32),
         });
     }

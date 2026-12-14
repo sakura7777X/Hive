@@ -307,8 +307,11 @@ impl Task {
             .arg(format!("127.0.0.1:{}", self.cfg.rpc_port))
             .arg("--rpc-portal-whitelist")
             .arg("127.0.0.1/32")
+            // Errors only: at `warn` v2.6.4 logs every relayed packet in secure mode
+            // ("packet is already encrypted", ~50 lines/s with raw bytes) and every
+            // reconnect attempt (lab: docs/findings/easytier-netns-lab.md §3, §7).
             .arg("--console-log-level")
-            .arg("warn");
+            .arg("error");
         if let Some(cred) = self.rendered.iter().find(|r| r.uses_credential) {
             c.arg("--network-name").arg(&cred.network_name);
         }
@@ -359,7 +362,15 @@ impl Task {
                 // ring still shows something else.
                 let mut keys: VecDeque<String> = VecDeque::with_capacity(16);
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let clean = scrub(&line).trim_end().to_string();
+                    let mut clean = scrub(&line).trim_end().to_string();
+                    if clean.len() > 400 {
+                        let cut = (0..=400)
+                            .rev()
+                            .find(|&i| clean.is_char_boundary(i))
+                            .unwrap_or(0);
+                        clean.truncate(cut);
+                        clean.push('…');
+                    }
                     tracing::debug!(target: "easytier", "{clean}");
                     let key = repeat_key(&clean);
                     if keys.contains(&key) {
