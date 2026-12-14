@@ -12,6 +12,7 @@ import type {
   FileListing,
   FolderRef,
   GrantList,
+  HeldItem,
   InboxItem,
   LocalSettings,
   LocalStatus,
@@ -76,6 +77,8 @@ export interface Backend {
   device(id: string): Promise<DeviceDetail>;
   metrics(id: string, range: "24h" | "30d"): Promise<MetricsPoint[]>;
   inbox(): Promise<InboxItem[]>;
+  holds(): Promise<HeldItem[]>;
+  releaseHold(id: number, release: boolean): Promise<void>;
   activity(q: { device?: string; kind?: string; before?: number; limit?: number }): Promise<ActivityPage>;
 
   setMeta(device: string, patch: MetaPatch): Promise<void>;

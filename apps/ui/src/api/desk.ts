@@ -27,6 +27,7 @@ import type {
   FileListing,
   FolderRef,
   GrantList,
+  HeldItem,
   InboxItem,
   MetricsPoint,
   ProcessInfo,
@@ -182,6 +183,10 @@ export class DeskBackend implements Backend {
   device = (id: string) => this.get<DeviceDetail>(`/devices/${encodeURIComponent(id)}`);
   metrics = (id: string, range: "24h" | "30d") => this.get<MetricsPoint[]>(`/devices/${encodeURIComponent(id)}/metrics?range=${range}`);
   inbox = () => this.get<InboxItem[]>("/inbox");
+  holds = () => this.get<HeldItem[]>("/holds");
+  releaseHold = async (id: number, release: boolean) => {
+    await this.call("server", "held.release", { held_id: id, release });
+  };
   activity = (q: { device?: string; kind?: string; before?: number; limit?: number }) => {
     const p = new URLSearchParams();
     for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") p.set(k, String(v));

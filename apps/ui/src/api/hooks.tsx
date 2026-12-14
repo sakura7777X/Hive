@@ -59,6 +59,9 @@ function LiveEvents() {
           if (e.notification.level !== "info") {
             toast(e.notification.title, { description: e.notification.body });
           }
+          if (e.notification.kind === "held") {
+            void qc.invalidateQueries({ queryKey: ["holds"] });
+          }
           break;
         case "inbox":
           void qc.invalidateQueries({ queryKey: ["inbox"] });
@@ -97,6 +100,11 @@ export function useDevice(id: string) {
 export function useInbox() {
   const b = useBackend();
   return useQuery({ queryKey: ["inbox"], queryFn: () => b.inbox(), refetchInterval: 30_000 });
+}
+
+export function useHolds(enabled: boolean) {
+  const b = useBackend();
+  return useQuery({ queryKey: ["holds"], queryFn: () => b.holds(), enabled, refetchInterval: enabled ? 30_000 : false });
 }
 
 export function useActivity(q: { device?: string; kind?: string }) {
