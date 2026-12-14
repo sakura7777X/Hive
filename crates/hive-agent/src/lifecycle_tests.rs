@@ -646,3 +646,16 @@ async fn a_wait_that_times_out_reports_an_answer_saved_meanwhile() {
     let late = enroll::poll_pending(&agent, Some(Duration::ZERO)).await;
     assert!(late.unwrap_err().to_string().contains("rejected"));
 }
+
+#[tokio::test]
+async fn a_device_reads_its_own_status_and_processes_without_a_letter() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let agent = empty(dir.path());
+    let me = manager(&agent).device_id;
+    // No desk and no road here: a letter to ourselves could not even be sent, and on the
+    // real network it was refused for lack of a grant from ourselves (`hive status me`: 403).
+    let s = crate::ops::status(&agent, &me).await.unwrap();
+    assert_eq!(s["device_id"].as_str(), Some(me.as_str()));
+    let ps = crate::ops::ps(&agent, &me, Some(3)).await.unwrap();
+    assert!(!ps.is_empty() && ps.len() <= 3);
+}

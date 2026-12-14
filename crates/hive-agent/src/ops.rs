@@ -49,11 +49,33 @@ pub async fn simple(
     into_result(outgoing::send(agent, &t, letter).await?)
 }
 
+/// This device's own status: the answer a `status.get` letter gets.
+pub async fn own_status(agent: &Agent) -> serde_json::Value {
+    let metrics = agent
+        .last_metrics
+        .lock()
+        .ok()
+        .and_then(|m| m.clone())
+        .unwrap_or_default();
+    serde_json::to_value(agent.heartbeat(metrics).await).unwrap_or_default()
+}
+
+/// This device's own process list: the answer a `ps.list` letter gets.
+pub async fn own_processes(limit: Option<u32>) -> anyhow::Result<Vec<ProcessInfo>> {
+    let limit = limit.unwrap_or(50).min(500) as usize;
+    Ok(tokio::task::spawn_blocking(move || crate::exec::process_list(limit)).await?)
+}
+
 pub async fn ps(
     agent: &Arc<Agent>,
     to: &DeviceId,
     limit: Option<u32>,
 ) -> anyhow::Result<Vec<ProcessInfo>> {
+    // Our own device needs no letter: a letter to ourselves is refused for lack of a grant
+    // from ourselves (`hive ps me` answered 403 on the real network).
+    if to == &my_id(agent)? {
+        return own_processes(limit).await;
+    }
     let v = simple(
         agent,
         to,
@@ -66,6 +88,9 @@ pub async fn ps(
 }
 
 pub async fn status(agent: &Arc<Agent>, to: &DeviceId) -> anyhow::Result<serde_json::Value> {
+    if to == &my_id(agent)? {
+        return Ok(own_status(agent).await);
+    }
     simple(
         agent,
         to,
