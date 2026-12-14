@@ -124,7 +124,7 @@ pub(crate) async fn relay_exec(
         .await
     {
         Ok(DeskAnswer::Reply { reply, .. }) => reply,
-        Ok(DeskAnswer::Desk(_)) => anyhow::bail!("command submission refused"),
+        Ok(DeskAnswer::Desk(d)) => return Err(relay_exec_refused(d)),
         Err(_) => loop {
             anyhow::ensure!(start.elapsed() < budget, "command result timed out");
             if agent.desk.is_connected()
@@ -174,5 +174,47 @@ pub fn into_result(r: Reply) -> anyhow::Result<serde_json::Value> {
             .error
             .unwrap_or_else(|| crate::dispatch::err(ErrorCode::Internal, "failed"))
             .into())
+    }
+}
+
+fn relay_exec_refused(d: hive_proto::envelope::DeskReply) -> anyhow::Error {
+    match d.error {
+        Some(err) => crate::dispatch::err(err.code, "command submission refused").into(),
+        None => anyhow::anyhow!("command submission refused"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hive_proto::envelope::{DeskReply, ErrorBody};
+
+    #[test]
+    fn relay_exec_refusal_keeps_typed_code_without_echoing_desk_message() {
+        let reply = DeskReply {
+            in_reply_to: hive_crypto::new_nonce(),
+            ok: false,
+            error: Some(ErrorBody {
+                code: ErrorCode::NeedsGrant,
+                message: "desk internal detail".into(),
+            }),
+            result: serde_json::Value::Null,
+        };
+        let err = relay_exec_refused(reply);
+        let typed = err
+            .downcast_ref::<ErrorBody>()
+            .expect("error should retain typed ErrorBody");
+        assert_eq!(typed.code, ErrorCode::NeedsGrant);
+        assert_eq!(typed.message, "command submission refused");
+        assert!(!err.to_string().contains("desk internal detail"));
+
+        let untyped = relay_exec_refused(DeskReply {
+            in_reply_to: hive_crypto::new_nonce(),
+            ok: false,
+            error: None,
+            result: serde_json::Value::Null,
+        });
+        assert!(untyped.downcast_ref::<ErrorBody>().is_none());
+        assert_eq!(untyped.to_string(), "command submission refused");
     }
 }

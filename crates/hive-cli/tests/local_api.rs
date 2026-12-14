@@ -185,6 +185,10 @@ fn exec_stream(request: &Value) -> Response {
             return "{\"t\":\"error\",\"code\":\"needs_grant\",\"message\":\"secret-ish\"}\n"
                 .into_response();
         }
+        "forbidden" => {
+            return "{\"t\":\"error\",\"code\":\"forbidden\",\"message\":\"secret-ish\"}\n"
+                .into_response();
+        }
         "short" => return "{\"t\":\"started\",\"pid\":12}\n".into_response(),
         "relay" => return exit.to_string().into_response(),
         _ => (),
@@ -279,9 +283,46 @@ async fn both_exec_paths_and_stream_failures() {
     // A refusal says what to do next and never echoes the agent's message.
     let out = api.run(&["exec", "denied", "--", "df"], 1).await;
     let err = String::from_utf8(out.stderr).unwrap();
+    let expected_hint = "hive request denied --exec --ttl 1h --reason \"<原因>\"";
     assert!(err.contains("没有在 denied 上执行命令的权限"), "{err}");
-    assert!(err.contains("hive request denied --exec"), "{err}");
+    assert!(err.contains(expected_hint), "{err}");
     assert!(!err.contains("secret-ish"), "{err}");
+
+    // A policy prohibition does not suggest requesting a grant.
+    let out = api.run(&["exec", "forbidden", "--", "df"], 1).await;
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("没有在 forbidden 上执行命令的权限"), "{err}");
+    assert!(!err.contains("hive request"), "{err}");
+    assert!(!err.contains("secret-ish"), "{err}");
+}
+
+#[tokio::test]
+async fn exec_needs_grant_hint_is_accepted_by_request_validation() {
+    let mut api = Fake::start().await;
+    let out = api.run(&["exec", "denied", "--", "df"], 1).await;
+    api.take(Method::POST, "/cli/v1/exec");
+    let err = String::from_utf8(out.stderr).unwrap();
+    let start = err
+        .find("hive request ")
+        .expect("needs_grant error must include a request example");
+    let after = &err[start + "hive ".len()..];
+    let end = after
+        .find(" 申请")
+        .expect("needs_grant example should end before ' 申请'");
+    let args: Vec<String> = after[..end]
+        .split_whitespace()
+        .map(|s| s.trim_matches('"').to_owned())
+        .collect();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    api.run(&arg_refs, 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/ui/v1/requests").json(),
+        json!({
+            "to": "denied",
+            "kind": { "kind": "access", "scopes": ["exec"], "ttl_secs": 3600 },
+            "reason": "<原因>"
+        })
+    );
 }
 
 #[tokio::test]

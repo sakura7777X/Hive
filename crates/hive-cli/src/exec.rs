@@ -75,9 +75,10 @@ impl Exec {
             if event["t"] == "error" {
                 let dev = &self.dev;
                 bail!(match event["code"].as_str() {
-                    Some("forbidden" | "needs_grant") => format!(
-                        "没有在 {dev} 上执行命令的权限；可以用 hive request {dev} --exec 申请"
+                    Some("needs_grant") => format!(
+                        "没有在 {dev} 上执行命令的权限；可以用 hive request {dev} --exec --ttl 1h --reason \"<原因>\" 申请"
                     ),
+                    Some("forbidden") => format!("没有在 {dev} 上执行命令的权限"),
                     Some("unavailable" | "timeout") => format!("连不上 {dev}，请检查它是否在线"),
                     Some("not_found") => format!("找不到设备 {dev} 或要执行的程序"),
                     _ => "exec 失败，请检查设备连接、程序和执行权限".to_owned(),
