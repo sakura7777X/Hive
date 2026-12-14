@@ -94,6 +94,9 @@ impl Paths {
             std::fs::create_dir_all(d)?;
         }
         harden_dir(&self.state);
+        // EasyTier writes its configs and pass cards (credentials.json) here with its own
+        // umask; keep the directory owner-only as a second fence (0755 on the real servers).
+        harden_dir(&self.et_work());
         Ok(())
     }
 }
