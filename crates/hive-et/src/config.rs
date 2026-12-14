@@ -10,10 +10,34 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use hive_proto::net::{NetworkAssignment, RelayData, RoadAuth};
+use hive_proto::net::{NetKind, NetworkAssignment, RelayData, RoadAuth};
 use zeroize::Zeroizing;
 
 use crate::EtError;
+
+/// EasyTier hostname of the VPS's standby relay node (decision D-07, revised). Paths whose
+/// next hop is this node are "through the fallback".
+pub const RELAY_HOSTNAME: &str = "hive-relay";
+
+/// The secure-mode key pair of a node that holds the network secret (standard base64).
+///
+/// EasyTier v2.6.4 completes `[secure_mode]` with a random key pair only for command-line
+/// options (`--secure-mode`, `--credential`); a TOML file with just `enabled = true` keeps
+/// both keys empty and every connection fails with "local private key is not set"
+/// (`docs/findings/easytier-netns-lab.md` §2.1). So we write both keys ourselves.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecureKey {
+    pub private_b64: Zeroizing<String>,
+    pub public_b64: String,
+}
+
+impl std::fmt::Debug for SecureKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecureKey")
+            .field("public_b64", &self.public_b64)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Per-device options that are not part of the assignment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,8 +46,9 @@ pub struct NodeOptions {
     pub hostname: String,
     /// Run without a virtual adapter (containers without root).
     pub no_tun: bool,
-    /// Local SOCKS5 port (bound to 127.0.0.1) — how no-TUN nodes reach peers.
-    pub socks5_port: Option<u16>,
+    /// No-TUN nodes reach peers through a local SOCKS5 proxy (bound to 127.0.0.1), one per
+    /// network: [`socks5_port`] of this base (the agent's peer port) and the network's address.
+    pub socks5_base: Option<u16>,
     /// Inbound TCP ports the road may reach. `None` = EasyTier default (all).
     pub tcp_whitelist: Option<Vec<u16>>,
     /// Inbound UDP ports the road may reach. `None` = EasyTier default (all).
@@ -38,6 +63,8 @@ pub struct NodeOptions {
     pub disable_p2p: bool,
     /// `None` = EasyTier's default STUN servers; `Some(vec![])` = none.
     pub stun_servers: Option<Vec<String>>,
+    /// Key pair for networks this node joins with the secret in secure mode (required there).
+    pub secure_key: Option<SecureKey>,
 }
 
 impl NodeOptions {
@@ -46,7 +73,7 @@ impl NodeOptions {
         Self {
             hostname: hostname.into(),
             no_tun,
-            socks5_port: no_tun.then_some(hive_proto::limits::PEER_API_PORT + 3),
+            socks5_base: no_tun.then_some(peer_port),
             // D-19: on no-TUN nodes every localhost service would be reachable; allow only the agent.
             tcp_whitelist: no_tun.then(|| vec![peer_port]),
             // Port 9 (discard) effectively closes UDP while keeping the list non-empty.
@@ -56,7 +83,39 @@ impl NodeOptions {
             credential_file: None,
             disable_p2p: false,
             stun_servers: None,
+            secure_key: None,
         }
+    }
+
+    /// The standby relay: no adapter, no address, nothing local to reach, no SOCKS5.
+    /// `bind_device = false` because it meets the VPS's main node over loopback.
+    pub fn relay() -> Self {
+        Self {
+            hostname: RELAY_HOSTNAME.into(),
+            no_tun: true,
+            socks5_base: None,
+            tcp_whitelist: None,
+            udp_whitelist: None,
+            disable_upnp: true,
+            bind_device: Some(false),
+            credential_file: None,
+            disable_p2p: false,
+            stun_servers: None,
+            secure_key: None,
+        }
+    }
+}
+
+/// The local SOCKS5 port through which a no-TUN device reaches the network that `ipv4`
+/// belongs to (lab §6.5). Each EasyTier instance runs its own proxy, so a B's private lines
+/// (10.89.<slot>.0/29) get `peer_port + 100 + slot`; the main network gets `peer_port + 3`.
+/// The renderer (with the network's own address) and the agent's peer client (with the
+/// destination's address) both use this, so they always agree (review F-21, F-30).
+pub fn socks5_port(peer_port: u16, ipv4: &str) -> u16 {
+    let ip = ipv4.split('/').next().unwrap_or_default();
+    match ip.parse::<std::net::Ipv4Addr>().map(|a| a.octets()) {
+        Ok([10, 89, slot, _]) => peer_port.saturating_add(100 + u16::from(slot)),
+        _ => peer_port.saturating_add(3),
     }
 }
 
@@ -162,7 +221,14 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
             "network name must be [A-Za-z0-9_-]".into(),
         ));
     }
-    if a.ipv4.parse::<std::net::Ipv4Addr>().is_ok() || !a.ipv4.contains('/') {
+    let relay = a.kind == NetKind::Relay;
+    if relay {
+        if !a.ipv4.is_empty() || matches!(a.auth, RoadAuth::Credential { .. }) {
+            return Err(EtError::InvalidAssignment(
+                "the standby relay has no address and holds the network secret".into(),
+            ));
+        }
+    } else if a.ipv4.parse::<std::net::Ipv4Addr>().is_ok() || !a.ipv4.contains('/') {
         return Err(EtError::InvalidAssignment(
             "ipv4 must include a prefix, e.g. 10.88.0.5/24".into(),
         ));
@@ -172,17 +238,22 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
     let mut t = String::new();
 
     // ---- top-level keys (must come before any table)
+    // No revision here: the supervisor restarts EasyTier whenever the rendered text changes,
+    // and a new revision with the same settings must not do that (review F-02).
     let _ = writeln!(
         t,
-        "# Generated by hive-et for assignment {:?} revision {}. Do not edit.",
-        a.id, a.revision
+        "# Generated by hive-et for assignment {:?}. Do not edit.",
+        a.id
     );
     let _ = writeln!(t, "instance_name = {}", q(&instance));
     let _ = writeln!(t, "hostname = {}", q(&o.hostname));
-    let _ = writeln!(t, "ipv4 = {}", q(&a.ipv4));
+    if !relay {
+        let _ = writeln!(t, "ipv4 = {}", q(&a.ipv4));
+    }
     let _ = writeln!(t, "dhcp = false");
     let _ = writeln!(t, "listeners = {}", q_list(a.listeners.iter().cloned()));
-    if let Some(p) = o.socks5_port {
+    if let Some(base) = o.socks5_base.filter(|_| !relay) {
+        let p = socks5_port(base, &a.ipv4);
         let _ = writeln!(
             t,
             "socks5_proxy = {}",
@@ -248,13 +319,22 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
 
     // ---- secure mode (credential members get it from ET_CREDENTIAL instead)
     if a.secure_mode && admin {
+        let Some(k) = &o.secure_key else {
+            return Err(EtError::InvalidAssignment(
+                "secure mode with the network secret needs a key pair (EasyTier v2.6.4 does not generate one from TOML)".into(),
+            ));
+        };
+        let key = env_key("HIVE_ET_KEY", &instance);
         let _ = writeln!(t, "\n[secure_mode]");
         let _ = writeln!(t, "enabled = true");
+        let _ = writeln!(t, "local_private_key = {}", q(&format!("${{{key}}}")));
+        let _ = writeln!(t, "local_public_key = {}", q(&k.public_b64));
+        env.push((key, k.private_b64.clone()));
     }
 
     // ---- flags
     let _ = writeln!(t, "\n[flags]");
-    let _ = writeln!(t, "no_tun = {}", o.no_tun);
+    let _ = writeln!(t, "no_tun = {}", o.no_tun || relay);
     let _ = writeln!(t, "private_mode = {}", a.private_mode);
     let _ = writeln!(t, "disable_upnp = {}", o.disable_upnp);
     if a.relay_data == RelayData::ControlOnly {
@@ -323,6 +403,14 @@ mod tests {
     use super::*;
     use hive_proto::net::{AssignmentPhase, BootstrapPeer, NetKind};
 
+    fn keyed(mut o: NodeOptions) -> NodeOptions {
+        o.secure_key = Some(SecureKey {
+            private_b64: Zeroizing::new("UFJJVktFWQ==".into()),
+            public_b64: "UFVCS0VZ".into(),
+        });
+        o
+    }
+
     fn main_member() -> NetworkAssignment {
         NetworkAssignment {
             id: "main".into(),
@@ -388,7 +476,7 @@ mod tests {
         };
         a.relay_data = RelayData::ControlOnly;
         a.relay_network_whitelist = Some(vec!["hv-c1aaaa".into(), "hv-c2bbbb".into()]);
-        let mut o = NodeOptions::new("s1-0001", true, 7443);
+        let mut o = keyed(NodeOptions::new("s1-0001", true, 7443));
         o.credential_file = Some(PathBuf::from("/var/lib/hive/et/credentials.json"));
         let r = render(&a, &o).unwrap();
         assert!(!r.uses_credential);
@@ -398,6 +486,19 @@ mod tests {
         );
         assert!(!r.toml.contains("AbC123xyz"));
         assert!(r.toml.contains("[secure_mode]\nenabled = true"));
+        // Both keys: EasyTier v2.6.4 does not generate them from TOML. Private one by env.
+        assert!(r.toml.contains(
+            "local_private_key = \"${HIVE_ET_KEY_MAIN}\"\nlocal_public_key = \"UFVCS0VZ\""
+        ));
+        assert!(!r.toml.contains("UFJJVktFWQ"));
+        assert!(
+            r.env
+                .iter()
+                .any(|(k, v)| k == "HIVE_ET_KEY_MAIN" && v.as_str() == "UFJJVktFWQ==")
+        );
+        assert!(!format!("{o:?}").contains("UFJJVktFWQ"));
+        // Without a key pair the secret holder would never connect: refuse.
+        assert!(render(&a, &NodeOptions::new("s1-0001", true, 7443)).is_err());
         assert!(r.toml.contains("disable_relay_data = true"));
         assert!(
             r.toml
@@ -450,7 +551,7 @@ mod tests {
         line.listeners = vec![];
         let all = render_all(
             &[main_member(), line],
-            &NodeOptions::new("b2-7f3a", false, 7443),
+            &keyed(NodeOptions::new("b2-7f3a", false, 7443)),
         )
         .unwrap();
         assert_eq!(all.len(), 2);
@@ -462,6 +563,76 @@ mod tests {
                 .iter()
                 .any(|(k, _)| k == "HIVE_ET_SECRET_CLINE_C7_AB12")
         );
+    }
+
+    #[test]
+    fn standby_relay_renders_without_address() {
+        let mut a = main_member();
+        a.id = "relay".into();
+        a.kind = NetKind::Relay;
+        a.auth = RoadAuth::Secret {
+            network_secret: "AbC123xyz".into(),
+        };
+        a.ipv4 = String::new();
+        a.private_mode = false;
+        a.listeners = vec!["tcp://0.0.0.0:11020".into()];
+        a.peers = vec![BootstrapPeer {
+            uri: "tcp://127.0.0.1:11010".into(),
+            public_key: None,
+        }];
+        a.relay_network_whitelist = Some(vec!["hv-c1aaaa".into()]);
+        let r = render(&a, &keyed(NodeOptions::relay())).unwrap();
+        assert!(!r.toml.contains("ipv4 ="));
+        assert!(r.toml.contains("hostname = \"hive-relay\""));
+        assert!(r.toml.contains("no_tun = true"));
+        assert!(r.toml.contains("bind_device = false"));
+        assert!(!r.toml.contains("disable_relay_data"));
+        assert!(!r.toml.contains("socks5_proxy"));
+        assert!(r.toml.contains("relay_network_whitelist = \"hv-c1aaaa\""));
+        assert!(!r.toml.contains("AbC123xyz"));
+        let parsed: toml::Table = r.toml.parse().expect("valid toml");
+        assert_eq!(parsed["flags"]["private_mode"].as_bool(), Some(false));
+        // An address or a credential is a mistake for the relay.
+        let mut bad = a.clone();
+        bad.ipv4 = "10.88.0.9/24".into();
+        assert!(render(&bad, &keyed(NodeOptions::relay())).is_err());
+    }
+
+    #[test]
+    fn a_new_revision_alone_renders_the_same() {
+        let o = NodeOptions::new("b2-7f3a", false, 7443);
+        let mut a = main_member();
+        let first = render(&a, &o).unwrap();
+        a.revision += 5;
+        assert_eq!(render(&a, &o).unwrap(), first);
+        a.ipv4 = "10.88.0.6/24".into();
+        assert_ne!(render(&a, &o).unwrap(), first);
+    }
+
+    #[test]
+    fn each_network_gets_its_own_proxy_port() {
+        assert_eq!(socks5_port(7443, "10.88.0.5/24"), 7446);
+        assert_eq!(socks5_port(7443, "10.88.0.9"), 7446);
+        assert_eq!(socks5_port(7443, "10.89.3.1/29"), 7546);
+        assert_eq!(
+            socks5_port(7443, "10.89.3.2"),
+            7546,
+            "B's side and C's address agree"
+        );
+        assert_ne!(socks5_port(7443, "10.89.4.1/29"), 7546);
+        let mut line = main_member();
+        line.id = "cline:c7-ab12".into();
+        line.ipv4 = "10.89.3.1/29".into();
+        line.auth = RoadAuth::Secret {
+            network_secret: "LineSecret1".into(),
+        };
+        let all = render_all(
+            &[main_member(), line],
+            &keyed(NodeOptions::new("b2", true, 7443)),
+        )
+        .unwrap();
+        assert!(all[0].toml.contains("socks5://127.0.0.1:7446"));
+        assert!(all[1].toml.contains("socks5://127.0.0.1:7546"));
     }
 
     #[test]

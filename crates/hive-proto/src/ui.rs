@@ -91,7 +91,7 @@ pub struct InboxItem {
     pub state: InboxState,
     pub from_name: String,
     pub to_name: String,
-    /// True when this item is in the owner's inbox as a copy (D-07).
+    /// True when this item is in the owner's inbox as a copy (D-05).
     pub cc_owner: bool,
     pub received_at: UnixTime,
 }

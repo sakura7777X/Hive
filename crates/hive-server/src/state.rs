@@ -2,7 +2,7 @@ use crate::{
     audit,
     config::Config,
     db::{self, Db},
-    mailbox::Waiting,
+    mailbox::{Completions, Waiting},
     now,
     road::RoadAdmin,
 };
@@ -29,10 +29,14 @@ pub struct AppState {
     pub live: Mutex<HashMap<DeviceId, Channel>>,
     pub waiting: Mutex<HashMap<u64, Waiting>>,
     pub uploads: Arc<Mutex<HashMap<u64, String>>>,
+    pub completions: Mutex<Completions>,
     pub events: broadcast::Sender<UiEvent>,
     pub rates: Mutex<HashMap<String, (i64, u32)>>,
     pub pins: Arc<tokio::sync::Semaphore>,
     pub cleanup: tokio::sync::Notify,
+    /// When this process started (unix seconds). Devices are still reconnecting for a while
+    /// after a restart; the standby relay switch waits for them before switching off.
+    pub started_at: i64,
     // Windows must close the SQLite handle before removing its temporary directory.
     #[cfg(test)]
     pub test_dir: Option<tempfile::TempDir>,
@@ -62,10 +66,12 @@ impl AppState {
             live: Mutex::default(),
             waiting: Mutex::default(),
             uploads: Arc::default(),
+            completions: Mutex::default(),
             events: broadcast::channel(256).0,
             rates: Mutex::default(),
             pins: Arc::new(tokio::sync::Semaphore::new(2)),
             cleanup: tokio::sync::Notify::new(),
+            started_at: crate::now(),
             #[cfg(test)]
             test_dir: None,
         }))

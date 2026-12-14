@@ -10,11 +10,12 @@ use hive_proto::files::{
     DeleteParams, FileOp, Folder, GetParams, ListParams, PutParams, PutResult, SealedFile,
 };
 use hive_proto::ids::{DeviceId, Recipient};
+use hive_proto::limits::{RELAY_FILE_MAX, RELAY_SEALED_MAX};
 use hive_proto::policy::{Capability, files_capability};
 use hive_proto::ui::FileListing;
 use sha2::{Digest, Sha256};
 
-use crate::agent::Agent;
+use crate::agent::{Agent, BusyGuard};
 use crate::desk::DeskAnswer;
 use crate::outgoing::{self, Target, build, grant_for, into_result};
 
@@ -137,6 +138,18 @@ pub async fn put(
     path: String,
     data: Vec<u8>,
 ) -> anyhow::Result<PutResult> {
+    let busy = agent.busy.transfer().await;
+    put_during(agent, to, folder, path, data, &busy).await
+}
+
+pub(crate) async fn put_during(
+    agent: &Arc<Agent>,
+    to: &DeviceId,
+    folder: Folder,
+    path: String,
+    data: Vec<u8>,
+    _busy: &BusyGuard,
+) -> anyhow::Result<PutResult> {
     let me = my_id(agent)?;
     let sha = hex::encode(Sha256::digest(&data));
     if to == &me {
@@ -190,7 +203,7 @@ pub async fn put(
         }
     }
     anyhow::ensure!(
-        data.len() as u64 <= hive_proto::limits::RELAY_FILE_MAX,
+        data.len() as u64 <= RELAY_FILE_MAX,
         "file too large for the front desk while the road is down"
     );
     let enc = agent
@@ -222,6 +235,17 @@ pub async fn get(
     to: &DeviceId,
     folder: Folder,
     path: String,
+) -> anyhow::Result<Vec<u8>> {
+    let busy = agent.busy.transfer().await;
+    get_during(agent, to, folder, path, &busy).await
+}
+
+pub(crate) async fn get_during(
+    agent: &Arc<Agent>,
+    to: &DeviceId,
+    folder: Folder,
+    path: String,
+    _busy: &BusyGuard,
 ) -> anyhow::Result<Vec<u8>> {
     let me = my_id(agent)?;
     if to == &me {
@@ -263,15 +287,14 @@ pub async fn get(
         DeskAnswer::Reply { reply, body } => {
             into_result(hive_crypto::verify_reply(&reply, &t.pubkey, &letter_id)?)?;
             let raw = body.ok_or_else(|| anyhow::anyhow!("no file in the answer"))?;
+            anyhow::ensure!(raw.len() <= RELAY_SEALED_MAX, "oversized relay payload");
             let sealed: SealedFile = serde_json::from_slice(&raw)?;
             let id = agent
                 .identity()
                 .ok_or_else(|| anyhow::anyhow!("not set up"))?;
-            Ok(hive_crypto::seal::open(
-                &id.enc,
-                &sealed,
-                letter_id.as_str().as_bytes(),
-            )?)
+            let data = hive_crypto::seal::open(&id.enc, &sealed, letter_id.as_str().as_bytes())?;
+            anyhow::ensure!(data.len() as u64 <= RELAY_FILE_MAX, "oversized relay file");
+            Ok(data)
         }
         DeskAnswer::Desk(d) => anyhow::bail!(
             "front desk: {}",
@@ -287,11 +310,15 @@ pub async fn exec(
     params: ExecParams,
     mut on_event: impl FnMut(ExecEvent) + Send,
 ) -> anyhow::Result<ExecResult> {
+    let _busy = agent.busy.exec().await;
     let t = outgoing::target(agent, to)?;
     let grant = grant_for(agent, to, Capability::Exec);
     let ttl = params
         .timeout_secs
-        .map(|s| (s as i64 + 60).min(hive_proto::limits::ENVELOPE_MAX_TTL_SECS))
+        .map(|s| {
+            s.saturating_add(60)
+                .min(hive_proto::limits::ENVELOPE_MAX_TTL_SECS as u64) as i64
+        })
         .unwrap_or(120);
     let letter = build(
         agent,
@@ -313,12 +340,12 @@ pub async fn exec(
             })
             .await;
         match (res, result) {
-            (Ok(()), Some(r)) => return Ok(r),
+            (_, Some(r)) => return Ok(r),
             (Ok(()), None) => anyhow::bail!("the command ended without a result"),
             (Err(e), _) => tracing::info!("road exec on {to} failed ({e}); using the front desk"),
         }
     }
-    let v = into_result(outgoing::send(agent, &t, letter).await?)?;
+    let v = into_result(outgoing::relay_exec(agent, &t, letter, &params).await?)?;
     let r: ExecResult = serde_json::from_value(v)?;
     on_event(ExecEvent::Exit { result: r.clone() });
     Ok(r)

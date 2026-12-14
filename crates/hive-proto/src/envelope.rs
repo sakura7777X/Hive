@@ -66,6 +66,10 @@ pub enum Action {
     #[serde(rename = "net.reconnect")]
     NetReconnect,
     // --- addressed to the front desk (`to: "server"`) ---
+    #[serde(rename = "exec.result")]
+    ExecResult,
+    #[serde(rename = "request.sync")]
+    RequestSync,
     #[serde(rename = "meta.set")]
     MetaSet,
     #[serde(rename = "invite.register")]
@@ -103,7 +107,9 @@ impl Action {
             // (see `grant` module), not by the matrix.
             Action::RequestDecide | Action::GrantDeliver => return None,
             // Server-addressed actions are checked by the front desk.
-            Action::MetaSet
+            Action::ExecResult
+            | Action::RequestSync
+            | Action::MetaSet
             | Action::InviteRegister
             | Action::RolloutStart
             | Action::WebInvite
@@ -122,7 +128,9 @@ impl Action {
     pub fn is_server_action(self) -> bool {
         matches!(
             self,
-            Action::MetaSet
+            Action::ExecResult
+                | Action::RequestSync
+                | Action::MetaSet
                 | Action::InviteRegister
                 | Action::RolloutStart
                 | Action::WebInvite
@@ -196,6 +204,14 @@ pub struct ErrorBody {
     /// Human-readable, safe to show; never contains secrets or file contents.
     pub message: String,
 }
+
+impl std::fmt::Display for ErrorBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ErrorBody {}
 
 /// The answer to a letter. Signed by the responder so that a relaying front desk cannot
 /// alter it. Over the direct road the TLS session already authenticates it, but it is

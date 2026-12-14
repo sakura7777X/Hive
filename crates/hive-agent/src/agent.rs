@@ -1,7 +1,7 @@
 //! Shared state of the running agent and its main loop.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use hive_crypto::{ReplayCache, RevocationSet};
@@ -31,9 +31,10 @@ pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Work in progress (for heartbeats and idle detection).
 #[derive(Default)]
 pub struct BusyCounters {
-    pub transfers: AtomicU32,
-    pub execs: AtomicU32,
+    transfers: Arc<AtomicU32>,
+    execs: Arc<AtomicU32>,
     pub shells: AtomicU32,
+    gate: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl BusyCounters {
@@ -42,24 +43,52 @@ impl BusyCounters {
             transfers: self.transfers.load(Ordering::Relaxed),
             execs: self.execs.load(Ordering::Relaxed),
             shells: self.shells.load(Ordering::Relaxed),
-            user_idle_secs: None,
+            user_idle_secs: crate::idle::user_idle_secs(),
         }
+    }
+
+    pub(crate) async fn transfer(&self) -> BusyGuard {
+        self.start(&self.transfers).await
+    }
+
+    pub(crate) async fn exec(&self) -> BusyGuard {
+        self.start(&self.execs).await
+    }
+
+    async fn start(&self, counter: &Arc<AtomicU32>) -> BusyGuard {
+        let permit = self.gate.clone().read_owned().await;
+        counter.fetch_add(1, Ordering::Relaxed);
+        BusyGuard {
+            counter: counter.clone(),
+            _permit: permit,
+        }
+    }
+
+    pub(crate) fn reserve(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        let permit = self.gate.try_write().ok()?;
+        (self.shells.load(Ordering::Relaxed) == 0).then_some(permit)
     }
 }
 
 /// RAII guard for one busy unit.
-pub struct BusyGuard<'a>(&'a AtomicU32);
+pub(crate) struct BusyGuard {
+    counter: Arc<AtomicU32>,
+    _permit: tokio::sync::OwnedRwLockReadGuard<()>,
+}
 
-impl<'a> BusyGuard<'a> {
-    pub fn new(c: &'a AtomicU32) -> Self {
-        c.fetch_add(1, Ordering::Relaxed);
-        Self(c)
+impl BusyGuard {
+    pub(crate) fn until_sent(self, body: axum::body::Body) -> axum::body::Body {
+        use futures::StreamExt;
+        axum::body::Body::from_stream(body.into_data_stream().map(move |chunk| {
+            let _hold = &self;
+            chunk
+        }))
     }
 }
 
-impl Drop for BusyGuard<'_> {
+impl Drop for BusyGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.counter.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -76,16 +105,24 @@ pub struct Agent {
     pub revocations: RwLock<RevocationSet>,
     pub replay: Mutex<ReplayCache>,
     pub busy: BusyCounters,
+    pub(crate) calm: Mutex<crate::idle::Calm>,
     pub execs: Mutex<HashMap<String, (DeviceId, CancellationToken)>>,
     pub ui_events: broadcast::Sender<UiEvent>,
     pub notifications: Mutex<VecDeque<Notification>>,
     pub clock_skew: AtomicI64,
     pub hb_seq: AtomicU64,
     pub last_metrics: Mutex<Option<Metrics>>,
+    pub(crate) local_bound: AtomicBool,
+    pub(crate) confirmed: AtomicBool,
+    pub(crate) installing: tokio::sync::Mutex<()>,
+    pub(crate) update_ready: tokio::sync::Notify,
+    pub(crate) rollback_order: Option<hive_proto::Nonce>,
+    pub(crate) update_key: Option<hive_proto::PublicKey>,
     pub local_token: String,
     /// Open dashboard event streams of the desktop app (drives `UiSubscribe`).
     pub ui_subscribers: AtomicUsize,
     identity: RwLock<Option<Identity>>,
+    identity_changed: tokio::sync::Notify,
     peers: RwLock<Option<PeerClient>>,
     settings: RwLock<LocalSettings>,
     next_note: AtomicU64,
@@ -127,15 +164,24 @@ impl Agent {
             revocations: RwLock::new(revocations),
             replay: Mutex::new(ReplayCache::new(100_000)),
             busy: BusyCounters::default(),
+            calm: Mutex::default(),
             execs: Mutex::new(HashMap::new()),
             ui_events,
             notifications: Mutex::new(VecDeque::new()),
             clock_skew: AtomicI64::new(0),
             hb_seq: AtomicU64::new(0),
             last_metrics: Mutex::new(None),
+            local_bound: AtomicBool::new(false),
+            confirmed: AtomicBool::new(false),
+            installing: tokio::sync::Mutex::new(()),
+            update_ready: tokio::sync::Notify::new(),
+            rollback_order: crate::startup::rollback_order(),
+            update_key: crate::update::BUILTIN_UPDATE_KEY
+                .and_then(|s| hive_proto::PublicKey::parse(s).ok()),
             local_token,
             ui_subscribers: AtomicUsize::new(0),
             identity: RwLock::new(None),
+            identity_changed: tokio::sync::Notify::new(),
             peers: RwLock::new(None),
             settings: RwLock::new(settings),
             next_note: AtomicU64::new(1),
@@ -153,6 +199,19 @@ impl Agent {
         self.identity.read().ok().and_then(|g| g.clone())
     }
 
+    pub(crate) async fn wait_role(&self) -> hive_proto::Role {
+        loop {
+            if let Some(role) = self
+                .identity()
+                .filter(Identity::is_ready)
+                .and_then(|i| i.role())
+            {
+                return role;
+            }
+            self.identity_changed.notified().await;
+        }
+    }
+
     /// Install a (new) identity: saves it, refreshes the peer client and folders.
     pub fn set_identity(&self, id: Identity) {
         if let Err(e) = id.save(&self.paths) {
@@ -164,7 +223,7 @@ impl Agent {
         match PeerClient::new(
             &id.key,
             self.directory.pins(),
-            self.road.no_tun().then_some(self.cfg.peer_port + 3),
+            self.road.no_tun().then_some(self.cfg.peer_port),
         ) {
             Ok(pc) => {
                 if let Ok(mut p) = self.peers.write() {
@@ -175,6 +234,7 @@ impl Agent {
         }
         if let Ok(mut g) = self.identity.write() {
             *g = Some(id);
+            self.identity_changed.notify_one();
         }
     }
 
@@ -261,10 +321,36 @@ impl Agent {
             .send(UiEvent::Notification { notification: n });
     }
 
+    /// EasyTier hostname of the VPS's main node (= the S device id), for telling paths
+    /// through the VPS apart. A configured value wins.
+    pub fn vps_hostname(&self) -> Option<String> {
+        self.cfg.vps_hostname.clone().or_else(|| {
+            self.directory
+                .all()
+                .into_iter()
+                .find(|p| p.role == hive_proto::Role::S && !p.revoked)
+                .map(|p| p.device_id.to_string())
+        })
+    }
+
+    /// Current road status (runs a few `easytier-cli` queries).
+    pub async fn road_status(&self) -> hive_proto::heartbeat::RoadStatus {
+        self.road.status(self.vps_hostname()).await
+    }
+
     /// Build this device's heartbeat.
     pub async fn heartbeat(&self, metrics: Metrics) -> Option<Heartbeat> {
+        let road = self.road_status().await;
+        self.heartbeat_with(metrics, road)
+    }
+
+    /// Build this device's heartbeat from an already measured road status.
+    pub fn heartbeat_with(
+        &self,
+        metrics: Metrics,
+        road: hive_proto::heartbeat::RoadStatus,
+    ) -> Option<Heartbeat> {
         let id = self.identity()?;
-        let road = self.road.status().await;
         if let Ok(mut m) = self.last_metrics.lock() {
             *m = Some(metrics.clone());
         }
@@ -275,6 +361,8 @@ impl Agent {
             seq: self.hb_seq.fetch_add(1, Ordering::Relaxed),
             at: crate::now(),
             agent_version: AGENT_VERSION.into(),
+            update_confirmed: self.confirmed.load(Ordering::Acquire),
+            rollback_order: self.rollback_order.clone(),
             platform: Platform::current(),
             hostname: crate::heartbeat::hostname(),
             metrics,
@@ -297,4 +385,56 @@ fn load_or_create_token(paths: &Paths) -> anyhow::Result<String> {
     crate::paths::write_private(&p, t.as_bytes())?;
     crate::paths::share_with_local_users(&p);
     Ok(t)
+}
+
+#[cfg(test)]
+pub(crate) fn test_pair(dir: &std::path::Path) -> [Arc<Agent>; 2] {
+    use hive_crypto::issue::{IssuerKey, issue_badge};
+    use hive_proto::badge::{HolderKind, Issuer};
+    use hive_proto::ids::Role;
+
+    let root = hive_crypto::RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let pair = ["first", "second"].map(|name| {
+        let agent = Agent::open(AgentConfig {
+            state_dir: Some(dir.join(name)),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut id = Identity::create(&agent.paths, name.parse().unwrap(), name.into()).unwrap();
+        id.root = Some(root.public());
+        let badge = BadgeBody {
+            v: 1,
+            device_id: id.device_id.clone(),
+            name: name.into(),
+            role: Role::A,
+            manager: None,
+            holder: HolderKind::Agent,
+            pubkey: id.key.public(),
+            enc_pubkey: Some(id.enc.public()),
+            issuer: Issuer::Root,
+            issued_at: crate::now() - 7200,
+            valid_until: crate::now() + 86400,
+            serial: hive_crypto::new_serial(),
+        };
+        let chain = issue_badge(IssuerKey::Root(&root), badge).unwrap();
+        id.install_chain(chain, &RevocationSet::new(), crate::now())
+            .unwrap();
+        agent.set_identity(id);
+        agent
+    });
+    for (agent, peer) in [(&pair[0], &pair[1]), (&pair[1], &pair[0])] {
+        let (_, b) = peer.me().unwrap();
+        agent.directory.set_desk(vec![hive_proto::ws::PeerEntry {
+            device_id: b.device_id,
+            name: b.name,
+            pubkey: b.pubkey,
+            enc_pubkey: b.enc_pubkey,
+            role: b.role,
+            manager: None,
+            ipv4: None,
+            peer_port: 7443,
+            revoked: false,
+        }]);
+    }
+    pair
 }

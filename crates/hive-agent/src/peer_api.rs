@@ -25,7 +25,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::service::TowerToHyperService;
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use crate::agent::{Agent, BusyGuard};
+use crate::agent::Agent;
 use crate::dispatch::{self, Via, err};
 
 /// The TLS client key of the current connection.
@@ -33,22 +33,7 @@ use crate::dispatch::{self, Via, err};
 pub struct PeerKey(pub PublicKey);
 
 fn error_response(e: ErrorBody) -> Response {
-    let status = match e.code {
-        ErrorCode::NotFound => StatusCode::NOT_FOUND,
-        ErrorCode::Forbidden
-        | ErrorCode::NeedsGrant
-        | ErrorCode::Revoked
-        | ErrorCode::BadChain
-        | ErrorCode::BadSignature => StatusCode::FORBIDDEN,
-        ErrorCode::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        ErrorCode::QuotaExceeded => StatusCode::INSUFFICIENT_STORAGE,
-        ErrorCode::Invalid | ErrorCode::Expired | ErrorCode::Replay | ErrorCode::WrongRecipient => {
-            StatusCode::UNPROCESSABLE_ENTITY
-        }
-        ErrorCode::Unavailable | ErrorCode::Busy => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (status, axum::Json(e)).into_response()
+    (crate::dispatch::http_status(e.code), axum::Json(e)).into_response()
 }
 
 pub fn router(agent: Arc<Agent>) -> Router {
@@ -60,6 +45,7 @@ pub fn router(agent: Arc<Agent>) -> Router {
     #[cfg(feature = "manage")]
     let r = r
         .route("/peer/v1/line/enroll", post(crate::lines::http_enroll))
+        .route("/peer/v1/line/update", post(crate::lines::http_update))
         .route("/peer/v1/line/sync", post(crate::lines::http_sync));
     r.with_state(agent)
 }
@@ -120,7 +106,7 @@ async fn put(
             .shelves
             .folder(&p.folder, c.me.role)
             .map_err(|e| err(e.code(), e.to_string()))?;
-        let _busy = BusyGuard::new(&agent.busy.transfers);
+        let _busy = agent.busy.transfer().await;
         let stream = body
             .into_data_stream()
             .map(|r| r.map_err(std::io::Error::other));
@@ -178,6 +164,7 @@ async fn get(
         let caller = opened.sender.device_id().clone();
         let cap = dispatch::files_cap(&agent, &me, &p.folder, FileOp::Get, &caller, &p.path)?;
         let c = dispatch::check(&agent, opened, id, me, cap)?;
+        let busy = agent.busy.transfer().await;
         let spec = agent
             .shelves
             .folder(&p.folder, c.me.role)
@@ -194,18 +181,18 @@ async fn get(
             format!("get {}", p.path),
             serde_json::json!({ "size": size, "offset": p.offset }),
         );
-        Ok((file, size, p.offset))
+        Ok((file, size, p.offset, busy))
     }
     .await;
     match res {
-        Ok((file, size, offset)) => {
+        Ok((file, size, offset, busy)) => {
             let stream = ReaderStream::new(file);
             Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "application/octet-stream")
                 .header("content-length", size.saturating_sub(offset).to_string())
                 .header("hive-file-size", size.to_string())
-                .body(Body::from_stream(stream))
+                .body(busy.until_sent(Body::from_stream(stream)))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => error_response(e),
@@ -258,6 +245,46 @@ fn tokio_stream_from<T: Send + 'static>(
     mut rx: tokio::sync::mpsc::Receiver<T>,
 ) -> impl futures::Stream<Item = T> {
     futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
+}
+
+#[tokio::test]
+async fn direct_exec_stream_has_one_exit_on_startup_failure() {
+    use hive_proto::Recipient;
+    use hive_proto::exec::ExecEvent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b] = crate::agent::test_pair(dir.path());
+    let sender = a.identity().unwrap();
+    let to = Recipient::Device(b.identity().unwrap().device_id);
+    let missing = dir.path().join("missing-program");
+    for params in [serde_json::json!({"argv":[missing]}), serde_json::json!({})] {
+        let letter = sender.letters().unwrap().letter(
+            to.clone(),
+            Action::ExecRun,
+            &params,
+            crate::now(),
+            60,
+            None,
+            None,
+        );
+        let response = exec(
+            State(b.clone()),
+            Extension(PeerKey(sender.key.public())),
+            axum::Json(letter),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let events = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<ExecEvent>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            matches!(&events[..], [ExecEvent::Exit { result }] if result.exit_code.is_none() && !result.stderr.is_empty())
+        );
+    }
 }
 
 /// Serve the peer API on `addr` until the listener fails.

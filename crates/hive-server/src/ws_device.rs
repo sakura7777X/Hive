@@ -21,7 +21,8 @@ use hive_proto::{
     PublicKey, Recipient, Role,
     audit::AuditKind,
     badge::{BadgeBody, HolderKind},
-    envelope::{DeskReply, ErrorCode},
+    envelope::{Action, DeskReply, ErrorCode},
+    limits::{DESK_FRAME_MAX, DESK_JSON_MAX},
     ws::{DeviceFrame as D, ServerFrame as S, ws_auth_message},
 };
 use std::time::Duration;
@@ -30,11 +31,9 @@ use tokio::{
     time::{Instant, interval_at, sleep, timeout},
 };
 
-const JSON_LIMIT: usize = 2 * 1024 * 1024;
 pub async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
-    let limit = JSON_LIMIT + mailbox::ENCODED_MAX;
-    ws.max_frame_size(limit)
-        .max_message_size(limit)
+    ws.max_frame_size(DESK_FRAME_MAX)
+        .max_message_size(DESK_FRAME_MAX)
         .on_upgrade(move |socket| async move {
             let _ = run(app, socket).await;
         })
@@ -57,7 +56,7 @@ fn parse(text: &str) -> Option<D> {
         }
         _ => 0,
     };
-    (text.len() <= JSON_LIMIT + bytes).then_some(frame)
+    (text.len() <= DESK_JSON_MAX + bytes).then_some(frame)
 }
 async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<BadgeBody> {
     let nonce = random_secret_b64();
@@ -75,8 +74,10 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
         chain,
         sig,
         agent_version,
+        rollback_order,
         platform,
         hostname,
+        peer_port,
     } = serde_json::from_str(&text)?
     else {
         bail!("hello required")
@@ -97,8 +98,9 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
             let id = &b.device_id;
             let mut d = Device::register(ctx, b.clone(), chain.clone())?;
             d.assign(ctx, card)?;
-            d.version = Some(agent_version);
+            rollout::report_version(ctx, &mut d, &agent_version, rollback_order.as_ref())?;
             d.hostname = Some(hostname);
+            d.peer_port = peer_port.filter(|p| *p != 0);
             d.platform = platform;
             d.since = Some(now());
             d.save(ctx)?;
@@ -220,7 +222,10 @@ async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()
             .envelope
             .decode_unverified()
             .ok()
-            .filter(|e| matches!(e.to, Recipient::Server | Recipient::Broadcast))
+            .filter(|e| {
+                e.action == Action::ExecRun
+                    || matches!(e.to, Recipient::Server | Recipient::Broadcast)
+            })
             .map(|e| (*client_ref, e.id)),
         _ => None,
     };

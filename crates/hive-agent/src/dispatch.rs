@@ -13,11 +13,12 @@ use hive_proto::files::{
     DeleteParams, FileOp, Folder, GetParams, ListParams, PutParams, SealedFile,
 };
 use hive_proto::keys::PublicKey;
+use hive_proto::limits::{RELAY_FILE_MAX, RELAY_SEALED_MAX};
 use hive_proto::policy::{Capability, files_capability, may_delete_entry};
 use hive_proto::signed::Signed;
 use serde::de::DeserializeOwned;
 
-use crate::agent::{Agent, BusyGuard};
+use crate::agent::Agent;
 use crate::identity::Identity;
 
 /// How a letter arrived.
@@ -33,6 +34,30 @@ pub struct Outcome {
     pub reply: Signed<Reply>,
     /// Bytes for the caller (a relayed `files.get`).
     pub body: Option<Vec<u8>>,
+}
+
+/// The HTTP status for a typed error (peer API and local API answer alike).
+pub fn http_status(code: ErrorCode) -> axum::http::StatusCode {
+    use axum::http::StatusCode as S;
+    match code {
+        ErrorCode::NotFound => S::NOT_FOUND,
+        ErrorCode::Forbidden
+        | ErrorCode::NeedsGrant
+        | ErrorCode::Revoked
+        | ErrorCode::BadChain
+        | ErrorCode::BadSignature
+        | ErrorCode::Banned => S::FORBIDDEN,
+        ErrorCode::TooLarge => S::PAYLOAD_TOO_LARGE,
+        ErrorCode::QuotaExceeded => S::INSUFFICIENT_STORAGE,
+        ErrorCode::Invalid | ErrorCode::Expired | ErrorCode::Replay | ErrorCode::WrongRecipient => {
+            S::UNPROCESSABLE_ENTITY
+        }
+        ErrorCode::Conflict => S::CONFLICT,
+        ErrorCode::RateLimited => S::TOO_MANY_REQUESTS,
+        ErrorCode::Timeout => S::GATEWAY_TIMEOUT,
+        ErrorCode::Unavailable | ErrorCode::Busy => S::SERVICE_UNAVAILABLE,
+        ErrorCode::Internal => S::INTERNAL_SERVER_ERROR,
+    }
 }
 
 pub fn err(code: ErrorCode, message: impl Into<String>) -> ErrorBody {
@@ -274,6 +299,7 @@ async fn handle_inner(
             Ok((serde_json::to_value(listing).unwrap_or_default(), None))
         }
         Action::FilesGet => {
+            let _busy = agent.busy.transfer().await;
             // Streaming over the road is done by the peer API; here only desk relays (small files).
             let p: GetParams = params(&env.params)?;
             let cap = files_cap(agent, &me, &p.folder, FileOp::Get, &caller, &p.path)?;
@@ -287,16 +313,20 @@ async fn handle_inner(
                 .open(&spec, &p.path, p.offset)
                 .await
                 .map_err(|e| err(e.code(), e.to_string()))?;
-            if size > hive_proto::limits::RELAY_FILE_MAX {
+            if size > RELAY_FILE_MAX {
                 return Err(err(
                     ErrorCode::TooLarge,
                     "too large for the front desk; use the road",
                 ));
             }
             let mut data = Vec::with_capacity(size as usize);
-            tokio::io::AsyncReadExt::read_to_end(&mut f, &mut data)
+            let mut limited = tokio::io::AsyncReadExt::take(&mut f, RELAY_FILE_MAX + 1);
+            tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut data)
                 .await
                 .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+            if data.len() as u64 > RELAY_FILE_MAX {
+                return Err(err(ErrorCode::TooLarge, "file grew beyond relay limit"));
+            }
             agent.audit.record(
                 AuditKind::FileGet,
                 Some(&caller),
@@ -315,10 +345,14 @@ async fn handle_inner(
             Ok((serde_json::json!({ "size": size }), Some(out)))
         }
         Action::FilesPut => {
+            let _busy = agent.busy.transfer().await;
             let p: PutParams = params(&env.params)?;
             let cap = files_cap(agent, &me, &p.folder, FileOp::Put, &caller, &p.path)?;
             let c = check(agent, opened, id, me, cap)?;
             let raw = body.ok_or_else(|| err(ErrorCode::Invalid, "missing file bytes"))?;
+            if p.size > RELAY_FILE_MAX || raw.len() > RELAY_SEALED_MAX {
+                return Err(err(ErrorCode::TooLarge, "file exceeds relay limit"));
+            }
             let data = if c.opened.sender.leaf.holder == HolderKind::Agent {
                 let sealed: SealedFile = serde_json::from_slice(&raw)
                     .map_err(|_| err(ErrorCode::Invalid, "expected a sealed file"))?;
@@ -327,6 +361,9 @@ async fn handle_inner(
             } else {
                 raw
             };
+            if data.len() as u64 != p.size {
+                return Err(err(ErrorCode::Invalid, "relay file size mismatch"));
+            }
             let r = put_bytes(agent, &c, &p, &data).await?;
             Ok((serde_json::to_value(r).unwrap_or_default(), None))
         }
@@ -445,7 +482,6 @@ pub async fn put_bytes(
         .shelves
         .folder(&p.folder, c.me.role)
         .map_err(|e| err(e.code(), e.to_string()))?;
-    let _busy = BusyGuard::new(&agent.busy.transfers);
     let caller = c.opened.sender.device_id();
     let r = agent
         .shelves
@@ -492,6 +528,7 @@ pub async fn run_exec(
     p: &ExecParams,
     events: Option<tokio::sync::mpsc::Sender<hive_proto::exec::ExecEvent>>,
 ) -> hive_proto::exec::ExecResult {
+    let _busy = agent.busy.exec().await;
     let token = tokio_util::sync::CancellationToken::new();
     let key = c.opened.envelope.id.as_str().to_string();
     if let Ok(mut m) = agent.execs.lock() {
@@ -500,7 +537,6 @@ pub async fn run_exec(
             (c.opened.sender.device_id().clone(), token.clone()),
         );
     }
-    let _busy = BusyGuard::new(&agent.busy.execs);
     let started = crate::now();
     let result = crate::exec::run(p, agent.cfg.exec_user.as_deref(), token, events).await;
     if let Ok(mut m) = agent.execs.lock() {

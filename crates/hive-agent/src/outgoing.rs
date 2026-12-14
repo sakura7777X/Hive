@@ -4,7 +4,8 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use hive_proto::envelope::{Action, Letter, Reply};
+use hive_proto::envelope::{Action, ErrorCode, Letter, Reply};
+use hive_proto::exec::{ExecParams, ExecResultParams};
 use hive_proto::grant::Grant;
 use hive_proto::ids::{DeviceId, Recipient};
 use hive_proto::keys::PublicKey;
@@ -102,6 +103,48 @@ pub async fn send(agent: &Agent, t: &Target, letter: Letter) -> anyhow::Result<R
     }
 }
 
+/// Submit once. If the live reply is lost, only query the original job; never
+/// send another execution instruction or use the old envelope for a lookup.
+pub(crate) async fn relay_exec(
+    agent: &Agent,
+    t: &Target,
+    letter: Letter,
+    params: &ExecParams,
+) -> anyhow::Result<Reply> {
+    anyhow::ensure!(agent.desk.is_connected(), "front desk unreachable");
+    let e = letter.envelope.decode_unverified()?;
+    let query = ExecResultParams { exec_id: e.id };
+    let remaining = (e.expires_at - crate::now()).max(0) as u64;
+    let budget = Duration::from_secs(remaining.saturating_add(params.reply_window_secs()));
+    let start = tokio::time::Instant::now();
+    let signed = match agent
+        .desk
+        .letter(letter, None, Duration::from_secs(45))
+        .await
+    {
+        Ok(DeskAnswer::Reply { reply, .. }) => reply,
+        Ok(DeskAnswer::Desk(_)) => anyhow::bail!("command submission refused"),
+        Err(_) => loop {
+            anyhow::ensure!(start.elapsed() < budget, "command result timed out");
+            if agent.desk.is_connected()
+                && let Ok(d) = to_desk(agent, Action::ExecResult, &query).await
+            {
+                anyhow::ensure!(d.ok, "command result unavailable");
+                if !d.result.is_null() {
+                    break serde_json::from_value(d.result)?;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        },
+    };
+    let r = hive_crypto::verify_reply(&signed, &t.pubkey, &query.exec_id)?;
+    anyhow::ensure!(
+        r.v == hive_proto::PROTO_VERSION && r.from == t.id && r.to == e.from,
+        "mismatched command reply"
+    );
+    Ok(r)
+}
+
 /// Letters to the desk itself (`to: "server"`).
 pub async fn to_desk<P: Serialize>(
     agent: &Agent,
@@ -109,12 +152,14 @@ pub async fn to_desk<P: Serialize>(
     params: &P,
 ) -> anyhow::Result<hive_proto::envelope::DeskReply> {
     let letter = build(agent, Recipient::Server, action, params, 120, None, None)?;
+    let nonce = letter.envelope.decode_unverified()?.id;
     match agent
         .desk
         .letter(letter, None, Duration::from_secs(30))
         .await?
     {
-        DeskAnswer::Desk(d) => Ok(d),
+        DeskAnswer::Desk(d) if d.in_reply_to == nonce => Ok(d),
+        DeskAnswer::Desk(_) => anyhow::bail!("mismatched desk reply"),
         DeskAnswer::Reply { .. } => anyhow::bail!("unexpected device reply from the desk"),
     }
 }
@@ -124,10 +169,9 @@ pub fn into_result(r: Reply) -> anyhow::Result<serde_json::Value> {
     if r.ok {
         Ok(r.result)
     } else {
-        let e = r
+        Err(r
             .error
-            .map(|e| format!("{:?}: {}", e.code, e.message))
-            .unwrap_or_else(|| "failed".into());
-        anyhow::bail!(e)
+            .unwrap_or_else(|| crate::dispatch::err(ErrorCode::Internal, "failed"))
+            .into())
     }
 }

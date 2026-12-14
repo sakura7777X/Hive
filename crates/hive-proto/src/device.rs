@@ -119,6 +119,7 @@ pub fn compute_light(
     metrics: Option<&Metrics>,
     path: Option<&PathKind>,
     outdated: bool,
+    road_ready: bool,
 ) -> (Light, Option<String>) {
     match status {
         DeviceStatus::Revoked | DeviceStatus::Disconnected => return (Light::Gray, None),
@@ -131,6 +132,9 @@ pub fn compute_light(
     let age = now - seen;
     if age > crate::limits::RED_AFTER_SECS {
         return (Light::Red, Some("超过 3 分钟没有心跳".into()));
+    }
+    if !road_ready {
+        return (Light::Yellow, Some("道路尚未就绪".into()));
     }
     if let Some(m) = metrics {
         let pct = |u: u64, t: u64| {
@@ -186,7 +190,8 @@ mod tests {
                 Some(now - 10),
                 Some(&m),
                 Some(&PathKind::Direct),
-                false
+                false,
+                true
             )
             .0,
             Light::Green
@@ -198,13 +203,23 @@ mod tests {
                 Some(now - 200),
                 Some(&m),
                 None,
+                false,
                 false
             )
             .0,
             Light::Red
         );
         assert_eq!(
-            compute_light(DeviceStatus::Revoked, now, Some(now), Some(&m), None, false).0,
+            compute_light(
+                DeviceStatus::Revoked,
+                now,
+                Some(now),
+                Some(&m),
+                None,
+                false,
+                false
+            )
+            .0,
             Light::Gray
         );
         assert_eq!(
@@ -214,7 +229,8 @@ mod tests {
                 Some(now),
                 Some(&m),
                 Some(&PathKind::Fallback),
-                false
+                false,
+                true
             )
             .0,
             Light::Yellow
@@ -231,13 +247,23 @@ mod tests {
                 Some(now),
                 Some(&full),
                 None,
-                false
+                false,
+                true
             )
             .0,
             Light::Yellow
         );
         assert_eq!(
-            compute_light(DeviceStatus::Active, now, Some(now), Some(&m), None, true).0,
+            compute_light(
+                DeviceStatus::Active,
+                now,
+                Some(now),
+                Some(&m),
+                None,
+                true,
+                true
+            )
+            .0,
             Light::Yellow
         );
     }

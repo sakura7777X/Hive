@@ -1,3 +1,8 @@
+mod jobs;
+
+pub use jobs::Completions;
+pub(crate) use jobs::lookup;
+
 use crate::{
     db::json,
     http::Fault,
@@ -17,7 +22,7 @@ use hive_proto::{
     badge::{BadgeBody, HolderKind},
     envelope::{Action, DeskReply, ErrorCode, Letter, Reply},
     files::PutParams,
-    limits::{ENVELOPE_MAX_TTL_SECS, MAX_CLOCK_SKEW_SECS, RELAY_FILE_MAX},
+    limits::{ENVELOPE_MAX_TTL_SECS, MAX_CLOCK_SKEW_SECS, RELAY_FILE_MAX, RELAY_SEALED_MAX},
     ui::LetterSubmit,
     ws::{NotifyLevel, ServerFrame},
 };
@@ -40,27 +45,27 @@ pub struct Waiting {
     tx: oneshot::Sender<Answer>,
 }
 const TRANSIENT: u64 = 1 << 63;
-pub const ENCODED_MAX: usize = (RELAY_FILE_MAX as usize).div_ceil(3) * 4;
 
-fn decode(data: &str) -> Result<Bytes> {
-    ensure!(data.len() <= ENCODED_MAX, Fault(ErrorCode::TooLarge));
-    let bytes = STANDARD.decode(data).context(Fault(ErrorCode::Invalid))?;
+fn decode(data: &str, max: usize) -> Result<Bytes> {
     ensure!(
-        bytes.len() <= RELAY_FILE_MAX as usize,
+        data.len() <= max.div_ceil(3) * 4,
         Fault(ErrorCode::TooLarge)
     );
+    let bytes = STANDARD.decode(data).context(Fault(ErrorCode::Invalid))?;
+    ensure!(bytes.len() <= max, Fault(ErrorCode::TooLarge));
     Ok(bytes.into())
 }
 
 #[test]
 fn relay_limit_checks_decoded_size_even_with_equal_encoded_lengths() {
-    let mut body = "A".repeat(ENCODED_MAX - 1);
+    let max = RELAY_FILE_MAX as usize;
+    let mut body = "A".repeat(max.div_ceil(3) * 4 - 1);
     body.push('=');
-    assert_eq!(decode(&body).unwrap().len(), RELAY_FILE_MAX as usize);
+    assert_eq!(decode(&body, max).unwrap().len(), max);
     body.pop();
     body.push('A');
     assert!(matches!(
-        decode(&body).map_err(Fault::from),
+        decode(&body, max).map_err(Fault::from),
         Err(Fault(ErrorCode::TooLarge))
     ));
 }
@@ -165,7 +170,7 @@ pub fn send(
         Fault(ErrorCode::Invalid)
     );
     if let Some(body) = &body_b64 {
-        decode(body)?;
+        decode(body, RELAY_SEALED_MAX)?;
     }
     match &e.to {
         Recipient::Server => {
@@ -177,6 +182,9 @@ pub fn send(
             let target = Device::load(ctx.db, id)?;
             record(ctx, &o, &target)?;
             let relay_id = enqueue(ctx, &o, id, client_ref, &letter)?;
+            if e.action == Action::ExecRun {
+                jobs::track(ctx, relay_id, e, id, client_ref)?;
+            }
             if let Some(body) = body_b64 {
                 remember(ctx, relay_id, body, e.expires_at);
             }
@@ -327,6 +335,7 @@ pub fn prepare(app: &App, frame: &mut ServerFrame) -> Result<bool> {
 }
 
 pub fn revoke(ctx: &mut Ctx, device: &DeviceId) -> Result<()> {
+    jobs::revoke(ctx, device)?;
     let ids = ctx
         .db
         .prepare("DELETE FROM mail WHERE sender=?1 OR recipient=?1 RETURNING id")?
@@ -355,7 +364,10 @@ pub fn answer(
         let r = verify_reply(&reply, &b.pubkey, &w.nonce)?;
         ensure!(r.from == b.device_id && r.to == w.sender && r.v == 1);
         ensure!(body_b64.is_some() == (w.download && r.ok));
-        let data = body_b64.as_deref().map(decode).transpose()?;
+        let data = body_b64
+            .as_deref()
+            .map(|s| decode(s, RELAY_FILE_MAX as usize))
+            .transpose()?;
         if let Some(bytes) = &data {
             let size = r.result.get("size");
             let hash = r.result.get("sha256");
@@ -368,7 +380,7 @@ pub fn answer(
         ctx.after(move |_| {
             let _ = w.tx.send(Answer { reply, data });
         });
-    } else {
+    } else if !jobs::complete(ctx, b, id, reply.as_ref(), body_b64.is_some(), now())? {
         let (raw, client): (String, String) = ctx.db.query_row(
             "DELETE FROM mail WHERE id=? AND recipient=? AND expires>=? RETURNING letter,client",
             params![id, b.device_id.as_str(), now()],
@@ -381,7 +393,7 @@ pub fn answer(
             ensure!(r.from == b.device_id && r.to == e.from && r.v == 1);
             ensure!(body_b64.is_some() == (e.action == Action::FilesGet && r.ok));
             if let Some(body) = &body_b64 {
-                decode(body)?;
+                decode(body, RELAY_SEALED_MAX)?;
             }
             if e.to != Recipient::Broadcast {
                 ctx.send(

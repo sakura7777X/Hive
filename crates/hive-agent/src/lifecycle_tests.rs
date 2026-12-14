@@ -1,0 +1,307 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use hive_crypto::RootKey;
+use hive_crypto::issue::{IssuerKey, issue_badge};
+use hive_proto::Role;
+use hive_proto::badge::{BadgeBody, HolderKind, Issuer, default_validity_secs};
+use hive_proto::invite::{BADGE_CODE_PREFIX, BadgeCode};
+use hive_proto::release::{Artifact, Package, ReleaseManifest};
+use hive_proto::signed::encode_code;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
+
+use crate::agent::Agent;
+use crate::config::AgentConfig;
+use crate::identity::{Identity, ManagerLink};
+use crate::{cside, enroll, local_api, now, update};
+
+fn release(version: &str) -> ReleaseManifest {
+    ReleaseManifest {
+        v: 1,
+        version: version.into(),
+        published_at: now(),
+        easytier_version: "2.6.4".into(),
+        notes: String::new(),
+        artifacts: [Package::Full, Package::Compact]
+            .map(|package| Artifact {
+                target: update::target_triple().into(),
+                package,
+                url: "https://invalid.invalid".into(),
+                size: 0,
+                sha256: hive_crypto::sha256_hex(b""),
+            })
+            .to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn installed_offer_is_hidden_rejected_and_conditionally_removed() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let agent = empty(dir.path());
+    let key = hive_crypto::DeviceKey::generate();
+    let stored = |v| serde_json::to_string(&key.sign(&release(v))).unwrap();
+    let old = stored(crate::agent::AGENT_VERSION);
+    agent.store.kv_set("update_offer", &old).unwrap();
+    assert!(update::available(&agent).is_none());
+    assert_eq!(
+        update::install_offered(&agent)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "not a newer release"
+    );
+    update::reconcile(&agent);
+    assert!(agent.store.kv_get("update_offer").unwrap().is_none());
+    agent
+        .store
+        .kv_set("update_offer", &stored("9.0.0"))
+        .unwrap();
+    agent.store.kv_remove_if("update_offer", &old).unwrap();
+    update::reconcile(&agent);
+    assert_eq!(update::available(&agent).unwrap().version, "9.0.0");
+    let _flight = agent.installing.lock().await;
+    assert_eq!(
+        update::install_offered(&agent)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "update in progress"
+    );
+}
+
+fn empty(dir: &Path) -> Arc<Agent> {
+    Agent::open(AgentConfig {
+        state_dir: Some(dir.into()),
+        depot_dir: Some(dir.join("depot")),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn badge(id: &Identity, role: Role) -> BadgeBody {
+    BadgeBody {
+        v: 1,
+        device_id: id.device_id.clone(),
+        name: id.name.clone(),
+        role,
+        manager: id.manager_link.as_ref().map(|l| l.b.clone()),
+        holder: HolderKind::Agent,
+        pubkey: id.key.public(),
+        enc_pubkey: Some(id.enc.public()),
+        issuer: id
+            .manager_link
+            .as_ref()
+            .map(|l| Issuer::Device(l.b.clone()))
+            .unwrap_or(Issuer::Root),
+        issued_at: now(),
+        valid_until: now() + default_validity_secs(role),
+        serial: hive_crypto::new_serial(),
+    }
+}
+
+#[tokio::test]
+async fn standalone_enroll_uses_live_service_identity() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let agent = empty(dir.path());
+    let tool = empty(dir.path());
+    enroll::appoint_request(&tool, "chief").unwrap();
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let code = encode_code(
+        BADGE_CODE_PREFIX,
+        &BadgeCode {
+            v: 1,
+            root: root.public(),
+            server: "https://desk.invalid".into(),
+            chain: issue_badge(
+                IssuerKey::Root(&root),
+                badge(&tool.identity().unwrap(), Role::A),
+            )
+            .unwrap(),
+        },
+    );
+    let (client, server) = tokio::io::duplex(8192);
+    let api = TowerToHyperService::new(local_api::router(agent.clone()));
+    let service = tokio::spawn(async move {
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(server), api)
+            .await
+            .unwrap();
+    });
+    assert!(agent.identity().is_none());
+    assert_eq!(
+        enroll::live(client, &agent.local_token, code)
+            .await
+            .unwrap(),
+        enroll::EnrollOutcome::Done
+    );
+    assert_eq!(agent.me().unwrap().1.role, Role::A);
+    service.await.unwrap();
+}
+
+fn manager(agent: &Agent) -> Identity {
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    manager_with_root(agent, &root)
+}
+
+fn manager_with_root(agent: &Agent, root: &RootKey) -> Identity {
+    let mut b =
+        Identity::create(&agent.paths, "manager".parse().unwrap(), "manager".into()).unwrap();
+    b.root = Some(root.public());
+    let chain = issue_badge(IssuerKey::Root(root), badge(&b, Role::B)).unwrap();
+    b.install_chain(chain, &Default::default(), now()).unwrap();
+    agent.set_identity(b.clone());
+    b
+}
+
+#[cfg(feature = "manage")]
+#[tokio::test]
+async fn c_only_canary_survives_manager_restart_and_schedules_only_c() {
+    use crate::peer_api::PeerKey;
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use hive_proto::release::{RolloutOrder, RolloutStage};
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let key = hive_crypto::DeviceKey::generate();
+    let open = |name| {
+        let mut agent = empty(&dir.path().join(name));
+        Arc::get_mut(&mut agent).unwrap().update_key = Some(key.public());
+        agent
+    };
+    let b = open("manager");
+    let manager = manager_with_root(&b, &root);
+    let c = open("client");
+    join_line(&c, &manager);
+    let child = c.identity().unwrap();
+    let assignment = serde_json::json!({
+        "id":"cline:child","kind":{"kind":"c_line","b":"manager","c":"child"},
+        "network_name":"test","auth":{"kind":"credential","credential":""},
+        "ipv4":"10.89.1.1/29","peers":[],"relay_data":"normal","private_mode":true,
+        "secure_mode":true,"revision":1,"phase":{"phase":"active"}
+    });
+    b.store
+        .with(|db| {
+            db.execute(
+                "INSERT INTO clines (c, name, assignment, b_ip, c_ip, slot, credential_id, invite_id, c_chain, state, created_at)
+                 VALUES ('child','child',?1,'10.89.1.1','10.89.1.2',1,'','',?2,'active',0)",
+                [
+                    assignment.to_string(),
+                    serde_json::to_string(&child.chain).unwrap(),
+                ],
+            )
+        })
+        .unwrap();
+    let a = Identity::create(&open("a").paths, "chief".parse().unwrap(), "chief".into()).unwrap();
+    let chain = issue_badge(IssuerKey::Root(&root), badge(&a, Role::A)).unwrap();
+    let manifest = key.sign(&release("9.0.0"));
+    let order = a.key.sign(&RolloutOrder {
+        v: 1,
+        id: hive_crypto::new_nonce(),
+        version: "9.0.0".into(),
+        issuer: a.device_id,
+        issued_at: now(),
+        manifest_sha256: hive_crypto::sha256_hex(&manifest.payload_bytes().unwrap()),
+        stages: vec![
+            RolloutStage {
+                devices: vec![child.device_id.clone()],
+                percent: 0,
+                wait_secs: 0,
+            },
+            RolloutStage {
+                devices: vec![],
+                percent: 100,
+                wait_secs: 60,
+            },
+        ],
+    });
+    assert!(
+        update::offer(
+            &b,
+            manifest.clone(),
+            order.clone(),
+            Some(0),
+            vec![manager.device_id],
+            Some(chain.clone())
+        )
+        .is_err()
+    );
+    update::offer(
+        &b,
+        manifest,
+        order,
+        Some(0),
+        vec![child.device_id],
+        Some(chain),
+    )
+    .unwrap();
+    assert!(update::available(&b).is_none());
+    drop(b);
+    let b = open("manager");
+    let (_, req) = cside::request(&c, Default::default()).await.unwrap();
+    let resp = crate::lines::http_sync(
+        State(b.clone()),
+        Extension(PeerKey(child.key.public())),
+        Json(req),
+    )
+    .await;
+    assert!(resp.status().is_success());
+    let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    cside::apply(&c, serde_json::from_slice(&body).unwrap());
+    assert_eq!(update::available(&c).unwrap().version, "9.0.0");
+    assert!(futures::poll!(Box::pin(c.update_ready.notified())).is_ready());
+    assert!(futures::poll!(Box::pin(b.update_ready.notified())).is_pending());
+    let (_, req) = cside::request(&c, Default::default()).await.unwrap();
+    let mut hb = req.hb.decode_unverified().unwrap();
+    hb.agent_version = "9.0.0".into();
+    assert!(update::line_offer(&b, &hb).is_some());
+    hb.update_confirmed = true;
+    assert!(update::line_offer(&b, &hb).is_none());
+    assert!(b.store.kv_get("line_update:child").unwrap().is_none());
+}
+
+fn join_line(agent: &Agent, b: &Identity) {
+    let mut c = Identity::create(&agent.paths, "child".parse().unwrap(), "child".into()).unwrap();
+    c.root = b.root.clone();
+    c.manager_link = Some(ManagerLink {
+        b: b.device_id.clone(),
+        b_pubkey: b.key.public(),
+        b_ip: "10.89.1.1".into(),
+        b_port: 7443,
+    });
+    agent.set_identity(c.clone());
+    let chain = issue_badge(
+        IssuerKey::Device {
+            key: &b.key,
+            chain: b.chain.as_ref().unwrap(),
+        },
+        badge(&c, Role::C),
+    )
+    .unwrap();
+    c.install_chain(chain, &Default::default(), now()).unwrap();
+    agent.set_identity(c);
+}
+
+#[tokio::test]
+async fn live_line_enrollment_wakes_sync_without_restart() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let b = manager(&empty(&dir.path().join("b")));
+    let agent = empty(&dir.path().join("c"));
+    let role = agent.wait_role();
+    tokio::pin!(role);
+    assert!(futures::poll!(&mut role).is_pending());
+    join_line(&agent, &b);
+    assert_eq!(futures::poll!(&mut role), std::task::Poll::Ready(Role::C));
+    for seq in 0..2 {
+        let (link, req) = cside::request(&agent, Default::default()).await.unwrap();
+        assert_eq!(link.b, b.device_id);
+        assert_eq!(
+            hive_crypto::verify_by(&req.hb, &agent.me().unwrap().1.pubkey)
+                .unwrap()
+                .seq,
+            seq
+        );
+    }
+    assert!(!agent.desk.is_connected());
+}

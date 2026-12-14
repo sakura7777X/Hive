@@ -11,7 +11,7 @@ publish.workspace = true
 default = ["manage"]
 # Management features (issuing invites/badges for A, private lines for B). The compact
 # package for untrusted machines is built with `--no-default-features` (plan §14.1).
-manage = []
+manage = ["dep:uuid"]
 
 [lib]
 name = "hive_agent"
@@ -26,6 +26,7 @@ hive-proto.workspace = true
 hive-crypto.workspace = true
 hive-et.workspace = true
 anyhow.workspace = true
+semver.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -56,16 +57,19 @@ sysinfo.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
 subtle.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, optional = true }
+x25519-dalek.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service.workspace = true
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

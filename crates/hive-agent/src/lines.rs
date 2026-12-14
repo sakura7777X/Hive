@@ -13,7 +13,9 @@ use hive_proto::audit::AuditKind;
 use hive_proto::badge::{BadgeBody, BadgeChain, HolderKind, Issuer, default_validity_secs};
 use hive_proto::ids::{DeviceId, Role};
 use hive_proto::invite::{C_INVITE_CODE_PREFIX, CInviteCode, EnrollRequest};
-use hive_proto::limits::{BADGE_RENEW_BEFORE_SECS, CREDENTIAL_TTL_SECS};
+use hive_proto::limits::{
+    BADGE_RENEW_BEFORE_SECS, CREDENTIAL_RENEW_BEFORE_SECS, CREDENTIAL_TTL_SECS,
+};
 use hive_proto::net::{AssignmentPhase, NetKind, NetworkAssignment, RelayData, RoadAuth};
 use hive_proto::signed::encode_code;
 use hive_proto::ws::{CLineReport, DeviceFrame, PeerEntry};
@@ -206,8 +208,12 @@ pub async fn add(agent: &Arc<Agent>, name: &str) -> anyhow::Result<String> {
         .await?;
     agent.store.with(|c| {
         c.execute(
-            "UPDATE clines SET credential_id = ?1 WHERE c = ?2",
-            params![credential_id, c_id.as_str()],
+            "UPDATE clines SET credential_id = ?1, credential_expires = ?2 WHERE c = ?3",
+            params![
+                credential_id,
+                crate::now() + CREDENTIAL_TTL_SECS,
+                c_id.as_str()
+            ],
         )
         .map(|_| ())
     })?;
@@ -265,20 +271,24 @@ pub async fn remove(agent: &Arc<Agent>, c: &DeviceId) -> anyhow::Result<()> {
         crate::issuer::revoke(agent, c, "removed by its manager").await?;
     }
     if let Some(cli) = agent.road.cli(&line.assignment.id) {
-        let cred: Option<String> = agent
+        let creds: Option<(String, Option<String>)> = agent
             .store
             .with(|cn| {
                 cn.query_row(
-                    "SELECT credential_id FROM clines WHERE c = ?1",
+                    "SELECT credential_id, pending_credential_id FROM clines WHERE c = ?1",
                     params![c.as_str()],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
             })
             .ok()
             .flatten();
-        if let Some(cred) = cred.filter(|s: &String| !s.is_empty()) {
-            let _ = cli.credential_revoke(&cred).await;
+        if let Some((cred, pending)) = creds {
+            for id in std::iter::once(cred).chain(pending) {
+                if !id.is_empty() {
+                    let _ = cli.credential_revoke(&id).await;
+                }
+            }
         }
     }
     agent.store.with(|cn| {
@@ -402,6 +412,41 @@ pub async fn http_enroll(
     }
 }
 
+/// The caller supplies a hash, never a URL. Only fetch its assigned signed artifact.
+pub(crate) async fn http_update(
+    State(agent): State<Arc<Agent>>,
+    Extension(key): Extension<PeerKey>,
+    Json(req): Json<crate::update::LineDownload>,
+) -> Response {
+    let Ok((id, me)) = agent.me() else {
+        return bad(StatusCode::SERVICE_UNAVAILABLE, "not ready");
+    };
+    let Some(root) = id.root else {
+        return bad(StatusCode::SERVICE_UNAVAILABLE, "not ready");
+    };
+    let client = agent
+        .revocations
+        .read()
+        .ok()
+        .and_then(|set| hive_crypto::verify_chain(&req.chain, &root, crate::now(), &set).ok());
+    let Some(c) = client.filter(|c| {
+        me.role == Role::B
+            && c.role() == Role::C
+            && c.manager() == Some(&me.device_id)
+            && c.pubkey() == &key.0
+            && is_line(&agent, c.device_id())
+    }) else {
+        return bad(StatusCode::FORBIDDEN, "not my client");
+    };
+    let busy = agent.busy.transfer().await;
+    match crate::update::for_client(&agent, c.device_id(), &req.sha256).await {
+        Ok(bytes) => busy
+            .until_sent(axum::body::Body::from(bytes))
+            .into_response(),
+        Err(_) => bad(StatusCode::BAD_GATEWAY, "update unavailable"),
+    }
+}
+
 /// `POST /peer/v1/line/sync` — a C's heartbeat; forwarded to the desk.
 pub async fn http_sync(
     State(agent): State<Arc<Agent>>,
@@ -426,15 +471,16 @@ pub async fn http_sync(
     if c.role() != Role::C || c.manager() != Some(&me.device_id) || c.pubkey() != &key.0 {
         return bad(StatusCode::FORBIDDEN, "not my client");
     }
-    if hive_crypto::verify_by(&req.hb, c.pubkey())
-        .map(|hb| &hb.device_id == c.device_id())
-        .unwrap_or(false)
-    {
-        agent.desk.send(DeviceFrame::RelayHeartbeat {
-            hb: req.hb.clone(),
-            chain: req.chain.clone(),
-        });
+    let Ok(hb) = hive_crypto::verify_by(&req.hb, c.pubkey()) else {
+        return bad(StatusCode::FORBIDDEN, "invalid heartbeat");
+    };
+    if &hb.device_id != c.device_id() {
+        return bad(StatusCode::FORBIDDEN, "wrong device");
     }
+    agent.desk.send(DeviceFrame::RelayHeartbeat {
+        hb: req.hb,
+        chain: req.chain,
+    });
     let renewed = if c.leaf.valid_until - now < BADGE_RENEW_BEFORE_SECS {
         id.chain.as_ref().and_then(|chain| {
             hive_crypto::issue::renew_badge(
@@ -462,11 +508,175 @@ pub async fn http_sync(
             .map(|_| ())
         });
     }
+    let road = renew_road(&agent, &me.device_id, c.device_id(), req.road_revision).await;
     Json(LineSyncResponse {
         revocations: set.notices().to_vec(),
         restores: set.restores().to_vec(),
         renewed,
         manager_name: id.name.clone(),
+        road,
+        update_offer: crate::update::line_offer(&agent, &hb),
     })
     .into_response()
+}
+
+/// What to do about a C's road credential on one sync (review F-03). Same overlap as the
+/// main network: a new credential is issued 15 days before the old one runs out and offered
+/// on every sync; the old one is revoked only when the C has reached us over the road with
+/// the new config — which proves the new credential works.
+#[derive(Debug, PartialEq, Eq)]
+enum Renewal {
+    Nothing,
+    /// Issue a new credential and offer it.
+    Start,
+    /// Offer the pending credential again.
+    Offer,
+    /// The C runs the new config: revoke the old credential.
+    Confirm,
+}
+
+fn renewal_step(
+    now: i64,
+    expires: i64,
+    pending: bool,
+    c_revision: u64,
+    running: Option<u64>,
+) -> Renewal {
+    match (pending, running) {
+        (true, Some(r)) if r == c_revision + 1 => Renewal::Confirm,
+        (true, _) => Renewal::Offer,
+        (false, _) if expires - now < CREDENTIAL_RENEW_BEFORE_SECS => Renewal::Start,
+        (false, _) => Renewal::Nothing,
+    }
+}
+
+async fn renew_road(
+    agent: &Agent,
+    me: &DeviceId,
+    c: &DeviceId,
+    running: Option<u64>,
+) -> Option<NetworkAssignment> {
+    type Row = (String, String, String, i64, Option<String>, i64);
+    let (b_side, c_ip, old_id, expires, pending, c_revision): Row = agent
+        .store
+        .with(|cn| {
+            cn.query_row(
+                "SELECT assignment, c_ip, credential_id, credential_expires, pending_credential_id, c_revision
+                 FROM clines WHERE c = ?1 AND state = 'active'",
+                params![c.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()
+        })
+        .ok()
+        .flatten()?;
+    let b_side: NetworkAssignment = serde_json::from_str(&b_side).ok()?;
+    let cli = agent.road.cli(&b_side.id)?;
+    let now = crate::now();
+    let c_revision = c_revision.max(1) as u64;
+    match renewal_step(now, expires, pending.is_some(), c_revision, running) {
+        Renewal::Nothing => None,
+        Renewal::Confirm => {
+            let new_id = pending?;
+            if !old_id.is_empty() && cli.credential_revoke(&old_id).await.is_err() {
+                tracing::warn!("revoking the old private-line credential failed; will retry");
+                return None;
+            }
+            let new_expiry = cli
+                .credential_list()
+                .await
+                .ok()
+                .and_then(|l| l.into_iter().find(|r| r.credential_id == new_id))
+                .map(|r| r.expiry_unix)
+                .unwrap_or(now + CREDENTIAL_TTL_SECS);
+            agent
+                .store
+                .with(|cn| {
+                    cn.execute(
+                        "UPDATE clines SET credential_id = ?1, pending_credential_id = NULL,
+                         c_revision = ?2, credential_expires = ?3 WHERE c = ?4",
+                        params![new_id, (c_revision + 1) as i64, new_expiry, c.as_str()],
+                    )
+                    .map(|_| ())
+                })
+                .ok()?;
+            agent.audit.record(
+                AuditKind::Rekey,
+                Some(me),
+                Some(c),
+                "renewed a private line's road credential".to_string(),
+                serde_json::Value::Null,
+            );
+            None
+        }
+        Renewal::Start | Renewal::Offer => {
+            let new_id = pending.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            // Asking again with the same id returns the same credential (lab §3), so the
+            // secret itself is never stored here.
+            let cred = cli
+                .credential_generate(&hive_et::cli::CredentialRequest {
+                    credential_id: new_id.clone(),
+                    ttl_secs: CREDENTIAL_TTL_SECS as u64,
+                    allow_relay: false,
+                    groups: vec![],
+                    reusable: false,
+                })
+                .await
+                .ok()?;
+            agent
+                .store
+                .with(|cn| {
+                    cn.execute(
+                        "UPDATE clines SET pending_credential_id = ?1 WHERE c = ?2",
+                        params![new_id, c.as_str()],
+                    )
+                    .map(|_| ())
+                })
+                .ok()?;
+            let mut a = b_side;
+            a.auth = RoadAuth::Credential {
+                credential: cred.credential_secret,
+            };
+            a.ipv4 = format!("{c_ip}/29");
+            a.revision = c_revision + 1;
+            Some(a)
+        }
+    }
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+
+    #[test]
+    fn renewal_follows_the_overlap_rules() {
+        let day = 86_400;
+        let now = 1_000 * day;
+        // Plenty of time left.
+        assert_eq!(
+            renewal_step(now, now + 20 * day, false, 1, Some(1)),
+            Renewal::Nothing
+        );
+        // 15 days before expiry: issue a new credential.
+        assert_eq!(
+            renewal_step(now, now + 14 * day, false, 1, Some(1)),
+            Renewal::Start
+        );
+        // Old Cs that do not report their revision still get it offered.
+        assert_eq!(
+            renewal_step(now, now + 14 * day, false, 1, None),
+            Renewal::Start
+        );
+        // Pending and the C still runs the old config: offer again, keep the old one.
+        assert_eq!(
+            renewal_step(now, now + 14 * day, true, 1, Some(1)),
+            Renewal::Offer
+        );
+        assert_eq!(renewal_step(now, now - day, true, 1, None), Renewal::Offer);
+        // The C reached us with the new revision: retire the old credential.
+        assert_eq!(
+            renewal_step(now, now + 14 * day, true, 1, Some(2)),
+            Renewal::Confirm
+        );
+    }
 }

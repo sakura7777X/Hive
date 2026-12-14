@@ -90,6 +90,13 @@ const MIGRATIONS: &[&str] = &[
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );",
+    // 2 — private-line road credentials are renewed like the main network's (review F-03)
+    "ALTER TABLE clines ADD COLUMN credential_expires INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE clines ADD COLUMN pending_credential_id TEXT;
+    ALTER TABLE clines ADD COLUMN c_revision INTEGER NOT NULL DEFAULT 1;
+    UPDATE clines SET credential_expires = created_at + 2592000 WHERE credential_expires = 0;",
+    // 3 — depot files carry a generation so expiry never removes a fresh replacement (F-09)
+    "ALTER TABLE files ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Thread-safe handle to the database.
@@ -152,6 +159,16 @@ impl Store {
         self.with(|c| {
             c.execute(
                 "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn kv_remove_if(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM kv WHERE key = ?1 AND value = ?2",
                 params![key, value],
             )
             .map(|_| ())

@@ -13,7 +13,7 @@ use hive_proto::{
     heartbeat::Heartbeat,
     ids::Platform,
     limits::{CREDENTIAL_TTL_SECS, PEER_API_PORT},
-    net::{AssignmentPhase, NetKind, NetworkAssignment, RelayData, RoadAuth},
+    net::{AssignmentPhase, BootstrapPeer, NetKind, NetworkAssignment, RelayData, RoadAuth},
     ws::{CLineReport, PeerEntry, ServerFrame},
 };
 use rusqlite::{Connection, params};
@@ -39,6 +39,12 @@ pub struct Device {
     pub update: Option<String>,
     pub revision: u64,
     pub red_alert: bool,
+    /// The S device's standby relay while the fallback is on (decision D-07, revised).
+    #[serde(default)]
+    pub relay: Option<NetworkAssignment>,
+    /// The port its peer API listens on, as it said in its hello (review F-21).
+    #[serde(default)]
+    pub peer_port: Option<u16>,
 }
 
 impl Device {
@@ -106,6 +112,8 @@ impl Device {
             update: None,
             revision: 0,
             red_alert: false,
+            relay: None,
+            peer_port: None,
         })
     }
     pub fn ip(&self) -> Option<String> {
@@ -117,7 +125,7 @@ impl Device {
         self.badge.holder == HolderKind::Agent && self.badge.role != Role::C
     }
     pub fn assignments(&self) -> Vec<NetworkAssignment> {
-        self.assignment.iter().cloned().collect()
+        self.assignment.iter().chain(&self.relay).cloned().collect()
     }
     pub fn assign(&mut self, ctx: &mut Ctx, card: Option<Card>) -> Result<()> {
         ensure!(self.main() && !self.revoked);
@@ -165,34 +173,84 @@ impl Device {
                 .auth
                 .clone()
         };
+        let peers = bootstrap_peers(ctx, vps);
+        // The VPS's main node never carries data, for the main network or for private lines:
+        // it introduces devices to each other. Carrying data is the standby relay's job.
         let mut a = NetworkAssignment {
             id: "main".into(),
             kind: NetKind::Main,
-            network_name,
+            network_name: network_name.clone(),
             auth,
             ipv4,
-            peers: road.peers.clone(),
+            peers,
             listeners: if vps {
                 &road.vps_listeners
             } else {
                 &road.member_listeners
             }
             .clone(),
-            relay_data: if vps && !fallback::load(ctx.db)?.state.enabled {
+            relay_data: if vps {
                 RelayData::ControlOnly
             } else {
                 RelayData::Normal
             },
             private_mode: !vps,
             secure_mode: true,
-            relay_network_whitelist: if vps { Some(whitelist(ctx.db)?) } else { None },
+            relay_network_whitelist: vps.then(Vec::new),
             phase: AssignmentPhase::Active,
             revision: self.revision,
         };
-        if self.assignment.as_ref() != Some(&a) {
+        let mut relay = None;
+        if vps && road.relay_port != 0 && fallback::load(ctx.db)?.state.enabled {
+            let (_, network_secret): (String, String) =
+                get(ctx.db, "system", "main")?.context("missing network")?;
+            // The main network itself must be on the list: a node whose own network is
+            // missing from its whitelist tells everyone to avoid it for data, and the black
+            // hole stays (lab: docs/findings/easytier-netns-lab.md §7).
+            let carries = relay_whitelist(ctx.db, &network_name)?;
+            relay = Some(NetworkAssignment {
+                id: "relay".into(),
+                kind: NetKind::Relay,
+                network_name,
+                auth: RoadAuth::Secret { network_secret },
+                ipv4: String::new(),
+                // Meet the main node first: that is where the list of trusted road
+                // credentials comes from.
+                peers: road
+                    .vps_tcp_port()
+                    .map(|p| BootstrapPeer {
+                        uri: format!("tcp://127.0.0.1:{p}"),
+                        public_key: None,
+                    })
+                    .into_iter()
+                    .collect(),
+                listeners: vec![format!("tcp://0.0.0.0:{}", road.relay_port)],
+                relay_data: RelayData::Normal,
+                private_mode: false,
+                secure_mode: true,
+                relay_network_whitelist: Some(carries),
+                phase: AssignmentPhase::Active,
+                revision: self.revision,
+            });
+        }
+        let same_relay = match (&self.relay, &relay) {
+            (Some(old), Some(new)) => {
+                NetworkAssignment {
+                    revision: new.revision,
+                    ..old.clone()
+                } == *new
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if self.assignment.as_ref() != Some(&a) || !same_relay {
             self.revision += 1;
             a.revision = self.revision;
             self.assignment = Some(a);
+            self.relay = relay.map(|r| NetworkAssignment {
+                revision: self.revision,
+                ..r
+            });
             ctx.send(
                 self.id(),
                 ServerFrame::Assignments {
@@ -211,6 +269,10 @@ impl Device {
 }
 pub fn applied(ctx: &mut Ctx, id: &DeviceId, network: String, revision: u64) -> Result<()> {
     let d = Device::load(ctx.db, id)?;
+    if network == "relay" {
+        ensure!(d.badge.role == Role::S);
+        return ctx.audit(AuditKind::Fallback, Some(id), None, "Standby relay applied");
+    }
     ensure!(network == "main" && revision == d.revision);
     ctx.db.execute(
         "UPDATE retire SET deadline=0 WHERE device=? AND revision<=?",
@@ -231,7 +293,7 @@ pub fn directory(db: &Connection) -> Result<Vec<PeerEntry>> {
             name: d.meta.name,
             pubkey: d.badge.pubkey,
             enc_pubkey: d.badge.enc_pubkey,
-            peer_port: PEER_API_PORT,
+            peer_port: d.peer_port.unwrap_or(PEER_API_PORT),
             revoked: d.revoked,
         })
         .collect())
@@ -241,6 +303,54 @@ pub fn changed(ctx: &mut Ctx) -> Result<()> {
         peers: directory(ctx.db)?,
     });
     Ok(())
+}
+/// Who a main-network node connects to first (the same list for every member, D-02):
+/// the configured public nodes, the VPS's main node (the always-on introducer) and the
+/// standby relay. Both VPS nodes are reached through the desk's own domain (decision 3:
+/// everything goes by name, the VPS address changes). The VPS itself gets only the public
+/// nodes.
+fn bootstrap_peers(ctx: &Ctx, vps: bool) -> Vec<BootstrapPeer> {
+    let road = &ctx.app.config.road;
+    let host = ctx.app.config.public_url.host_str().unwrap_or_default();
+    let ours = |p: &BootstrapPeer| {
+        url::Url::parse(&p.uri)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(host)))
+            .unwrap_or(false)
+    };
+    let mut peers: Vec<BootstrapPeer> = road
+        .peers
+        .iter()
+        .filter(|p| !(vps && ours(p)))
+        .cloned()
+        .collect();
+    if !vps && !host.is_empty() {
+        if !peers.iter().any(&ours)
+            && let Some(port) = road.vps_tcp_port()
+        {
+            peers.push(BootstrapPeer {
+                uri: format!("tcp://{host}:{port}"),
+                public_key: None,
+            });
+        }
+        if road.relay_port != 0 {
+            peers.push(BootstrapPeer {
+                uri: format!("tcp://{host}:{}", road.relay_port),
+                public_key: None,
+            });
+        }
+    }
+    let mut seen = HashSet::new();
+    peers.retain(|p| seen.insert(p.uri.clone()));
+    peers
+}
+/// Networks the standby relay carries data for: the main network and every private line.
+fn relay_whitelist(db: &Connection, main: &str) -> Result<Vec<String>> {
+    let mut names = whitelist(db)?;
+    names.push(main.to_string());
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 fn whitelist(db: &Connection) -> Result<Vec<String>> {
     let mut names: Vec<_> = Device::all(db)?

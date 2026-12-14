@@ -12,7 +12,10 @@ use hive_proto::invite::{
     CInviteCode, EnrollRequest, EnrollState, INVITE_CODE_PREFIX, Invite, InviteCode,
 };
 use hive_proto::signed::{decode_code, encode_code};
+use hive_proto::ui::{LocalEnrollBody, LocalStatus};
 use hive_proto::ws::PeerEntry;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_util::rt::TokioIo;
 
 use crate::agent::{AGENT_VERSION, Agent};
 use crate::identity::{Identity, ManagerLink, Pending};
@@ -23,6 +26,61 @@ pub enum EnrollOutcome {
     Done,
     /// Waiting for the issuer (A's machine may be asleep; it signs automatically on wake).
     Pending,
+}
+
+/// Only a refused loopback connection permits offline provisioning. Never replay a
+/// one-use invite after a timeout, API error or ambiguous response.
+pub async fn standalone(
+    cfg: crate::config::AgentConfig,
+    code: String,
+) -> anyhow::Result<(EnrollOutcome, bool)> {
+    let addr = (std::net::Ipv4Addr::LOCALHOST, cfg.local_port);
+    match tokio::net::TcpStream::connect(addr).await {
+        Ok(io) => {
+            let token = std::fs::read_to_string(crate::paths::Paths::resolve(&cfg).local_token())?;
+            let outcome = live(io, token.trim(), code).await.map_err(|_| {
+                anyhow::anyhow!("the running service could not complete enrollment")
+            })?;
+            Ok((outcome, true))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            let agent = Agent::open(cfg)?;
+            let result = enroll(&agent, &code)
+                .await
+                .map_err(|_| anyhow::anyhow!("offline enrollment failed"))?;
+            Ok((result, false))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) async fn live(
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    token: &str,
+    code: String,
+) -> anyhow::Result<EnrollOutcome> {
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+    tokio::spawn(connection);
+    let req = http::Request::post("/ui/v1/local/enroll")
+        .header(http::header::HOST, "127.0.0.1")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Full::new(bytes::Bytes::from(serde_json::to_vec(
+            &LocalEnrollBody { code },
+        )?)))?;
+    let resp = sender.send_request(req).await?;
+    anyhow::ensure!(resp.status().is_success(), "enrollment rejected");
+    let bytes = Limited::new(resp.into_body(), 2 << 20)
+        .collect()
+        .await
+        .map_err(|_| anyhow::anyhow!("invalid service response"))?
+        .to_bytes();
+    let status: LocalStatus = serde_json::from_slice(&bytes)?;
+    Ok(if status.enrolled {
+        EnrollOutcome::Done
+    } else {
+        EnrollOutcome::Pending
+    })
 }
 
 fn refuse_if_set_up(agent: &Agent) -> anyhow::Result<()> {
@@ -145,7 +203,7 @@ pub async fn poll_pending(
                 Err(e) => tracing::warn!("odd answer from the desk: {e}"),
             },
             Ok(r) => tracing::info!("desk answered {} while waiting for the badge", r.status()),
-            Err(e) => tracing::info!("desk unreachable while waiting for the badge: {e}"),
+            Err(_) => tracing::info!("desk unreachable while waiting for the badge"),
         }
         if limit.is_some_and(|l| started.elapsed() >= l) {
             return Ok(EnrollOutcome::Pending);
@@ -214,6 +272,12 @@ pub fn appoint_request(agent: &Arc<Agent>, name: &str) -> anyhow::Result<String>
 async fn install_badge_code(agent: &Arc<Agent>, code: BadgeCode) -> anyhow::Result<EnrollOutcome> {
     let mut id = agent
         .identity()
+        .or_else(|| {
+            Identity::load(&agent.paths)
+                .ok()
+                .flatten()
+                .filter(|id| matches!(id.pending, Some(Pending::Appoint { .. })))
+        })
         .ok_or_else(|| anyhow::anyhow!("run `hive-agent appoint-request` on this machine first"))?;
     id.root = Some(code.root.clone());
     id.server = Some(code.server.trim_end_matches('/').to_string());

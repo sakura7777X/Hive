@@ -51,6 +51,10 @@ pub struct Road {
     pub member_listeners: Vec<String>,
     pub vps_listeners: Vec<String>,
     pub peers: Vec<BootstrapPeer>,
+    /// TCP port of the standby relay (decision D-07, revised). Members reach it at
+    /// `tcp://<public_url host>:<relay_port>`; it only listens while the fallback is on.
+    /// 0 = no standby relay.
+    pub relay_port: u16,
 }
 impl Default for Road {
     fn default() -> Self {
@@ -65,7 +69,18 @@ impl Default for Road {
             member_listeners,
             vps_listeners,
             peers: vec![],
+            relay_port: hive_proto::limits::RELAY_PORT,
         }
+    }
+}
+impl Road {
+    /// The port the VPS's main node listens on for TCP (the standby relay meets it there).
+    pub fn vps_tcp_port(&self) -> Option<u16> {
+        self.vps_listeners
+            .iter()
+            .filter_map(|l| l.strip_prefix("tcp://"))
+            .filter_map(|a| a.rsplit_once(':')?.1.parse().ok())
+            .next()
     }
 }
 impl Config {

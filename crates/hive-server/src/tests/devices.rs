@@ -1,13 +1,119 @@
 use super::*;
 use crate::lights::capabilities;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use hive_crypto::{proofs::enroll_proof, rand::random_secret_b64};
 use hive_proto::{
+    envelope::FallbackMode,
+    files::{Folder, PutParams},
     invite::{EnrollRequest, EnrollState, Invite},
-    net::{RelayData, RoadAuth},
+    limits::{DESK_FRAME_MAX, RELAY_BODY_MAX, RELAY_FILE_MAX, RELAY_SEALED_MAX},
+    net::{NetKind, RelayData, RoadAuth},
     policy::Capability,
     revocation::Restore,
     ws::CLineReport,
 };
+
+#[test]
+fn sealed_file_at_plaintext_limit_fits_both_directions() {
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let a = Agent::admin(&root);
+    let b = a.child("worker", Role::B);
+    let data = vec![0; RELAY_FILE_MAX as usize];
+    let p = PutParams {
+        folder: Folder::Public,
+        path: "daily".into(),
+        size: RELAY_FILE_MAX,
+        sha256: hive_crypto::sha256_hex(&data),
+        upload_id: None,
+        offset: 0,
+    };
+    let letter = a.writer().letter(
+        Recipient::Device(b.id().clone()),
+        Action::FilesPut,
+        &p,
+        now(),
+        600,
+        None,
+        Some(p.sha256.clone()),
+    );
+    let nonce = letter.envelope.decode_unverified().unwrap().id;
+    let sealed =
+        hive_crypto::seal::seal(&b.b.enc_pubkey.unwrap(), &data, nonce.as_str().as_bytes());
+    drop(data);
+    let raw = serde_json::to_vec(&sealed).unwrap();
+    assert_eq!(raw.len(), RELAY_SEALED_MAX);
+    drop(sealed);
+    let body = STANDARD.encode(&raw);
+    drop(raw);
+    assert_eq!(body.len(), RELAY_BODY_MAX);
+    let limit = DESK_FRAME_MAX;
+    let send = D::Send {
+        client_ref: u64::MAX,
+        letter,
+        body_b64: Some(body),
+    };
+    assert!(serde_json::to_vec(&send).unwrap().len() <= limit);
+    let D::Send { body_b64, .. } = send else {
+        unreachable!()
+    };
+    let reply = a
+        .writer()
+        .reply(b.id(), &nonce, Ok(json!({"size":p.size})), now());
+    let reply = D::Reply {
+        relay_id: u64::MAX,
+        reply,
+        body_b64,
+    };
+    assert!(serde_json::to_vec(&reply).unwrap().len() <= limit);
+}
+
+#[tokio::test]
+async fn exec_reply_survives_expired_delivery_without_reviving_it() {
+    let (app, a, b) = Lab::offline().await;
+    let (a, b, nonce, signed) = app
+        .tx(move |ctx| {
+            let t = now();
+            let letter = a.writer().letter(
+                Recipient::Device(b.id().clone()),
+                Action::ExecRun,
+                &json!({"argv":["test"]}),
+                t,
+                120,
+                None,
+                None,
+            );
+            let nonce = letter.envelope.decode_unverified()?.id;
+            crate::mailbox::send(ctx, &a.b, 7, letter, None)?;
+            let relay_id = ctx.db.query_row("SELECT id FROM mail", [], |r| r.get(0))?;
+            assert_eq!(
+                ctx.db
+                    .execute("DELETE FROM mail WHERE expires<?", [t + 180])?,
+                1
+            );
+            let signed = b
+                .writer()
+                .reply(a.id(), &nonce, Ok(json!({"exit_code":0})), t + 180);
+            crate::mailbox::answer(ctx, &b.b, relay_id, Some(signed.clone()), None)?;
+            Ok((a, b, nonce, signed))
+        })
+        .await
+        .unwrap();
+    app.tx(move |ctx| {
+        let p = json!({"exec_id":nonce});
+        let fetch = |ctx: &mut crate::state::Ctx, sender: &Agent| -> anyhow::Result<Value> {
+            let letter = sender.letter(Recipient::Server, Action::ExecResult, &p);
+            let opened = crate::mailbox::open(ctx, &sender.b, &letter)?;
+            Ok(crate::server_letters::execute(ctx, opened)?.result)
+        };
+        assert!(fetch(ctx, &b).is_err());
+        assert!(fetch(ctx, &a)? == serde_json::to_value(signed)?);
+        ctx.app.completions.lock().unwrap().expire(now() + 301);
+        assert!(fetch(ctx, &a).is_err());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
 
 #[tokio::test]
 async fn first_hello_registers_root_appointed_admin() {
@@ -167,17 +273,85 @@ async fn handshake_and_cline_isolation() {
         c_line_ip: "10.89.1.2".into(),
     };
     send(&mut ws, D::ReportCLines { lines: vec![line] }).await;
+    for _ in 0..50 {
+        if l.app
+            .tx({
+                let c = c.id().clone();
+                move |ctx| Ok(Device::find(ctx.db, &c)?.is_some_and(|d| d.line.is_some()))
+            })
+            .await
+            .unwrap()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The VPS's main node never carries data, so a new private line changes nothing there.
+    let stored = l.device(s.id()).await;
+    let main = stored.assignment.as_ref().unwrap();
+    assert_eq!(main.ipv4, "10.88.0.1/24");
+    assert_eq!(main.relay_data, RelayData::ControlOnly);
+    assert_eq!(main.relay_network_whitelist.as_deref(), Some(&[][..]));
+    assert!(!main.private_mode && main.secure_mode && main.revision == 1);
+    assert!(stored.relay.is_none());
+    assert!(l.device(c.id()).await.assignment.is_none());
+
+    // Switching the standby relay on gives the VPS a second, address-less node that may
+    // carry the main network and the private line.
+    let admin = l.a.id().clone();
+    l.app
+        .tx(move |ctx| crate::fallback::tick(ctx, Some((&admin, FallbackMode::ForceOn))))
+        .await
+        .unwrap();
     let S::Assignments { assignments } =
         until(&mut vps, |f| matches!(f, S::Assignments { .. })).await
     else {
         panic!()
     };
-    let a = &assignments[0];
-    assert_eq!(a.ipv4, "10.88.0.1/24");
-    assert_eq!(a.relay_data, RelayData::ControlOnly);
-    assert_eq!(a.relay_network_whitelist.as_ref().unwrap(), &["hv-123"]);
-    assert!(!a.private_mode && a.secure_mode && a.revision == 2);
-    assert!(l.device(c.id()).await.assignment.is_none());
+    assert_eq!(assignments.len(), 2);
+    let relay = &assignments[1];
+    assert_eq!(relay.kind, NetKind::Relay);
+    assert_eq!(relay.ipv4, "");
+    assert_eq!(relay.relay_data, RelayData::Normal);
+    // The private line and the main network itself (else the relay says "avoid me").
+    let list = relay.relay_network_whitelist.as_ref().unwrap();
+    assert!(list.contains(&"hv-123".to_string()) && list.contains(&relay.network_name));
+    assert_eq!(list.len(), 2);
+    assert_eq!(relay.listeners, ["tcp://0.0.0.0:11020"]);
+    assert_eq!(relay.peers[0].uri, "tcp://127.0.0.1:11010");
+    assert!(matches!(relay.auth, RoadAuth::Secret { .. }));
+    assert_eq!(assignments[0].relay_data, RelayData::ControlOnly);
+    // ... and off again removes it.
+    let admin = l.a.id().clone();
+    l.app
+        .tx(move |ctx| crate::fallback::tick(ctx, Some((&admin, FallbackMode::ForceOff))))
+        .await
+        .unwrap();
+    let S::Assignments { assignments } =
+        until(&mut vps, |f| matches!(f, S::Assignments { .. })).await
+    else {
+        panic!()
+    };
+    assert_eq!(assignments.len(), 1);
+    // Members always list the standby relay, the VPS itself does not.
+    let _admin_ws = l.connect(&l.a).await;
+    let admin = l.device(l.a.id()).await;
+    let uris: Vec<_> = admin
+        .assignment
+        .as_ref()
+        .unwrap()
+        .peers
+        .iter()
+        .map(|p| p.uri.as_str())
+        .collect();
+    assert_eq!(
+        uris,
+        [
+            "tcp://hive.example.com:11010",
+            "tcp://hive.example.com:11020"
+        ]
+    );
+    assert!(!main.peers.iter().any(|p| p.uri.ends_with(":11020")));
 }
 #[tokio::test]
 async fn offline_mail_and_signed_reply() {
@@ -545,4 +719,120 @@ async fn metadata_and_policy() {
     let target = l.device(b.id()).await;
     assert!(capabilities(x.id(), Role::X, &target, &[]).contains(&Capability::FilesPublic));
     assert!(!capabilities(x.id(), Role::X, &target, &[]).contains(&Capability::Exec));
+}
+#[tokio::test]
+async fn no_switching_off_right_after_a_desk_restart() {
+    use hive_proto::limits::FALLBACK_RESTART_GRACE_SECS;
+    let l = Lab::new().await;
+    let t = now();
+    let fresh = l
+        .app
+        .tx(move |ctx| crate::fallback::observe(ctx, t))
+        .await
+        .unwrap();
+    assert!(!fresh.holds_without_relay, "no reports yet is no evidence");
+    let settled = l
+        .app
+        .tx(move |ctx| crate::fallback::observe(ctx, t + FALLBACK_RESTART_GRACE_SECS))
+        .await
+        .unwrap();
+    assert!(settled.holds_without_relay);
+}
+#[tokio::test]
+async fn devices_seeing_each_other_only_through_the_vps_main_node_are_cut_off() {
+    use hive_proto::{
+        heartbeat::{Heartbeat, NetStatus, PeerLink, RoadMode, RoadStatus},
+        net::PathKind,
+    };
+    let l = Lab::new().await;
+    let (b1, b2) = (l.a.child("b-one", Role::B), l.a.child("b-two", Role::B));
+    let beat = |me: &Agent, peer: &Agent, path: PathKind| Heartbeat {
+        v: 1,
+        device_id: me.id().clone(),
+        seq: 1,
+        at: now(),
+        agent_version: "1".into(),
+        platform: Platform::Linux,
+        hostname: "host".into(),
+        metrics: Default::default(),
+        road: RoadStatus {
+            mode: RoadMode::Tun,
+            et_version: None,
+            networks: vec![NetStatus {
+                id: "main".into(),
+                running: true,
+                ipv4: None,
+                // hive-et classifies a route whose next hop is the VPS main node as
+                // unreachable: that node drops data.
+                peers: vec![PeerLink {
+                    device: Some(peer.id().clone()),
+                    ipv4: None,
+                    path,
+                    latency_ms: None,
+                    loss_pct: None,
+                }],
+                nodes: vec![],
+                relays: vec![],
+            }],
+        },
+        busy: Default::default(),
+        clock_skew_secs: None,
+        rollback_order: None,
+        update_confirmed: true,
+    };
+    let mut w1 = l.connect(&b1).await;
+    let mut w2 = l.connect(&b2).await;
+    send(
+        &mut w1,
+        D::Heartbeat {
+            hb: beat(&b1, &b2, PathKind::Unreachable),
+        },
+    )
+    .await;
+    send(
+        &mut w2,
+        D::Heartbeat {
+            hb: beat(&b2, &b1, PathKind::Unreachable),
+        },
+    )
+    .await;
+    for _ in 0..100 {
+        let (d1, d2) = (l.device(b1.id()).await, l.device(b2.id()).await);
+        if d1.hb.is_some() && d2.hb.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let t = now();
+    let obs = l
+        .app
+        .tx(move |ctx| crate::fallback::observe(ctx, t))
+        .await
+        .unwrap();
+    assert_eq!(obs.unreachable.len(), 1, "{obs:?}");
+    // Once one side reaches the other through the standby relay, the pair is fine.
+    send(
+        &mut w1,
+        D::Heartbeat {
+            hb: beat(&b1, &b2, PathKind::Fallback),
+        },
+    )
+    .await;
+    for _ in 0..100 {
+        let reached = l
+            .device(b1.id())
+            .await
+            .hb
+            .is_some_and(|h| h.road.networks[0].peers[0].path == PathKind::Fallback);
+        if reached {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let obs = l
+        .app
+        .tx(move |ctx| crate::fallback::observe(ctx, t))
+        .await
+        .unwrap();
+    assert!(obs.unreachable.is_empty(), "{obs:?}");
 }

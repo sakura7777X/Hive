@@ -39,13 +39,21 @@ Handshake (see `hive_proto::ws`):
 
 Then (device → desk):
 - `heartbeat` — store latest + metrics history; update light; push UI events.
+  The optional `hb.update_confirmed` defaults to false. Promotion requires the target
+  version, local startup confirmation and a fresh, continuously ready road (including
+  relayed C heartbeats). Failed beats or gaps restart the observation window.
+  `hello` and `heartbeat.hb` optionally include `rollback_order` (failed rollout nonce,
+  absent by default). A rollback detected on reconnect or reported by a signed line
+  heartbeat pauses that target and blocks promotion until a new signed rollout.
 - `relay_heartbeat` (from a B, carrying its C's signed heartbeat + C chain) — verify the C
   chain, `manager == sender`, signature; store as the C's heartbeat.
 - `send { client_ref, letter }` — mailbox relay. The desk checks the sender's chain and that
   `letter.envelope.from == this device` (no forwarding of others' letters), then
   `send_ack { client_ref, relay_id }` and delivers (`deliver`) to the recipient now or when
   it connects, until the envelope expires. `request.submit` letters are additionally
-  stored in the inbox and copied to the owner's dashboard (D-05).
+  stored in the inbox and copied to the owner's dashboard (D-05). For a request,
+  `send_ack` means queued, not delivered or approved. The sender records the request ID
+  immediately; other operations still wait for an actual reply.
 - `reply { relay_id, reply }` / `ack { relay_id }` — route the reply back to the sender
   (`deliver_reply { client_ref, reply }` or to a waiting browser request).
 - `issue_badge`, `issue_web_badge`, `reject_enrollment`, `renew_badge` — issuers only (A).
@@ -56,15 +64,26 @@ Then (device → desk):
   X `held.release` letter applies or drops them.
 - `publish_restore { restore }` — root-signed only.
 - `report_c_lines { lines }` — from a B: remember each C (chain verified, manager == B) and
-  the line network names; regenerate the VPS relay whitelist (exact names, D-08).
+  the line network names; they become the standby relay's whitelist (exact names, D-08).
 - `assignment_applied { id, revision }` — progress of rekeys.
 - `pong`.
 
 Desk → device additionally: `assignments` (changed road config), `directory` (roster
 changes), `rollout`, `badge_renewed`, `notify`, `ping` every 25 s.
 
+`rollout` carries the signed `manifest` and `order`, plus optional zero-based `stage`,
+resolved `targets` (default `[]`) and `issuer_chain`. Each delivery identifies its
+actual recipient, including on reconnect. B does not apply an ambiguous legacy B/C
+delivery to itself. For C, B queues a separate `update_offer` (`manifest`, `order_id`)
+on `POST /peer/v1/line/sync` responses (absent by default) until C's signed heartbeat
+confirms installation or rollback. C requests bytes only from B via mutually authenticated
+`POST /peer/v1/line/update {chain, sha256}`. B selects the compact artifact from the
+queued signed manifest; both sides check size and hash. No desk or external download by C.
+
 Relayed file bytes ride in the optional `body_b64` field of `send` / `deliver` / `reply` /
-`deliver_reply` (≤ 50 MB). Device ↔ device bytes are sealed with `hive_crypto::seal`
+`deliver_reply` (up to 50 MiB plaintext). The device frame budget includes the serialized
+seal and a second base64 encoding; browser multipart uploads remain capped at 50 MiB raw.
+Device ↔ device bytes are sealed with `hive_crypto::seal`
 (the `files.put` letter's `body_sha256` is the hash of the plaintext).
 
 Desktop app reads: a device may send `ui_query { query_ref, path }` (read-only `/ui/v1/...`
@@ -82,6 +101,8 @@ Opened with `hive_crypto::open_letter(.., Me::Server, ..)`. Allowed senders per 
 
 | action | params | who |
 | --- | --- | --- |
+| `request.sync` | `{ "after": Nonce or null }` (optional cursor) | agent, own pending requests only |
+| `exec.result` | `{ "exec_id": Nonce }` (original `exec.run` letter ID) | original submitting agent only |
 | `meta.set` | `MetaSetParams` | X (agent or browser) for any device; A for any device |
 | `invite.register` | `InviteRegisterParams` | A (the invite's issuer must equal the sender) |
 | `web.invite` | `WebInviteParams` | A |
@@ -89,6 +110,22 @@ Opened with `hive_crypto::open_letter(.., Me::Server, ..)`. Allowed senders per 
 | `rollout.start` | `RolloutStartParams` | A (manifest must verify with the update key) |
 | `relay.fallback` | `RelayFallbackParams` | A or X |
 | `held.release` | `HeldReleaseParams` | X |
+
+After reconnect, `request.sync` returns up to 16 `{ signed: Signed<AccessRequest>, chain: BadgeChain }`
+records in ascending request ID order. Use a fresh signed letter for each page with the last
+ID as `after`, until an empty array. The request's own expiry applies. The target verifies
+the chain, revocations, policy, signature, sender, recipient and times before inserting
+each ID once. An inbox record cannot execute a command or grant access. The original
+submission envelope is never extended or dispatched after expiry.
+
+For relayed device commands the original envelope only authorizes **starting** the job.
+The desk keeps a separate reply route until its expiry plus the requested execution
+timeout (default 600 s) and 60 s for cleanup and delivery. It still sends `deliver_reply`.
+If that live wait ends without a reply, the caller uses fresh `exec.result` letters:
+`result` is null while pending or the target's `Signed<Reply>` on completion. The caller
+checks its signature, both device IDs and the original command ID. Unknown, unauthorized
+or expired IDs return an error. The desk keeps the latest 64 signed completions in memory
+for up to five minutes, not in backups. Restarting the desk clears this cache.
 
 The desk has no key, so it never signs answers. Over the WebSocket it answers a `send`
 whose letter is addressed to `"server"` with `desk_reply { client_ref, reply: DeskReply }`;
@@ -100,20 +137,34 @@ what the desk did; nobody treats it as authority.
 The desk runs next to the VPS's own `hive-agent` (role S), which supervises EasyTier.
 The desk talks to EasyTier only through `hive_et::cli::EtCli` against the S node's RPC
 portal (`127.0.0.1:<rpc>`, instance `main`): `credential_generate`, `credential_revoke`,
-`credential_list`. Road behaviour (relay switch, whitelist) is changed by sending the S
-device a new `NetworkAssignment` (field `relay_data`, `relay_network_whitelist`).
+`credential_list`. Road behaviour is changed by sending the S device new assignments:
+its main node is fixed (`relay_data = ControlOnly`, empty whitelist + `relay_all_peer_rpc`:
+it introduces devices and passes control traffic of private lines, never data); while the
+fallback is on it also gets a second assignment `id = "relay"`, `kind = relay` — the
+standby relay, which the S agent runs as a separate `easytier-core` process.
 
-## 5. Fallback relay controller (plan §7.3, D-07)
+## 5. Standby relay switch (plan §7.3, D-07 revised 2026-12-14)
 
-Pure state machine, unit-tested without EasyTier:
-- Input every 10 s: the set of online devices and, from heartbeats, which pairs can reach
-  each other on the main network (`NetStatus.peers` with `path != Unreachable`).
-- ON when any two online devices have been mutually unreachable for ≥ 60 s.
-- OFF by probing: after 10 min ON, switch off; if within 60 s a pair becomes unreachable,
-  switch on again and double the wait (max 4 h). Stable for the wait → stay off, reset.
+The VPS runs two EasyTier nodes. The **main node** never carries data. The **standby relay**
+(hostname `hive-relay`, no address, TCP `road.relay_port`, default 11020) carries data for
+the main network and the whitelisted private lines, and runs only while the fallback is on.
+Every member lists `tcp://<desk domain>:<relay_port>` among its bootstrap peers all the time
+(EasyTier retries it once a second), so starting the relay is the whole switch: no device
+restarts anything, connections pick it up within a second or two.
+
+Pure state machine (`fallback.rs`, unit-tested without EasyTier), fed every 10 s:
+- Online devices = main-network devices connected to the desk, heartbeat within 90 s, road
+  running. Agents send a heartbeat as soon as what they reach changes (checked every 10 s).
+- ON when two online devices have been mutually unreachable for ≥ 30 s, or a B cannot
+  reach its C (heard from within 10 min) for ≥ 120 s.
+- OFF: after the wait (10 min, doubled after each failed try, max 4 h), only when nothing is
+  unreachable **and** the reports say every pair would stay connected without the standby
+  relay (graph of devices + the public relays they hang on (`NetStatus.relays`) + direct
+  links; only public relays and A/B/D devices pass traffic on). Anything unreachable within
+  90 s of switching off → straight back on, wait doubles.
 - `relay.fallback` letters can force ON/OFF/AUTO.
-- Applying = update the S device's main assignment `relay_data` (`ControlOnly` ⇄ `Normal`)
-  and bump its revision; notify the owner ("兜底中继已启用/已关闭").
+- Applying = add/remove the S device's `relay` assignment, bump its revision, notify the
+  owner ("备用中继已启用：… / 已关闭").
 
 ## 6. Notifications
 

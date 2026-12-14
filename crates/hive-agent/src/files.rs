@@ -6,7 +6,9 @@
 //! delete (except where the policy says otherwise), per-sender quotas, Windows files get
 //! the "from the internet" mark.
 
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use hive_proto::DeviceId;
 use hive_proto::files::{FileEntry, FileOwner, Folder, PutResult, Quota};
@@ -70,6 +72,9 @@ pub struct FolderSpec {
 pub struct Shelves {
     paths: Paths,
     store: Store,
+    hash: RandomState,
+    paths_in_use: [Mutex<()>; 64],
+    quota_writers: [Mutex<()>; 64],
 }
 
 /// (owner, sha256, expires_at) from the ownership table.
@@ -144,7 +149,18 @@ pub fn numbered(name: &str, n: u32) -> String {
 
 impl Shelves {
     pub fn new(paths: Paths, store: Store) -> Self {
-        Self { paths, store }
+        Self {
+            paths,
+            store,
+            hash: RandomState::new(),
+            paths_in_use: std::array::from_fn(|_| Mutex::new(())),
+            quota_writers: std::array::from_fn(|_| Mutex::new(())),
+        }
+    }
+
+    // Fixed stripes keep lock memory bounded. Never lock while streaming an upload.
+    fn path_lock(&self, path: &Path) -> &Mutex<()> {
+        &self.paths_in_use[self.hash.hash_one(path) as usize % self.paths_in_use.len()]
     }
 
     /// Map a wire folder to a directory on this machine (only folders this role has).
@@ -322,6 +338,33 @@ impl Shelves {
         Ok((f, meta.len()))
     }
 
+    fn check_quota(
+        &self,
+        spec: &FolderSpec,
+        owner: &DeviceId,
+        dest: &str,
+        size: u64,
+    ) -> Result<(), FileError> {
+        let Some(limit) = spec.quota else {
+            return Ok(());
+        };
+        let (used, replaced): (i64, i64) = self.store.with(|c| {
+            c.query_row(
+                "SELECT COALESCE(SUM(size),0), COALESCE(SUM(size) FILTER (WHERE rel_path=?3),0)
+                 FROM files WHERE folder=?1 AND owner=?2",
+                params![spec.key, owner.as_str(), dest],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })?;
+        if ((used - replaced) as u64).saturating_add(size) > limit {
+            return Err(FileError::Quota {
+                used: used as u64,
+                limit,
+            });
+        }
+        Ok(())
+    }
+
     /// Receive a file. Never overwrites a file owned by someone else; overwrites the
     /// uploader's own file of the same name.
     #[allow(clippy::too_many_arguments)]
@@ -339,12 +382,6 @@ impl Shelves {
         let (_, clean) = self.resolve(spec, rel)?;
         if clean.is_empty() && spec.key != "path" {
             return Err(FileError::InvalidPath("missing file name".into()));
-        }
-        if let Some(limit) = spec.quota {
-            let used = self.usage(&spec.key, owner);
-            if used.saturating_add(size) > limit {
-                return Err(FileError::Quota { used, limit });
-            }
         }
         // Pick the final name.
         let mut final_rel = clean.clone();
@@ -370,6 +407,7 @@ impl Shelves {
             }
         }
         let (abs, _) = self.resolve(spec, &final_rel)?;
+        self.check_quota(spec, owner, &final_rel, size)?;
         if let Some(parent) = abs.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -414,7 +452,28 @@ impl Shelves {
                 return Err(e);
             }
         };
-        tokio::fs::rename(&tmp, &abs).await?;
+        let _guard = self.path_lock(&abs).lock().unwrap();
+        // Another upload may have finished while we streamed. Serialize final quota
+        // checks for the same sender across paths until the ownership upsert.
+        let _quota = spec.quota.map(|_| {
+            let index = self.hash.hash_one(owner) as usize % self.quota_writers.len();
+            self.quota_writers[index].lock().unwrap()
+        });
+        let publish = || -> Result<(), FileError> {
+            if spec.key != "path" {
+                match self.owner_of(&spec.key, &final_rel)? {
+                    Some((o, _, _)) if o == owner.as_str() => {}
+                    None if !abs.try_exists()? => {}
+                    _ => return Err(FileError::NotOwner),
+                }
+            }
+            self.check_quota(spec, owner, &final_rel, size)?;
+            Ok(std::fs::rename(&tmp, &abs)?)
+        };
+        if let Err(e) = publish() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         if mark_from_network {
             mark_from_internet(&abs);
         }
@@ -422,10 +481,11 @@ impl Shelves {
             let expires = spec.retention.map(|r| now + r);
             self.store.with(|c| {
                 c.execute(
-                    "INSERT INTO files (folder, rel_path, owner, size, sha256, created_at, expires_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "INSERT INTO files (folder, rel_path, owner, size, sha256, created_at, expires_at, generation)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, random())
                      ON CONFLICT(folder, rel_path) DO UPDATE SET owner = excluded.owner, size = excluded.size,
-                       sha256 = excluded.sha256, created_at = excluded.created_at, expires_at = excluded.expires_at",
+                       sha256 = excluded.sha256, created_at = excluded.created_at, expires_at = excluded.expires_at,
+                       generation = excluded.generation",
                     params![spec.key, final_rel, owner.as_str(), size as i64, got, now, expires],
                 )
                 .map(|_| ())
@@ -454,6 +514,7 @@ impl Shelves {
                 "cannot delete the folder itself".into(),
             ));
         }
+        let _guard = self.path_lock(&abs).lock().unwrap();
         if !any_owner {
             match self.owner_of(&spec.key, &clean)? {
                 Some((o, _, _)) if o == caller.as_str() => {}
@@ -488,27 +549,46 @@ impl Shelves {
 
     /// Remove expired depot files (plan §10.5).
     pub fn clean_expired(&self, now: i64) -> usize {
-        let expired: Vec<(String, String)> = self
+        self.remove_expired(self.expired(now), now)
+    }
+
+    fn expired(&self, now: i64) -> Vec<(String, i64)> {
+        self
             .store
             .with(|c| {
-                let mut st = c.prepare("SELECT folder, rel_path FROM files WHERE expires_at IS NOT NULL AND expires_at < ?1")?;
+                let mut st = c.prepare("SELECT rel_path, generation FROM files WHERE folder='depot' AND expires_at < ?1")?;
                 let rows = st.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 Ok(rows.filter_map(|r| r.ok()).collect())
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    fn remove_expired(&self, expired: Vec<(String, i64)>, now: i64) -> usize {
         let mut n = 0;
-        for (folder, rel) in expired {
-            if folder == "depot" {
-                let _ = std::fs::remove_file(self.paths.depot.join(&rel));
-            }
-            let _ = self.store.with(|c| {
-                c.execute(
-                    "DELETE FROM files WHERE folder = ?1 AND rel_path = ?2",
-                    params![folder, rel],
-                )
-                .map(|_| ())
+        for (rel, generation) in expired {
+            let path = self.paths.depot.join(&rel);
+            let _guard = self.path_lock(&path).lock().unwrap();
+            let current = self.store.with(|c| {
+                c.query_row("SELECT generation FROM files WHERE folder='depot' AND rel_path=? AND expires_at < ?",
+                    params![rel, now], |row| row.get::<_, i64>(0)).optional()
             });
-            n += 1;
+            if !matches!(current, Ok(Some(g)) if g == generation) {
+                continue;
+            }
+            let removed = match std::fs::remove_file(path) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => continue,
+            };
+            let deleted = self.store.with(|c| {
+                c.execute(
+                    "DELETE FROM files WHERE folder='depot' AND rel_path=? AND generation=?",
+                    params![rel, generation],
+                )
+            });
+            if removed && matches!(deleted, Ok(1)) {
+                n += 1;
+            }
         }
         n
     }
@@ -556,6 +636,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = AgentConfig {
             state_dir: Some(dir.path().to_path_buf()),
+            depot_dir: Some(dir.path().join("depot")),
             ..Default::default()
         };
         let paths = Paths::resolve(&cfg);
@@ -691,6 +772,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacement_quota_counts_only_final_sender_bytes() {
+        let (_d, s) = shelves();
+        let mut spec = s.folder(&Folder::Public, Role::B).unwrap();
+        spec.quota = Some(10);
+        let alice = DeviceId::parse("alice-01").unwrap();
+        let bob = DeviceId::parse("bob-01").unwrap();
+        let put = async |who: &DeviceId, name: &str, size: usize| {
+            let bytes = vec![0; size];
+            s.put(
+                &spec,
+                name,
+                size as u64,
+                &sha(&bytes),
+                who,
+                &bytes[..],
+                false,
+                1,
+            )
+            .await
+        };
+        put(&alice, "daily", 10).await.unwrap();
+        put(&bob, "other", 3).await.unwrap();
+        assert!(matches!(
+            put(&bob, "daily", 8).await,
+            Err(FileError::Quota { .. })
+        ));
+        for size in [7, 7, 4, 7] {
+            assert_eq!(put(&bob, "daily", size).await.unwrap().path, "daily (2)");
+            assert_eq!(s.usage(&spec.key, &bob), 3 + size as u64);
+        }
+        assert!(matches!(
+            put(&bob, "daily", 8).await,
+            Err(FileError::Quota { .. })
+        ));
+        assert_eq!(s.usage(&spec.key, &bob), 10);
+        assert_eq!(put(&alice, "daily", 9).await.unwrap().path, "daily");
+    }
+
+    #[tokio::test]
     async fn quota_and_folders() {
         let (_d, s) = shelves();
         assert!(matches!(
@@ -727,6 +847,34 @@ mod tests {
             .await,
             Err(FileError::Quota { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn expiry_skips_replacement_and_retries_failed_removal() {
+        let (_dir, s) = shelves();
+        let spec = s.folder(&Folder::Depot, Role::D).unwrap();
+        let a = DeviceId::parse("alice-01").unwrap();
+        let now = limits::DEPOT_RETENTION_SECS + 1;
+        let path = spec.root.join("daily");
+        s.put(&spec, "daily", 1, &sha(b"x"), &a, &b"x"[..], false, 0)
+            .await
+            .unwrap();
+        let selected = s.expired(now);
+        assert_eq!(selected.len(), 1);
+        s.put(&spec, "daily", 1, &sha(b"y"), &a, &b"y"[..], false, now)
+            .await
+            .unwrap();
+        assert_eq!(s.remove_expired(selected, now), 0);
+        assert!(path.is_file() && s.is_owner(&spec, "daily", &a));
+
+        let later = now * 2;
+        std::fs::rename(&path, spec.root.join("saved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(s.clean_expired(later), 0);
+        assert!(s.is_owner(&spec, "daily", &a));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(spec.root.join("saved"), &path).unwrap();
+        assert_eq!(s.clean_expired(later), 1);
     }
 
     #[tokio::test]

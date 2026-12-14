@@ -175,11 +175,12 @@ async fn exercise(dir: &Path) {
     )
     .await
     .unwrap();
-    assert!(
+    wait_for("queued request delivery", || {
         requests::inbox(&a)
             .iter()
             .any(|i| i.request == request && i.state == InboxState::Pending)
-    );
+    })
+    .await;
     let (status, inbox) = a.desk.ui_query("/ui/v1/inbox").await.unwrap();
     assert_eq!(status, 200);
     assert_eq!(inbox[0]["id"], request.id.as_str());

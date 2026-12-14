@@ -1053,6 +1053,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "rustls-pki-types",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -1071,6 +1072,8 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "windows-service",
+ "windows-sys 0.61.2",
+ "x25519-dalek",
  "zeroize",
 ]
 

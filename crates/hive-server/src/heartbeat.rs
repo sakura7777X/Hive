@@ -3,7 +3,6 @@ use anyhow::{Result, ensure};
 use hive_crypto::verify_by;
 use hive_proto::{
     Role, Signed,
-    audit::AuditKind,
     badge::{BadgeBody, BadgeChain, HolderKind},
     device::MetricsPoint,
     heartbeat::{Heartbeat, Metrics},
@@ -40,6 +39,7 @@ fn skew(h: &Heartbeat) -> bool {
 pub fn store(ctx: &mut Ctx, mut d: Device, h: Heartbeat) -> Result<()> {
     ensure!(!d.revoked && h.v == 1 && &h.device_id == d.id());
     let t = now();
+    crate::rollout::observe(ctx, &d, &h, t)?;
     if disk_full(&h.metrics) && !d.hb.as_ref().is_some_and(|v| disk_full(&v.metrics)) {
         ctx.notify(
             "disk",
@@ -56,27 +56,13 @@ pub fn store(ctx: &mut Ctx, mut d: Device, h: Heartbeat) -> Result<()> {
             NotifyLevel::Warning,
         )?;
     }
-    if d.update.is_some() && d.update == d.version && d.version.as_ref() != Some(&h.agent_version) {
-        ctx.notify(
-            "rollback",
-            "Version changed after update",
-            Some(d.id()),
-            NotifyLevel::Warning,
-        )?;
-        ctx.audit(
-            AuditKind::Rollback,
-            Some(d.id()),
-            None,
-            "Version changed after update",
-        )?;
-    }
+    crate::rollout::report_version(ctx, &mut d, &h.agent_version, h.rollback_order.as_ref())?;
     sample(ctx.db, d.id().as_str(), t, &h.metrics)?;
     if d.seen.is_none_or(|seen| t - seen > RED_AFTER_SECS) {
         d.since = Some(t);
     }
     d.seen = Some(t);
     d.red_alert = false;
-    d.version = Some(h.agent_version.clone());
     d.platform = h.platform;
     d.hostname = Some(h.hostname.clone());
     d.hb = Some(h);

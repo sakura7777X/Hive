@@ -55,6 +55,11 @@ pub struct NetStatus {
     pub ipv4: Option<String>,
     pub peers: Vec<PeerLink>,
     pub nodes: Vec<NodeStatus>,
+    /// Relay nodes this device is directly connected to right now: public nodes by name,
+    /// plus our standby relay. The desk uses this to judge whether the network would hold
+    /// together without the standby relay before switching it off.
+    #[serde(default)]
+    pub relays: Vec<String>,
 }
 
 /// How this device runs the road.
@@ -76,6 +81,15 @@ pub struct RoadStatus {
     pub networks: Vec<NetStatus>,
 }
 
+impl RoadStatus {
+    pub fn ready(&self, main: bool) -> bool {
+        self.mode != RoadMode::Stopped
+            && !self.networks.is_empty()
+            && self.networks.iter().all(|n| n.running)
+            && (!main || self.networks.iter().any(|n| n.id == "main"))
+    }
+}
+
 /// Work in progress, used to decide whether a silent update may run now (plan §13.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Busy {
@@ -95,6 +109,11 @@ pub struct Heartbeat {
     pub seq: u64,
     pub at: UnixTime,
     pub agent_version: String,
+    /// This process passed local startup checks (D-10), independent of desk connectivity.
+    #[serde(default)]
+    pub update_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_order: Option<crate::Nonce>,
     pub platform: Platform,
     pub hostname: String,
     pub metrics: Metrics,

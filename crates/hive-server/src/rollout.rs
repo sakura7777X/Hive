@@ -11,18 +11,21 @@ use hive_proto::{
     audit::AuditKind,
     badge::{BadgeBody, HolderKind},
     envelope::RolloutStartParams,
+    heartbeat::Heartbeat,
     limits::GREEN_WITHIN_SECS,
     release::RolloutOrder,
     ws::{NotifyLevel, ServerFrame},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Serialize, Deserialize)]
 struct Progress {
     params: RolloutStartParams,
     stage: usize,
     sent: BTreeSet<DeviceId>,
+    #[serde(default)]
+    sent_stage: BTreeMap<DeviceId, usize>,
     healthy_since: Option<i64>,
 }
 fn verify(ctx: &Ctx, a: &BadgeBody, p: &RolloutStartParams) -> Result<RolloutOrder> {
@@ -71,6 +74,7 @@ pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result
             params,
             stage: 0,
             sent: BTreeSet::new(),
+            sent_stage: BTreeMap::new(),
             healthy_since: Some(now()),
         },
     )?;
@@ -88,6 +92,63 @@ pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result
     )?;
     tick(ctx, None)
 }
+fn ready(d: &Device, h: &Heartbeat, version: &str) -> bool {
+    h.agent_version == version && h.update_confirmed && h.road.ready(d.main())
+}
+
+/// Process hello before reconnect dispatch. d.hb is the last actual beat, not the hello.
+pub fn report_version(
+    ctx: &mut Ctx,
+    d: &mut Device,
+    version: &str,
+    failed: Option<&hive_proto::Nonce>,
+) -> Result<()> {
+    if let Some(target) = &d.update
+        && target != version
+    {
+        let observed = d.hb.as_ref().is_some_and(|h| &h.agent_version == target);
+        let reported = if let Some(id) = failed
+            && let Some(p) = get::<Progress>(ctx.db, "system", "rollout")?
+        {
+            p.sent.contains(d.id()) && &p.params.order.decode_unverified()?.id == id
+        } else {
+            false
+        };
+        if observed || reported {
+            // Keep the device in `sent` to block promotion, but do not reoffer it.
+            // A fresh signed plan explicitly sets `update` again.
+            d.update = None;
+            ctx.notify(
+                "rollback",
+                "Version changed after update",
+                Some(d.id()),
+                NotifyLevel::Warning,
+            )?;
+            ctx.audit(
+                AuditKind::Rollback,
+                Some(d.id()),
+                None,
+                "Version changed after update",
+            )?;
+        }
+    }
+    d.version = Some(version.into());
+    Ok(())
+}
+
+// A failing beat followed by a good one between maintenance ticks still breaks the window.
+pub fn observe(ctx: &Ctx, d: &Device, h: &Heartbeat, t: i64) -> Result<()> {
+    if let Some(version) = d.update.as_deref()
+        && (!ready(d, h, version) || d.seen.is_none_or(|s| t - s > GREEN_WITHIN_SECS))
+        && let Some(mut p) = get::<Progress>(ctx.db, "system", "rollout")?
+        && p.sent.contains(d.id())
+        && p.healthy_since.take().is_some()
+    {
+        put(ctx.db, "system", "rollout", &p)?;
+    }
+    Ok(())
+}
+
 pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
     let Some(mut p) = get::<Progress>(ctx.db, "system", "rollout")? else {
         return Ok(());
@@ -102,19 +163,31 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
     let Ok(order) = verify(ctx, &a.badge, &p.params) else {
         return Ok(());
     };
-    let frame = ServerFrame::Rollout {
+    let frame = |stage, target: &DeviceId| ServerFrame::Rollout {
         manifest: p.params.manifest.clone(),
         order: p.params.order.clone(),
+        stage: Some(stage),
+        targets: vec![target.clone()],
+        issuer_chain: Some(a.chain.clone()),
     };
     if let Some(id) = reconnect {
-        let outstanding = Device::all(ctx.db)?.iter().any(|d| {
+        for d in Device::all(ctx.db)?.iter().filter(|d| {
             p.sent.contains(d.id())
                 && !d.revoked
+                && d.update.as_ref() == Some(&order.version)
                 && d.version.as_ref() != Some(&order.version)
                 && d.badge.manager.as_ref().unwrap_or(d.id()) == id
-        });
-        if outstanding {
-            ctx.send(id, frame);
+        }) {
+            let stage = p.sent_stage.get(d.id()).copied().or_else(|| {
+                order
+                    .stages
+                    .iter()
+                    .take(p.stage)
+                    .position(|s| s.devices.contains(d.id()) || (d.main() && s.percent > 0))
+            });
+            if let Some(stage) = stage {
+                ctx.send(id, frame(stage, d.id()));
+            }
         }
         return Ok(());
     }
@@ -124,10 +197,10 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
     let devices = Device::all(ctx.db)?;
     let healthy = devices.iter().filter(|d| p.sent.contains(d.id())).all(|d| {
         !d.revoked
+            && d.update.as_ref() == Some(&order.version)
+            && d.version.as_ref() == Some(&order.version)
             && d.seen.is_some_and(|t| now() - t <= GREEN_WITHIN_SECS)
-            && d.hb
-                .as_ref()
-                .is_some_and(|h| h.agent_version == order.version)
+            && d.hb.as_ref().is_some_and(|h| ready(d, h, &order.version))
     });
     if !healthy {
         p.healthy_since = None;
@@ -143,13 +216,16 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
             })
             .collect();
         let count = (remaining.len() * stage.percent as usize).div_ceil(100);
-        let mut routes = BTreeSet::new();
         for (i, mut d) in remaining.into_iter().enumerate() {
             if i < count || stage.devices.contains(d.id()) {
                 p.sent.insert(d.id().clone());
+                p.sent_stage.insert(d.id().clone(), p.stage);
                 d.update = Some(order.version.clone());
                 d.save(ctx)?;
-                routes.insert(d.badge.manager.as_ref().unwrap_or(d.id()).clone());
+                ctx.send(
+                    d.badge.manager.as_ref().unwrap_or(d.id()),
+                    frame(p.stage, d.id()),
+                );
                 ctx.audit(
                     AuditKind::Update,
                     Some(&issuer),
@@ -157,9 +233,6 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
                     "Rollout stage dispatched",
                 )?;
             }
-        }
-        for route in routes {
-            ctx.send(&route, frame.clone());
         }
         p.stage += 1;
         p.healthy_since = None;

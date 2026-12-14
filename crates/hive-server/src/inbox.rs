@@ -1,5 +1,5 @@
 use crate::{
-    db::{all, get, put},
+    db::{all, get, put, query},
     now,
     roster::Device,
     state::Ctx,
@@ -9,7 +9,10 @@ use hive_crypto::{OpenedLetter, check_approval, verify_by};
 use hive_proto::{
     DeviceId, Role, Signed,
     envelope::Action,
-    grant::{AccessRequest, Approval, ApprovalDecision, Grant, GrantOrigin},
+    grant::{
+        AccessRequest, Approval, ApprovalDecision, Grant, GrantOrigin, PendingRequest,
+        RequestSyncParams,
+    },
     ui::{InboxItem, InboxState, UiEvent},
     ws::NotifyLevel,
 };
@@ -17,6 +20,31 @@ use rusqlite::Connection;
 
 pub fn visible(item: &InboxItem, id: &DeviceId, role: Role) -> bool {
     &item.request.to == id || role == Role::X
+}
+
+pub fn pending(
+    ctx: &Ctx,
+    id: &DeviceId,
+    p: RequestSyncParams,
+    at: i64,
+) -> Result<Vec<PendingRequest>> {
+    let after = p.after.as_ref().map_or("", |n| n.as_str());
+    let page: Vec<InboxItem> = query(
+        ctx.db,
+        "SELECT doc FROM records WHERE bucket='inbox' AND id>?1
+         AND json_extract(doc,'$.request.to')=?2 AND json_extract(doc,'$.state')='pending'
+         AND json_extract(doc,'$.request.expires_at')>=?3 ORDER BY id LIMIT 16",
+        rusqlite::params![after, id.as_str(), at],
+    )?;
+    page.into_iter()
+        .map(|item| {
+            let sender = Device::load(ctx.db, &item.request.from)?;
+            Ok(PendingRequest {
+                signed: item.signed,
+                chain: sender.chain,
+            })
+        })
+        .collect()
 }
 pub fn items(db: &Connection, id: &DeviceId, role: Role) -> Result<Vec<InboxItem>> {
     let mut items = all::<InboxItem>(db, "inbox")?;
