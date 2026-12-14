@@ -304,3 +304,33 @@ Hive 代码里的问题（详见第 11 节）：
 | 进程 | 全程**没有任何管家或 `easytier-core` 重启**（含 B 的专线进程） |
 
 **结论**：**通过**。上次 B 被黑洞 3.5 分钟的问题没有再出现：B 断线后能回到 p1、p2（9.1 的信任名单问题在新的进程布局下没有出现，另见 14.3），关中继时每对最多少 1–2 个包。bug 4、bug 5 按实测已修复。
+
+### 14.2 第二轮：试关失败（`PROBE_FAIL=1 p2-switch.sh`）
+
+**怎么测的**：同 14.1 再走一遍；前台关中继 5 秒后，再把 x1 到 p1、p2 的线切断（只切 x1），看前台是不是在 90 秒观察窗口内立刻重开，并把下一次试关的等待时间翻倍。
+
+**结果**：
+
+| 时刻 | 结果 |
+| --- | --- |
+| 切断 → 开中继 | 40.1 秒；四对全部恢复 41.6 秒 |
+| 关中继 | 开满 600 秒时（09:33:10），状态 `enabled=false, reason=Probe, wait=600` |
+| 关后 5 秒切断 x1 | – |
+| 中继重开 | x1 被切断后 **14 秒**（关后 19 秒，在 90 秒窗口内，没有再等 30 秒门槛），状态 `enabled=true, reason="A1 和 X1 互相连不上", wait=1200, probe=null` → **等待时间翻倍到 1200 秒** |
+| a1→x1 | 中继重开 1.2 秒后恢复；从关中继到结束 a1→x1 最长中断 15.7 秒（就是故意切断 x1 的那段）；同一时段 a1→b1 0.2 秒、c1→b1（专线）0.4 秒 |
+| 进程 | 全程没有任何重启 |
+
+前台留下的记录（数据库 `notifications` 表的标题和 `audit` 表的摘要，原样摘录，不含密钥）：
+
+```text
+notify  备用中继已启用：A1 和 X1 互相连不上        (09:23:09)
+notify  备用中继已关闭                              (09:33:09)
+notify  备用中继已启用：A1 和 X1 互相连不上        (09:33:29)
+audit   fallback  Relay enabled / Standby relay applied (s1-…)
+audit   fallback  Relay disabled
+audit   fallback  Relay enabled / Standby relay applied (s1-…)
+```
+
+**结论**：**通过**。试关失败 → 窗口内马上重开、等待翻倍，都和 `fallback.rs` 的设计一致。
+
+**小问题（不影响功能）**：90 秒观察窗口安静结束时，前台又写了一条 `Relay disabled` 审计（第一轮里 09:19:39 关、09:21:19 又一条）。原因：`crates/hive-server/src/fallback.rs` `tick()` 里 `old != c.state` 就写审计，而窗口结束时只是 `reason` 从 `Probe` 变成 `None`，摘要文字却还是 "Relay disabled"。看审计的人会以为关了两次。建议窗口结束时不写或写成 "Relay stays off"。
