@@ -1,6 +1,6 @@
 use crate::{
     db::{json, put},
-    now,
+    now, rekey, road,
     roster::{self, Device},
     state::Ctx,
 };
@@ -12,6 +12,7 @@ use hive_proto::{
     badge::Issuer,
     envelope::HeldReleaseParams,
     limits::{A_REVOCATIONS_PER_HOUR, MAX_CLOCK_SKEW_SECS},
+    net::RekeyReason,
     revocation::{Restore, RevocationNotice},
     ws::{NotifyLevel, ServerFrame},
 };
@@ -124,6 +125,8 @@ fn apply(ctx: &mut Ctx, set: RevocationSet) -> Result<()> {
         revocations: set.notices().to_vec(),
         restores: set.restores().to_vec(),
     });
+    let admission = road::admission(ctx.db)?;
+    let mut rotate = false;
     for mut d in Device::all(ctx.db)? {
         // A revoked parent invalidates all chains through it, not just its own socket.
         let mut revoked = false;
@@ -135,6 +138,7 @@ fn apply(ctx: &mut Ctx, set: RevocationSet) -> Result<()> {
         }
         d.revoked = revoked;
         if revoked {
+            rotate |= d.holds_secret(admission);
             let id = d.id().clone();
             if let Some(key) = d.credential.take() {
                 ctx.db.execute(
@@ -159,7 +163,12 @@ fn apply(ctx: &mut Ctx, set: RevocationSet) -> Result<()> {
         }
         d.save(ctx)?;
     }
-    roster::refresh_vps(ctx)?;
+    if rotate {
+        // Commit the whole cascade and its single replacement generation together.
+        rekey::prepare(ctx, admission, RekeyReason::Revocation, None)?;
+    } else {
+        roster::refresh_vps(ctx)?;
+    }
     roster::changed(ctx)?;
     ctx.after(move |s| *s.revocations.lock().unwrap() = set);
     Ok(())

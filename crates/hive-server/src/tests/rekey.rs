@@ -1,9 +1,10 @@
 use super::*;
-use crate::{db, fallback, heartbeat, lights, rekey, road};
+use crate::{db, fallback, heartbeat, lights, rekey, revocation, road};
 use hive_proto::{
     envelope::FallbackMode,
     limits::{REKEY_DONE_AFTER_SECS, REKEY_SETTLE_SECS, SHARED_REKEY_EVERY_SECS},
     net::{RekeyReason, RekeyState, RelayData, RoadAdmission, RoadAuth, RoadOverview},
+    revocation::{Revocation, RevocationNotice},
 };
 use std::sync::atomic::Ordering;
 use tokio::sync::Notify;
@@ -33,6 +34,105 @@ async fn age(app: &App, seconds: i64) {
         ctx.db.execute("UPDATE records SET doc=json_set(doc,'$.started_at',?) WHERE bucket='system' AND id='rekey'", [now() - seconds])?;
         Ok(())
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn revocation_rotates_only_for_secret_holders_and_never_delivers_to_them() {
+    for mode in [RoadAdmission::Credential, RoadAdmission::Shared] {
+        for role in [Role::S, Role::B, Role::D, Role::X, Role::C] {
+            let (app, a, _, _, _) = Lab::offline_parts().await;
+            let b = a.child("worker", Role::B);
+            let issuer = if role == Role::C { &b } else { &a };
+            let target = issuer.child("target", role);
+            let D::PublishRevocation { notice } = issuer.notice(&target) else {
+                unreachable!()
+            };
+            let id = target.id().clone();
+            app.tx(move |ctx| {
+                for agent in [a, target] {
+                    Device::register(ctx, agent.b, agent.chain)?.save(ctx)?;
+                }
+                db::put(ctx.db, "system", "admission", &mode)
+            })
+            .await
+            .unwrap();
+            if role != Role::C {
+                app.renew(id.clone()).await.unwrap();
+            }
+            app.tx(move |ctx| revocation::publish(ctx, notice, false))
+                .await
+                .unwrap();
+            rekey::advance(&app).await.unwrap();
+            let rotates = role == Role::S || (mode == RoadAdmission::Shared && role != Role::C);
+            let o = overview(&app).await;
+            assert_eq!(o.generation, u64::from(rotates), "{mode:?} {role:?}");
+            if rotates {
+                let p = o.rekey.unwrap();
+                assert_eq!(p.reason, RekeyReason::Revocation);
+                assert_eq!(p.total, 1);
+                assert_eq!(
+                    p.state == RekeyState::WaitingForVps,
+                    mode == RoadAdmission::Credential
+                );
+            }
+            app.tx(move |ctx| {
+                let d = Device::load(ctx.db, &id)?;
+                assert!(d.revoked && !d.assigned(1));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn revoking_a_cascades_once_and_waits_for_a_replacement_vps() {
+    let (app, a, root, _, admin) = Lab::offline_parts().await;
+    let vps = a.child("vps", Role::S);
+    let notice = RevocationNotice {
+        revocation: root.sign(&Revocation {
+            v: 1,
+            id: new_nonce(),
+            target_device: a.id().clone(),
+            target_pubkey: a.key.public(),
+            target_role: Role::A,
+            target_manager: None,
+            reason: String::new(),
+            issuer: Issuer::Root,
+            issued_at: now(),
+        }),
+        issuer_chain: BadgeChain(vec![]),
+    };
+    app.tx(move |ctx| {
+        for agent in [a, vps] {
+            let mut d = Device::register(ctx, agent.b, agent.chain)?;
+            d.assign(ctx, None)?;
+            d.save(ctx)?;
+        }
+        revocation::publish(ctx, notice, false)?;
+        assert!(Device::all(ctx.db)?.iter().all(|d| d.revoked));
+        assert_eq!(road::generation(ctx.db)?, 1);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    rekey::advance(&app).await.unwrap();
+    let p = overview(&app).await.rekey.unwrap();
+    assert_eq!((p.total, p.state), (0, RekeyState::WaitingForVps));
+    assert!(admin.0.lock().unwrap().is_empty());
+    let replacement = Agent::admin(&root).child("replacement", Role::S);
+    let replacement = app
+        .tx(move |ctx| {
+            Device::register(ctx, replacement.b.clone(), replacement.chain.clone())?.save(ctx)?;
+            Ok(replacement)
+        })
+        .await
+        .unwrap();
+    rekey::advance(&app).await.unwrap();
+    beat(&app, &replacement, Some(1)).await;
+    rekey::advance(&app).await.unwrap();
+    assert!(overview(&app).await.rekey.is_none());
 }
 
 #[tokio::test]
