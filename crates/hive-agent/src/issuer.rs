@@ -7,13 +7,16 @@ use hive_crypto::issue::{IssuerKey, issue_badge, renew_badge};
 use hive_crypto::verify_by;
 use hive_proto::audit::AuditKind;
 use hive_proto::badge::{BadgeBody, BadgeChain, HolderKind, Issuer, default_validity_secs};
-use hive_proto::envelope::{Action, InviteRegisterParams, WebInviteParams, WebInviteResult};
+use hive_proto::envelope::{
+    Action, ErrorCode, InviteRegisterParams, RolloutStartParams, WebInviteParams, WebInviteResult,
+};
 use hive_proto::ids::{DeviceId, Nonce, Role};
 use hive_proto::invite::{
     INVITE_CODE_PREFIX, Invite, InviteCode, PendingEnrollment, PendingWebEnrollment, WebInvite,
 };
+use hive_proto::release::{ReleaseManifest, RolloutOrder, RolloutStage};
 use hive_proto::revocation::{Revocation, RevocationNotice};
-use hive_proto::signed::encode_code;
+use hive_proto::signed::{Signed, encode_code};
 use hive_proto::ws::DeviceFrame;
 use rusqlite::{OptionalExtension, params};
 use tokio::sync::mpsc;
@@ -25,10 +28,13 @@ fn require_role(
     roles: &[Role],
 ) -> anyhow::Result<(crate::identity::Identity, BadgeBody)> {
     let (id, me) = agent.me()?;
-    anyhow::ensure!(
-        roles.contains(&me.role),
-        "this device is not allowed to do that"
-    );
+    if !roles.contains(&me.role) {
+        return Err(crate::dispatch::err(
+            ErrorCode::Forbidden,
+            "this device is not allowed to do that",
+        )
+        .into());
+    }
     Ok((id, me))
 }
 
@@ -473,4 +479,112 @@ pub async fn revoke(agent: &Arc<Agent>, target: &DeviceId, reason: &str) -> anyh
         serde_json::Value::Null,
     );
     Ok(())
+}
+
+/// Result of `POST /cli/v1/rollout`.
+#[derive(Debug, serde::Serialize)]
+pub struct RolloutStarted {
+    pub order_id: Nonce,
+    pub version: String,
+    pub result: serde_json::Value,
+}
+
+/// Build and sign a `RolloutOrder` for a signed release manifest (A only).
+pub fn build_rollout_order(
+    agent: &Agent,
+    manifest: &Signed<ReleaseManifest>,
+    canary: Vec<DeviceId>,
+    wait_secs: u64,
+) -> anyhow::Result<(RolloutOrder, Signed<RolloutOrder>)> {
+    let (id, me) = require_role(agent, &[Role::A])?;
+    if wait_secs > i64::MAX as u64 {
+        return Err(crate::dispatch::err(ErrorCode::Invalid, "wait_secs is too large").into());
+    }
+    let decoded = match agent.update_key.as_ref() {
+        Some(key) => verify_by(manifest, key).map_err(|_| {
+            crate::dispatch::err(
+                ErrorCode::Invalid,
+                "manifest signature does not match the update key",
+            )
+        })?,
+        None => manifest
+            .decode_unverified()
+            .map_err(|_| crate::dispatch::err(ErrorCode::Invalid, "invalid release manifest"))?,
+    };
+    if decoded.v != hive_proto::PROTO_VERSION || decoded.version.trim().is_empty() {
+        return Err(crate::dispatch::err(ErrorCode::Invalid, "invalid release manifest").into());
+    }
+    let payload = manifest
+        .payload_bytes()
+        .map_err(|_| crate::dispatch::err(ErrorCode::Invalid, "invalid release manifest"))?;
+    let stages = if canary.is_empty() {
+        vec![RolloutStage {
+            devices: vec![],
+            percent: 100,
+            wait_secs: 0,
+        }]
+    } else {
+        vec![
+            RolloutStage {
+                devices: canary,
+                percent: 0,
+                wait_secs: 0,
+            },
+            RolloutStage {
+                devices: vec![],
+                percent: 100,
+                wait_secs,
+            },
+        ]
+    };
+    let order = RolloutOrder {
+        v: hive_proto::PROTO_VERSION,
+        id: hive_crypto::new_nonce(),
+        version: decoded.version,
+        manifest_sha256: hive_crypto::sha256_hex(&payload),
+        stages,
+        issuer: me.device_id,
+        issued_at: crate::now(),
+    };
+    let signed = id.key.sign(&order);
+    Ok((order, signed))
+}
+
+/// `hive update push` → sign a rollout order and send `rollout.start` to the front desk.
+pub async fn start_rollout(
+    agent: &Arc<Agent>,
+    manifest: Signed<ReleaseManifest>,
+    canary: Vec<DeviceId>,
+    wait_secs: u64,
+) -> anyhow::Result<RolloutStarted> {
+    let (order, signed) = build_rollout_order(agent, &manifest, canary, wait_secs)?;
+    let d = crate::outgoing::to_desk(
+        agent,
+        Action::RolloutStart,
+        &RolloutStartParams {
+            manifest,
+            order: signed,
+        },
+    )
+    .await?;
+    if !d.ok {
+        return Err(d
+            .error
+            .unwrap_or_else(|| {
+                crate::dispatch::err(ErrorCode::Conflict, "front desk refused the rollout")
+            })
+            .into());
+    }
+    agent.audit.record(
+        AuditKind::Update,
+        Some(&order.issuer),
+        None,
+        format!("started rollout {} for {}", order.id, order.version),
+        serde_json::json!({ "order_id": order.id, "version": order.version }),
+    );
+    Ok(RolloutStarted {
+        order_id: order.id,
+        version: order.version,
+        result: d.result,
+    })
 }

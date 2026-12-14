@@ -659,3 +659,110 @@ async fn a_device_reads_its_own_status_and_processes_without_a_letter() {
     let ps = crate::ops::ps(&agent, &me, Some(3)).await.unwrap();
     assert!(!ps.is_empty() && ps.len() <= 3);
 }
+
+#[cfg(feature = "manage")]
+#[test]
+fn build_rollout_order_checks_role_manifest_stages_and_signature() {
+    use hive_proto::envelope::{ErrorBody, ErrorCode};
+    use hive_proto::release::RolloutStage;
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let update_key = hive_crypto::DeviceKey::generate();
+    let wrong_key = hive_crypto::DeviceKey::generate();
+
+    let enrolled = |name: &str, role: Role, with_update_key: bool| {
+        let mut agent = empty(&dir.path().join(name));
+        if with_update_key {
+            Arc::get_mut(&mut agent).unwrap().update_key = Some(update_key.public());
+        }
+        let mut id = Identity::create(&agent.paths, name.parse().unwrap(), name.into()).unwrap();
+        id.root = Some(root.public());
+        let chain = issue_badge(IssuerKey::Root(&root), badge(&id, role)).unwrap();
+        id.install_chain(chain, &Default::default(), now()).unwrap();
+        agent.set_identity(id.clone());
+        (agent, id)
+    };
+
+    let (chief, chief_id) = enrolled("a01", Role::A, true);
+    let (chief_no_key, _) = enrolled("a02", Role::A, false);
+    let (worker, _) = enrolled("b01", Role::B, true);
+    let (owner, _) = enrolled("x01", Role::X, true);
+
+    let manifest = update_key.sign(&release("0.2.0"));
+    let expected_sha = hive_crypto::sha256_hex(&manifest.payload_bytes().unwrap());
+    let c1: hive_proto::DeviceId = "b02".parse().unwrap();
+    let c2: hive_proto::DeviceId = "b03".parse().unwrap();
+
+    // With canaries: explicit canary stage first, then 100% after wait_secs.
+    let (order, signed) =
+        crate::issuer::build_rollout_order(&chief, &manifest, vec![c1.clone(), c2.clone()], 1800)
+            .unwrap();
+    assert_eq!(order.v, 1);
+    assert_eq!(order.version, "0.2.0");
+    assert_eq!(order.manifest_sha256, expected_sha);
+    assert_eq!(order.issuer, chief_id.device_id);
+    assert_eq!(
+        order.stages,
+        vec![
+            RolloutStage {
+                devices: vec![c1.clone(), c2.clone()],
+                percent: 0,
+                wait_secs: 0,
+            },
+            RolloutStage {
+                devices: vec![],
+                percent: 100,
+                wait_secs: 1800,
+            },
+        ]
+    );
+    assert!(
+        order
+            .stages
+            .iter()
+            .all(|s| s.devices.is_empty() != (s.percent == 0))
+    );
+    let verified = hive_crypto::verify_by(&signed, &chief_id.key.public()).unwrap();
+    assert_eq!(verified, order);
+
+    // Without canaries: single 100% stage with wait_secs = 0.
+    let (all_order, all_signed) =
+        crate::issuer::build_rollout_order(&chief, &manifest, vec![], 1800).unwrap();
+    assert_eq!(
+        all_order.stages,
+        vec![RolloutStage {
+            devices: vec![],
+            percent: 100,
+            wait_secs: 0,
+        }]
+    );
+    assert_ne!(all_order.id, order.id);
+    assert_eq!(
+        hive_crypto::verify_by(&all_signed, &chief_id.key.public()).unwrap(),
+        all_order
+    );
+
+    // Bad manifest signature is rejected when an update key is configured.
+    let bad_manifest = wrong_key.sign(&release("0.2.0"));
+    let err = crate::issuer::build_rollout_order(&chief, &bad_manifest, vec![], 1800).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<ErrorBody>().map(|e| e.code),
+        Some(ErrorCode::Invalid)
+    );
+
+    // Without a built-in update key, the agent still builds the order (the desk verifies too).
+    let (no_key_order, _) =
+        crate::issuer::build_rollout_order(&chief_no_key, &bad_manifest, vec![], 1800).unwrap();
+    assert_eq!(no_key_order.version, "0.2.0");
+
+    // Non-A roles are forbidden.
+    for other in [&worker, &owner] {
+        let err =
+            crate::issuer::build_rollout_order(other, &manifest, vec![c1.clone()], 60).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ErrorBody>().map(|e| e.code),
+            Some(ErrorCode::Forbidden)
+        );
+    }
+}

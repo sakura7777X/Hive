@@ -118,6 +118,7 @@ pub fn router(agent: Arc<Agent>) -> Router {
     let cli = cli
         .route("/invite", post(invite))
         .route("/web-invite", post(web_invite))
+        .route("/rollout", post(rollout))
         .route("/revoke", post(revoke))
         .route("/c", get(lines_list))
         .route("/c/add", post(lines_add))
@@ -994,6 +995,27 @@ async fn web_invite(
 
 #[cfg(feature = "manage")]
 #[derive(Deserialize)]
+struct RolloutBody {
+    manifest: hive_proto::signed::Signed<hive_proto::release::ReleaseManifest>,
+    #[serde(default)]
+    canary: Vec<DeviceId>,
+    #[serde(default)]
+    wait_secs: Option<u64>,
+}
+
+#[cfg(feature = "manage")]
+async fn rollout(
+    State(agent): State<AppState>,
+    Json(b): Json<RolloutBody>,
+) -> ApiResult<Json<crate::issuer::RolloutStarted>> {
+    let started =
+        crate::issuer::start_rollout(&agent, b.manifest, b.canary, b.wait_secs.unwrap_or(1800))
+            .await?;
+    Ok(Json(started))
+}
+
+#[cfg(feature = "manage")]
+#[derive(Deserialize)]
 struct RevokeBody {
     device: DeviceId,
     #[serde(default)]
@@ -1226,5 +1248,74 @@ mod contract_tests {
         let e: ApiError = anyhow::anyhow!("connection refused").into();
         assert_eq!(e.code(), ErrorCode::Unavailable);
         assert_eq!(bad_request("x").code(), ErrorCode::Invalid);
+    }
+
+    #[cfg(feature = "manage")]
+    #[tokio::test]
+    async fn rollout_route_requires_token_and_rejects_bad_manifest_signature() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut agent = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let update_key = hive_crypto::DeviceKey::generate();
+        let wrong_key = hive_crypto::DeviceKey::generate();
+        Arc::get_mut(&mut agent).unwrap().update_key = Some(update_key.public());
+        let root = hive_crypto::RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+        let mut id =
+            crate::identity::Identity::create(&agent.paths, "a01".parse().unwrap(), "A".into())
+                .unwrap();
+        id.root = Some(root.public());
+        let chain = hive_crypto::issue::issue_badge(
+            hive_crypto::issue::IssuerKey::Root(&root),
+            hive_proto::badge::BadgeBody {
+                v: 1,
+                device_id: id.device_id.clone(),
+                name: id.name.clone(),
+                role: Role::A,
+                manager: None,
+                holder: hive_proto::badge::HolderKind::Agent,
+                pubkey: id.key.public(),
+                enc_pubkey: Some(id.enc.public()),
+                issuer: hive_proto::badge::Issuer::Root,
+                issued_at: crate::now(),
+                valid_until: crate::now() + 86_400,
+                serial: hive_crypto::new_serial(),
+            },
+        )
+        .unwrap();
+        id.install_chain(chain, &Default::default(), crate::now())
+            .unwrap();
+        agent.set_identity(id);
+
+        let bad_manifest = wrong_key.sign(&hive_proto::release::ReleaseManifest {
+            v: 1,
+            version: "0.2.0".into(),
+            published_at: crate::now(),
+            easytier_version: "2.6.4".into(),
+            notes: String::new(),
+            artifacts: vec![],
+        });
+        let body = serde_json::to_vec(&serde_json::json!({ "manifest": bad_manifest })).unwrap();
+        let post = |authorized: bool| {
+            let mut req =
+                Request::post("/cli/v1/rollout").header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                );
+            }
+            router(agent.clone()).oneshot(req.body(Body::from(body.clone())).unwrap())
+        };
+        assert_eq!(
+            post(false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(true).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 }
