@@ -40,6 +40,27 @@ function Assert-Hash($path, $want) {
   $got = (Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()
   if ($got -ne $want.ToLowerInvariant()) { throw "Checksum mismatch for $(Split-Path -Leaf $path): refusing to install." }
 }
+function Test-HiveEasyTierPath($processPath, $installPrefix) {
+  if ([string]::IsNullOrWhiteSpace($processPath) -or [string]::IsNullOrWhiteSpace($installPrefix)) {
+    return $false
+  }
+  try {
+    $normProc = [IO.Path]::GetFullPath($processPath)
+    $targets = @(
+      [IO.Path]::GetFullPath((Join-Path $installPrefix "easytier\easytier-core.exe")),
+      [IO.Path]::GetFullPath((Join-Path $installPrefix "easytier\easytier-cli.exe"))
+    )
+  }
+  catch {
+    return $false
+  }
+  foreach ($t in $targets) {
+    if ([string]::Equals($normProc, $t, [StringComparison]::OrdinalIgnoreCase)) {
+      return $true
+    }
+  }
+  return $false
+}
 
 try {
   Write-Host "Downloading Hive for $target ..."
@@ -66,9 +87,18 @@ try {
     Stop-Service -Name "HiveAgent" -Force
     $existing.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
   }
-  Get-Process -Name "easytier-core", "easytier-cli" -ErrorAction SilentlyContinue |
-    Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) } |
-    Stop-Process -Force
+  $etProcs = @(Get-Process -Name "easytier-core", "easytier-cli" -ErrorAction SilentlyContinue | Where-Object { $_ })
+  foreach ($p in $etProcs) {
+    $pPath = $null
+    try { $pPath = $p.Path } catch { $pPath = $null }
+    if ([string]::IsNullOrWhiteSpace($pPath)) {
+      Write-Host "Skipping $($p.ProcessName) (PID $($p.Id)): could not read executable path."
+      continue
+    }
+    if (Test-HiveEasyTierPath $pPath $prefix) {
+      Stop-Process -Id $p.Id -Force
+    }
+  }
   New-Item -ItemType Directory -Force (Join-Path $prefix "easytier") | Out-Null
   Copy-Item (Join-Path $tmp $agent) (Join-Path $prefix "hive-agent.exe") -Force
   Copy-Item (Join-Path $tmp "hive-$target.exe") (Join-Path $prefix "hive.exe") -Force
