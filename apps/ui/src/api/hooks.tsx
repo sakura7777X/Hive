@@ -107,9 +107,13 @@ export function useHolds(enabled: boolean) {
   return useQuery({ queryKey: ["holds"], queryFn: () => b.holds(), enabled, refetchInterval: enabled ? 30_000 : false });
 }
 
-export function useActivity(q: { device?: string; kind?: string }) {
-  const b = useBackend();
-  return useQuery({ queryKey: ["activity", q], queryFn: () => b.activity({ ...q, limit: 100 }) });
+/** Device id → its name (the id itself when unknown), for lists that carry only ids. */
+export function useDeviceName(): (id: string) => string {
+  const { data } = useDevices();
+  return useMemo(() => {
+    const m = new Map((data ?? []).map((d) => [d.device_id, d.meta.name || d.device_id]));
+    return (id: string) => m.get(id) ?? id;
+  }, [data]);
 }
 
 export function useProcesses(id: string, enabled: boolean) {

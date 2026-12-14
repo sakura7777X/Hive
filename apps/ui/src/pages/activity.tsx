@@ -1,7 +1,7 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { Activity } from "lucide-react";
 import { useMemo, useState } from "react";
-import { useBackend, useDevices } from "../api/hooks";
+import { useBackend, useDeviceName, useDevices } from "../api/hooks";
 import type { AuditEvent, AuditKind } from "../api/types";
 import { type ActivityEmpty, ActivityList, KIND_LABEL } from "../components/activity-list";
 import { PageHeader } from "../components/shell";
@@ -29,10 +29,7 @@ export function ActivityPage() {
     getNextPageParam: (lastPage) => lastPage.next_before ?? undefined,
   });
   const { data: devices } = useDevices();
-  const nameOf = useMemo(() => {
-    const m = new Map((devices ?? []).map((d) => [d.device_id, d.meta.name || d.device_id]));
-    return (id: string) => m.get(id) ?? id;
-  }, [devices]);
+  const nameOf = useDeviceName();
   const allEvents = useMemo(() => {
     const seen = new Set<number>();
     const out: AuditEvent[] = [];

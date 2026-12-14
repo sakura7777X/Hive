@@ -1,7 +1,7 @@
 import { ArrowLeft, Check, Cpu, Pencil, ShieldCheck, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link } from "wouter";
-import { useAction, useBackend, useDevice, useProcesses } from "../api/hooks";
+import { useAction, useBackend, useDevice, useDeviceName, useProcesses } from "../api/hooks";
 import type { DeviceView, MetricsPoint } from "../api/types";
 import { ActivityList } from "../components/activity-list";
 import { AreaChart } from "../components/charts";
@@ -176,6 +176,7 @@ function TaskManager({ id }: { id: string }) {
 export function DevicePage({ id }: { id: string }) {
   const { data, isLoading, error } = useDevice(id);
   const [tab, setTab] = useState("overview");
+  const nameOf = useDeviceName();
   if (isLoading) {
     return (
       <div className="space-y-4">
@@ -233,7 +234,7 @@ export function DevicePage({ id }: { id: string }) {
         </TabsContent>
         <TabsContent value="activity">
           <Card>
-            <ActivityList events={data.recent_activity} />
+            <ActivityList events={data.recent_activity} nameOf={nameOf} />
           </Card>
         </TabsContent>
         <TabsContent value="grants">
