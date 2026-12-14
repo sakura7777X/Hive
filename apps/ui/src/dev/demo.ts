@@ -32,14 +32,14 @@ type Seed = [id: string, name: string, note: string, role: DeviceView["role"], k
 
 const SEEDS: Seed[] = [
   ["x-laptop-1a2b", "我的电脑", "MacBook Pro · 家里", "X", "computer", "macos", ["上海", 31.23, 121.47], "green", { kind: "direct" }],
-  ["a1-chief-7f3a", "总管 A1", "主 agent · 东京", "A", "server", "linux", ["东京", 35.68, 139.69], "green", { kind: "direct" }],
-  ["b-research-02", "研究员", "B2 · 法兰克福", "B", "server", "linux", ["法兰克福", 50.11, 8.68], "green", { kind: "member", via: "a1-chief-7f3a" }],
-  ["b-writer-03", "写手", "B3 · 弗吉尼亚", "B", "server", "linux", ["弗吉尼亚", 38.9, -77.04], "yellow", { kind: "public_relay", node: "public.easytier.cn" }],
-  ["b-coder-04", "程序员", "B4 · 新加坡", "B", "server", "linux", ["新加坡", 1.35, 103.82], "green", { kind: "direct" }],
+  ["a1-chief-7f3a", "总管 A1", "东京 · 总负责", "A", "server", "linux", ["东京", 35.68, 139.69], "green", { kind: "direct" }],
+  ["b-research-02", "研究员", "法兰克福 · 查资料", "B", "server", "linux", ["法兰克福", 50.11, 8.68], "green", { kind: "member", via: "a1-chief-7f3a" }],
+  ["b-writer-03", "写手", "弗吉尼亚 · 写稿", "B", "server", "linux", ["弗吉尼亚", 38.9, -77.04], "yellow", { kind: "public_relay", node: "community-node-1" }],
+  ["b-coder-04", "程序员", "新加坡 · 写代码", "B", "server", "linux", ["新加坡", 1.35, 103.82], "green", { kind: "direct" }],
   ["c-worker-07", "外包机 7", "Windows 云电脑", "C", "computer", "windows", ["孟买", 19.07, 72.88], "green", { kind: "direct" }],
-  ["d-depot-01", "公共仓库", "D · 大硬盘", "D", "storage", "linux", ["阿姆斯特丹", 52.37, 4.9], "green", { kind: "direct" }],
-  ["s-vps-01", "前台 VPS", "域名 · 兜底中继", "S", "server", "linux", ["香港", 22.32, 114.17], "green", { kind: "direct" }],
-  ["b-sleepy-05", "夜猫子", "B5 · 圣保罗（按需在线）", "B", "server", "linux", ["圣保罗", -23.55, -46.63], "red", null],
+  ["d-depot-01", "公共仓库", "阿姆斯特丹 · 大硬盘", "D", "storage", "linux", ["阿姆斯特丹", 52.37, 4.9], "green", { kind: "direct" }],
+  ["s-vps-01", "前台 VPS", "香港 · 前台和兜底中继", "S", "server", "linux", ["香港", 22.32, 114.17], "green", { kind: "direct" }],
+  ["b-sleepy-05", "夜猫子", "圣保罗 · 按需在线", "B", "server", "linux", ["圣保罗", -23.55, -46.63], "red", null],
 ];
 
 function rand(seed: number) {

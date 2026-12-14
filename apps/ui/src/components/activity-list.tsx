@@ -72,10 +72,17 @@ export function ActivityList({ events, nameOf }: { events: AuditEvent[]; nameOf?
               <Icon className="size-3.5" />
             </span>
             <div className="min-w-0 flex-1">
-              <p className="truncate text-[13px] text-fg-1">{e.summary}</p>
-              <p className="mt-0.5 text-[11px] text-fg-4">
-                {n(e.actor)}
-                {e.target && e.target !== e.actor ? ` → ${n(e.target)}` : ""} · {KIND_LABEL[e.kind] ?? e.kind}
+              {/* Chinese first; the raw line (command, path) stays below as detail. */}
+              <p className="truncate text-[13px] text-fg-1">
+                <span className="font-medium">{KIND_LABEL[e.kind] ?? e.kind}</span>
+                <span className="text-fg-3">
+                  {" · "}
+                  {n(e.actor)}
+                  {e.target && e.target !== e.actor ? ` → ${n(e.target)}` : ""}
+                </span>
+              </p>
+              <p className="mt-0.5 truncate font-mono text-[11px] text-fg-4" title={e.summary}>
+                {e.summary}
               </p>
             </div>
             <time className="tnum shrink-0 text-[11px] text-fg-4">{formatClock(e.at)}</time>

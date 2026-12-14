@@ -1,10 +1,12 @@
 /**
- * World map view (plan §12.1): dotted land, devices at their rough location, arcs between
- * online devices; arcs flow when there is traffic. All data is bundled (no tiles, no
+ * World map view (plan §12.1): dotted land, devices at their rough location. Arcs are drawn
+ * in screen space (a geodesic between far-apart machines runs over the pole or wraps around
+ * the map's edge): by default only between pairs that are both moving data, and for the
+ * device under the pointer, to every other online device. All data is bundled (no tiles, no
  * third-party requests — the web entry's CSP forbids them).
  */
-import { geoGraticule10, geoInterpolate, geoNaturalEarth1, geoPath } from "d3-geo";
-import { useMemo } from "react";
+import { geoGraticule10, geoNaturalEarth1, geoPath } from "d3-geo";
+import { useMemo, useState } from "react";
 import { feature } from "topojson-client";
 import type { GeometryCollection, Topology } from "topojson-specification";
 import landTopo from "world-atlas/land-110m.json";
@@ -43,27 +45,32 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
     return [l.lon_milli / 1000, l.lat_milli / 1000];
   };
 
+  const [focus, setFocus] = useState<string | null>(null);
+
   const arcs = useMemo(() => {
     const online = located.filter((d) => d.light === "green" || d.light === "yellow");
+    const traffic = (x: DeviceView) => (x.metrics ? x.metrics.net_rx_bps + x.metrics.net_tx_bps : 0);
     const out: { key: string; d: string; busy: boolean; warn: boolean }[] = [];
-    const p = geoPath(projection);
     for (let i = 0; i < online.length; i++) {
       for (let j = i + 1; j < online.length; j++) {
         const a = online[i];
         const b = online[j];
-        const interp = geoInterpolate(point(a), point(b));
-        const line = { type: "LineString" as const, coordinates: Array.from({ length: 24 }, (_, k) => interp(k / 23)) };
-        const traffic = (x: DeviceView) => (x.metrics ? x.metrics.net_rx_bps + x.metrics.net_tx_bps : 0);
+        const busy = traffic(a) > 100_000 && traffic(b) > 100_000;
+        const focused = focus !== null && (a.device_id === focus || b.device_id === focus);
+        if (!busy && !focused) continue;
+        const pa = projection(point(a));
+        const pb = projection(point(b));
+        if (!pa || !pb) continue;
         out.push({
           key: `${a.device_id}-${b.device_id}`,
-          d: p(line) ?? "",
-          busy: traffic(a) > 100_000 && traffic(b) > 100_000,
+          d: arcPath(pa, pb),
+          busy,
           warn: a.path?.kind === "fallback" || b.path?.kind === "fallback",
         });
       }
     }
     return out;
-  }, [located, projection]);
+  }, [located, projection, focus]);
 
   return (
     <div className={cn("relative overflow-hidden rounded-[14px] bg-surface-1 hairline", className)}>
@@ -94,7 +101,14 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
           const xy = projection(point(d));
           if (!xy) return null;
           return (
-            <g key={d.device_id} transform={`translate(${xy[0]},${xy[1]})`} className="cursor-pointer" onClick={() => onOpen(d.device_id)}>
+            <g
+              key={d.device_id}
+              transform={`translate(${xy[0]},${xy[1]})`}
+              className="cursor-pointer"
+              onClick={() => onOpen(d.device_id)}
+              onPointerEnter={() => setFocus(d.device_id)}
+              onPointerLeave={() => setFocus((f) => (f === d.device_id ? null : f))}
+            >
               <circle r={14} fill="url(#dot-glow)" />
               <circle r={4} fill={LIGHT_FILL[d.light]} stroke="var(--surface-1)" strokeWidth={1.5} />
               <text y={-9} textAnchor="middle" className="fill-[var(--fg-2)] text-[11px] font-medium" style={{ paintOrder: "stroke", stroke: "var(--surface-1)", strokeWidth: 3 }}>
@@ -112,4 +126,22 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
       ) : null}
     </div>
   );
+}
+
+/** A gentle arc above the straight line between two screen points. */
+function arcPath([x1, y1]: [number, number], [x2, y2]: [number, number]): string {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const dist = Math.hypot(dx, dy) || 1;
+  // Unit normal, turned so the arc bulges upwards.
+  let nx = -dy / dist;
+  let ny = dx / dist;
+  if (ny > 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+  const lift = Math.min(dist * 0.25, 90);
+  const cx = (x1 + x2) / 2 + nx * lift;
+  const cy = (y1 + y2) / 2 + ny * lift;
+  return `M${x1.toFixed(1)},${y1.toFixed(1)} Q${cx.toFixed(1)},${cy.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`;
 }

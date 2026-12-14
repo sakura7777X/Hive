@@ -4,7 +4,7 @@ import { useAction, useBackend, useInbox } from "../api/hooks";
 import type { Capability, InboxItem } from "../api/types";
 import { PageHeader } from "../components/shell";
 import { Badge, Button, Card, Empty, Skeleton, Tabs, TabsContent, TabsList } from "../components/ui/primitives";
-import { countdown, timeAgo } from "../lib/utils";
+import { humanDuration, timeAgo } from "../lib/utils";
 
 const SCOPE_LABEL: Record<string, string> = {
   "files.read": "读文件",
@@ -48,7 +48,7 @@ function Request({ item }: { item: InboxItem }) {
                 ))}
                 <Badge>
                   <Clock className="size-3" />
-                  {countdown(req.kind.ttl_secs)}
+                  申请 {humanDuration(req.kind.ttl_secs)}
                 </Badge>
               </>
             ) : (
@@ -64,8 +64,9 @@ function Request({ item }: { item: InboxItem }) {
         {pending ? (
           <div className="flex flex-col items-end gap-2">
             {req.kind.kind === "access" ? (
-              <div className="flex gap-1">
-                {TTLS.filter((t) => t.secs <= asked).map((t) => (
+              <div className="flex items-center gap-1">
+                <span className="mr-1 text-[11px] text-fg-4">批准多久</span>
+                {[...TTLS.filter((t) => t.secs < asked), { label: humanDuration(asked), secs: asked }].map((t) => (
                   <button
                     key={t.secs}
                     onClick={() => setTtl(t.secs)}

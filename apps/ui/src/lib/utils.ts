@@ -63,6 +63,20 @@ export function countdown(secs: number): string {
   return h > 0 ? `${h}:${mm}:${ss}` : `${m}:${ss}`;
 }
 
+/** A length of time in words: "30 分钟", "2 小时", "1 小时 30 分钟", "3 天". */
+export function humanDuration(secs: number): string {
+  const s = Math.max(0, Math.round(secs));
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} 分钟`;
+  if (s < 86400) {
+    const h = Math.floor(s / 3600);
+    const m = Math.round((s % 3600) / 60);
+    return m ? `${h} 小时 ${m} 分钟` : `${h} 小时`;
+  }
+  const d = Math.floor(s / 86400);
+  const h = Math.round((s % 86400) / 3600);
+  return h ? `${d} 天 ${h} 小时` : `${d} 天`;
+}
+
 export function formatClock(at: number): string {
   const d = new Date(at * 1000);
   return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });

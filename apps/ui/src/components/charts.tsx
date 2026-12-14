@@ -2,7 +2,7 @@
  * Lightweight SVG charts (no chart library): an area chart with hover read-out and a
  * sparkline. Drawn for the dark console — thin strokes, soft fills, tabular read-outs.
  */
-import { useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { cn } from "../lib/utils";
 
 export interface Series {
@@ -39,6 +39,7 @@ export function AreaChart({
   const W = 600;
   const H = height;
   const ref = useRef<SVGSVGElement>(null);
+  const uid = useId().replace(/:/g, "");
   const [hover, setHover] = useState<number | null>(null);
   const top = useMemo(() => {
     if (max) return max;
@@ -60,10 +61,20 @@ export function AreaChart({
   const step = W / (n - 1);
   return (
     <div className={cn("relative", className)}>
+      {series.length > 1 ? (
+        <div className="mb-2 flex gap-3 px-1 text-[11px] text-fg-3">
+          {series.map((s) => (
+            <span key={s.label} className="inline-flex items-center gap-1.5">
+              <span className="h-0.5 w-3 rounded-full" style={{ background: s.color }} />
+              {s.label}
+            </span>
+          ))}
+        </div>
+      ) : null}
       <svg ref={ref} viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="block w-full" style={{ height }} onPointerMove={onMove} onPointerLeave={() => setHover(null)}>
         <defs>
           {series.map((s, i) => (
-            <linearGradient key={i} id={`fill-${i}-${s.label}`} x1="0" x2="0" y1="0" y2="1">
+            <linearGradient key={i} id={`fill-${uid}-${i}`} x1="0" x2="0" y1="0" y2="1">
               <stop offset="0%" stopColor={s.color} stopOpacity={0.22} />
               <stop offset="100%" stopColor={s.color} stopOpacity={0} />
             </linearGradient>
@@ -76,7 +87,7 @@ export function AreaChart({
           const d = path(s.values, W, H, top);
           return (
             <g key={i}>
-              <path d={`${d} L${W},${H} L0,${H} Z`} fill={`url(#fill-${i}-${s.label})`} />
+              <path d={`${d} L${W},${H} L0,${H} Z`} fill={`url(#fill-${uid}-${i})`} />
               <path d={d} fill="none" stroke={s.color} strokeWidth={1.5} vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
             </g>
           );
