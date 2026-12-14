@@ -80,7 +80,8 @@ export function useViewer() {
 
 export function useSummary() {
   const b = useBackend();
-  return useQuery({ queryKey: ["summary"], queryFn: () => b.summary(), refetchInterval: 15_000 });
+  // While the road is being rekeyed, follow the progress closely.
+  return useQuery({ queryKey: ["summary"], queryFn: () => b.summary(), refetchInterval: (q) => (q.state.data?.road?.rekey ? 3_000 : 15_000) });
 }
 
 export function useDevices() {

@@ -14,6 +14,7 @@ import type {
   ProcessInfo,
   PutResult,
   RequestKind,
+  RoadAdmission,
   Summary,
   UiEvent,
   Viewer,
@@ -71,6 +72,7 @@ export class AgentBackend implements Backend {
   };
 
   setMeta = (device: string, patch: MetaPatch) => this.send<void>("POST", `/devices/${encodeURIComponent(device)}/meta`, { device, ...patch });
+  rekey = (admission?: RoadAdmission) => this.send<void>("POST", "/road/rekey", admission ? { admission } : {});
   ps = (device: string, limit = 60) => this.send<ProcessInfo[]>("POST", `/devices/${encodeURIComponent(device)}/ps`, { limit });
   listFiles = (device: string, folder: FolderRef, path = "") =>
     this.get<FileListing>(`/devices/${encodeURIComponent(device)}/files?${folderQuery(folder)}&path=${encodeURIComponent(path)}`);

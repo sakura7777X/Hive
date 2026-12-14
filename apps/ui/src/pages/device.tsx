@@ -9,7 +9,7 @@ import { FileBrowser } from "../components/file-browser";
 import { GrantSwitches } from "../components/grant-switches";
 import { DeviceAvatar, MetricBar, PathChip, StatusLabel } from "../components/status";
 import { Button, Card, CardHeader, Empty, Input, Skeleton, Tabs, TabsContent, TabsList } from "../components/ui/primitives";
-import { cn, formatBytes, formatRate, formatUptime, pct, timeAgo } from "../lib/utils";
+import { cn, formatBytes, formatRate, formatUptime, pct, portsText, timeAgo } from "../lib/utils";
 
 function NameEditor({ device }: { device: DeviceView }) {
   const backend = useBackend();
@@ -58,11 +58,22 @@ function NameEditor({ device }: { device: DeviceView }) {
   );
 }
 
-function Fact({ label, value }: { label: string; value: React.ReactNode }) {
+/** How it joins the road (D-24): its own pass card, or a secret it shares. */
+function joinText(d: DeviceView): string {
+  const j = d.road_join;
+  if (!j) return "—";
+  const how = j.card_expires != null ? `过路卡 · ${new Date(j.card_expires * 1000).toLocaleDateString("zh-CN")} 到期` : d.role === "C" ? "专线密码" : "网络密码";
+  return j.current ? how : `${how} · 还没换上新锁`;
+}
+
+/** `wrap` for values that must be read in full (open ports are a security matter). */
+function Fact({ label, value, wrap }: { label: string; value: React.ReactNode; wrap?: boolean }) {
   return (
     <div className="min-w-0">
       <dt className="text-[11px] text-fg-4">{label}</dt>
-      <dd className="tnum mt-0.5 truncate text-[13px] text-fg-1" title={typeof value === "string" ? value : undefined}>{value}</dd>
+      <dd className={cn("tnum mt-0.5 text-[13px] text-fg-1", wrap ? "wrap-anywhere" : "truncate")} title={typeof value === "string" ? value : undefined}>
+        {value}
+      </dd>
     </div>
   );
 }
@@ -201,13 +212,15 @@ export function DevicePage({ id }: { id: string }) {
           <StatusLabel light={d.light} reason={d.light_reason} />
         </div>
       </div>
-      <dl className="mb-6 grid grid-cols-2 gap-4 rounded-[14px] bg-surface-2 p-4 hairline sm:grid-cols-3 lg:grid-cols-6">
+      <dl className="mb-6 grid grid-cols-2 gap-4 rounded-[14px] bg-surface-2 p-4 hairline sm:grid-cols-4">
         <Fact label="主机名" value={d.hostname ?? "—"} />
         <Fact label="系统" value={{ linux: "Linux", windows: "Windows", macos: "macOS", ios: "iOS", web: "网页", other: "其他" }[d.platform]} />
         <Fact label="虚拟地址" value={d.ipv4 ?? "—"} />
         <Fact label="版本" value={d.agent_version ? `${d.agent_version}${d.update_available ? ` → ${d.update_available}` : ""}` : "—"} />
         <Fact label="最后心跳" value={timeAgo(d.last_seen)} />
         <Fact label="工牌有效期" value={d.badge_valid_until ? new Date(d.badge_valid_until * 1000).toLocaleDateString("zh-CN") : "—"} />
+        <Fact label="入网方式" value={joinText(d)} wrap />
+        <Fact label="道路上开放的端口" value={portsText(d.open_ports)} wrap />
       </dl>
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList items={tabs} className="mb-5" />

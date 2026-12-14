@@ -32,6 +32,7 @@ import type {
   ProcessInfo,
   PutResult,
   RequestKind,
+  RoadAdmission,
   SessionInfo,
   Summary,
   UiEvent,
@@ -189,6 +190,9 @@ export class DeskBackend implements Backend {
 
   setMeta = async (device: string, patch: MetaPatch) => {
     await this.call("server", "meta.set", { device, ...patch });
+  };
+  rekey = async (admission?: RoadAdmission) => {
+    await this.call("server", "road.rekey", admission ? { admission } : {});
   };
   ps = (device: string, limit = 60) => this.call<ProcessInfo[]>(device, "ps.list", { limit });
   listFiles = (device: string, folder: FolderRef, path = "") => this.call<FileListing>(device, "files.list", { folder: folderParam(folder), path });

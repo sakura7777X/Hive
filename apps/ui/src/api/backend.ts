@@ -19,6 +19,7 @@ import type {
   ProcessInfo,
   PutResult,
   RequestKind,
+  RoadAdmission,
   Summary,
   UiEvent,
   Viewer,
@@ -87,6 +88,8 @@ export interface Backend {
   grants(device: string): Promise<GrantList>;
   createGrant(device: string, g: GrantInput): Promise<void>;
   revokeGrant(device: string, id: string | "all"): Promise<void>;
+  /** Rekey the road now, optionally switching the admission (D-24; X or A). */
+  rekey(admission?: RoadAdmission): Promise<void>;
   /** Live events; returns an unsubscribe function. */
   subscribe(onEvent: (e: UiEvent) => void): () => void;
   local?: LocalApi;

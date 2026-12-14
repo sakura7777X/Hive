@@ -17,6 +17,8 @@ const ICON: Partial<Record<AuditKind, LucideIcon>> = {
   badge_issue: Shield,
   revoke: ShieldOff,
   restore: Shield,
+  rekey: KeyRound,
+  road_ports: Shield,
   disconnect: Power,
   reconnect: Power,
   update: RefreshCw,
@@ -56,6 +58,7 @@ export const KIND_LABEL: Partial<Record<AuditKind, string>> = {
   unban: "解封",
   meta_set: "改名片",
   denied: "被拒绝",
+  road_ports: "开放端口",
 };
 
 export function ActivityList({ events, nameOf }: { events: AuditEvent[]; nameOf?: (id: string) => string }) {
