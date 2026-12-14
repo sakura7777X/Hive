@@ -1,5 +1,5 @@
 /** Desktop back end: the local agent on 127.0.0.1 (bearer token; the agent signs letters). */
-import { type Backend, type Decision, type GrantInput, type LocalApi, type MetaPatch, folderQuery, readError } from "./backend";
+import { type Backend, type Decision, type GrantInput, type LocalApi, type MetaPatch, type RekeyAnswer, folderQuery, readError } from "./backend";
 import type {
   ActivityPage,
   DeviceDetail,
@@ -7,6 +7,7 @@ import type {
   FileListing,
   FolderRef,
   GrantList,
+  HeldItem,
   InboxItem,
   LocalSettings,
   LocalStatus,
@@ -14,6 +15,7 @@ import type {
   ProcessInfo,
   PutResult,
   RequestKind,
+  RoadAdmission,
   Summary,
   UiEvent,
   Viewer,
@@ -64,6 +66,10 @@ export class AgentBackend implements Backend {
   device = (id: string) => this.get<DeviceDetail>(`/devices/${encodeURIComponent(id)}`);
   metrics = (id: string, range: "24h" | "30d") => this.get<MetricsPoint[]>(`/devices/${encodeURIComponent(id)}/metrics?range=${range}`);
   inbox = () => this.get<InboxItem[]>("/inbox");
+  holds = () => this.get<HeldItem[]>("/holds");
+  releaseHold = async (id: number, release: boolean) => {
+    await this.send<unknown>("POST", `/holds/${id}`, { release });
+  };
   activity = (q: { device?: string; kind?: string; before?: number; limit?: number }) => {
     const p = new URLSearchParams();
     for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") p.set(k, String(v));
@@ -71,6 +77,7 @@ export class AgentBackend implements Backend {
   };
 
   setMeta = (device: string, patch: MetaPatch) => this.send<void>("POST", `/devices/${encodeURIComponent(device)}/meta`, { device, ...patch });
+  rekey = (admission?: RoadAdmission) => this.send<RekeyAnswer>("POST", "/road/rekey", admission ? { admission } : {});
   ps = (device: string, limit = 60) => this.send<ProcessInfo[]>("POST", `/devices/${encodeURIComponent(device)}/ps`, { limit });
   listFiles = (device: string, folder: FolderRef, path = "") =>
     this.get<FileListing>(`/devices/${encodeURIComponent(device)}/files?${folderQuery(folder)}&path=${encodeURIComponent(path)}`);

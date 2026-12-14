@@ -1,5 +1,5 @@
 use crate::{
-    audit, db, fallback, heartbeat,
+    audit, db, fallback, heartbeat, holds,
     http::{Api, Fault},
     inbox, lights,
     mailbox::{self, BrowserResult, Transfer},
@@ -24,8 +24,8 @@ use hive_proto::{
     envelope::ErrorCode,
     limits::RELAY_FILE_MAX,
     ui::{
-        ActivityPage, DeviceDetail, Feature, InboxItem, InboxState, LetterSubmit, SessionInfo,
-        Summary, Viewer, ViewerVia,
+        ActivityPage, DeviceDetail, Feature, HeldItem, InboxItem, InboxState, LetterSubmit,
+        SessionInfo, Summary, Viewer, ViewerVia,
     },
     ws::ServerFrame,
 };
@@ -40,6 +40,7 @@ fn reads() -> Router<App> {
         .route("/devices/{id}", get(detail))
         .route("/devices/{id}/metrics", get(metrics))
         .route("/inbox", get(requests))
+        .route("/holds", get(held))
         .route("/activity", get(activity))
 }
 
@@ -197,6 +198,7 @@ pub fn overview(ctx: &Ctx, viewer: &Viewer) -> Result<Summary> {
         online: online as u32,
         total: active.count() as u32,
         fallback: fallback::load(ctx.db)?.state,
+        road: crate::rekey::overview(ctx.db, &devices)?,
         pending_inbox: pending as u32,
         alerts: db::query(
             ctx.db,
@@ -265,6 +267,13 @@ async fn metrics(
 async fn requests(State(app): State<App>, reader: Reader) -> Api<Json<Vec<InboxItem>>> {
     read(app, reader, |ctx, v| {
         inbox::items(ctx.db, &v.device_id, v.role)
+    })
+    .await
+}
+async fn held(State(app): State<App>, reader: Reader) -> Api<Json<Vec<HeldItem>>> {
+    read(app, reader, |ctx, v| {
+        ensure!(v.role == Role::X, Fault(ErrorCode::Forbidden));
+        holds::pending(ctx.db)
     })
     .await
 }

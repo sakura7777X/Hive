@@ -97,6 +97,9 @@ const MIGRATIONS: &[&str] = &[
     UPDATE clines SET credential_expires = created_at + 2592000 WHERE credential_expires = 0;",
     // 3 — depot files carry a generation so expiry never removes a fresh replacement (F-09)
     "ALTER TABLE files ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;",
+    // (D-24 no longer uses the `clines` card columns, but keeps them: an automatic rollback
+    // restores the previous binary, not the database, and that binary still reads and
+    // writes them (review G-04). New lines fill them so the old code never renews a card.)
 ];
 
 /// Thread-safe handle to the database.
@@ -125,12 +128,14 @@ impl Store {
             .optional()?
             .unwrap_or(0);
         for (i, m) in MIGRATIONS.iter().enumerate().skip(v as usize) {
-            conn.execute_batch(m)?;
-            conn.execute("DELETE FROM schema_version", [])?;
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(m)?;
+            tx.execute("DELETE FROM schema_version", [])?;
+            tx.execute(
                 "INSERT INTO schema_version (v) VALUES (?1)",
                 params![i as i64 + 1],
             )?;
+            tx.commit()?;
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -179,6 +184,19 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_card_columns_stay_for_a_rolled_back_agent() {
+        // The previous agent (D-23) still selects and updates these columns (review G-04).
+        let s = Store::open_in_memory().unwrap();
+        s.with(|db| {
+            db.prepare(
+                "SELECT credential_id, credential_expires, pending_credential_id, c_revision FROM clines",
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn migrates_and_kv() {

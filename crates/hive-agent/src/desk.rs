@@ -236,6 +236,30 @@ pub async fn run(agent: Arc<Agent>) {
     }
 }
 
+async fn apply_welcome(agent: &Agent, hostname: &str, welcome: ServerFrame) -> anyhow::Result<()> {
+    match welcome {
+        ServerFrame::Welcome {
+            assignments,
+            directory,
+            revocations,
+            restores,
+            ..
+        } => {
+            apply_revocations(agent, &revocations, &restores);
+            agent.directory.set_desk(directory);
+            agent.save_directory();
+            if !assignments.is_empty()
+                && let Err(e) = agent.apply_networks(hostname, Some(assignments)).await
+            {
+                tracing::warn!("road config from the desk was refused: {e}");
+            }
+            Ok(())
+        }
+        ServerFrame::Error { code, .. } => anyhow::bail!("desk refused us: {code:?}"),
+        _ => anyhow::bail!("unexpected handshake frame"),
+    }
+}
+
 async fn session(
     agent: &Arc<Agent>,
     id: &crate::identity::Identity,
@@ -284,29 +308,7 @@ async fn session(
     let welcome = tokio::time::timeout(Duration::from_secs(10), next_frame(&mut stream))
         .await
         .map_err(|_| anyhow::anyhow!("no welcome"))??;
-    match welcome {
-        ServerFrame::Welcome {
-            assignments,
-            directory,
-            revocations,
-            restores,
-            ..
-        } => {
-            apply_revocations(agent, &revocations, &restores);
-            agent.directory.set_desk(directory);
-            agent.save_directory();
-            if !assignments.is_empty() {
-                let all = crate::merged_assignments(agent, assignments);
-                if let Err(e) = agent.road.apply(id.device_id.as_str(), all).await {
-                    tracing::warn!("road config from the desk was refused: {e}");
-                }
-            }
-        }
-        ServerFrame::Error { code, message } => {
-            anyhow::bail!("desk refused us: {code:?} {message}")
-        }
-        _ => anyhow::bail!("unexpected handshake frame"),
-    }
+    apply_welcome(agent, id.device_id.as_str(), welcome).await?;
     tracing::info!("connected to the front desk");
 
     // --- running session
@@ -417,7 +419,7 @@ fn apply_revocations(
 /// confirm it (the desk then retires the old credential on its own, an hour later).
 const ROAD_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Apply road configs one after another, and confirm each to the desk only once EasyTier
+/// Apply only the newest queued snapshot, and confirm it to the desk only once EasyTier
 /// runs with it and it is saved (review F-07): the desk retires the old credential when we
 /// confirm, so confirming too early could leave us with nothing that works.
 async fn apply_assignments(
@@ -425,14 +427,23 @@ async fn apply_assignments(
     tx: mpsc::Sender<DeviceFrame>,
     mut rx: mpsc::Receiver<Vec<hive_proto::net::NetworkAssignment>>,
 ) {
-    while let Some(assignments) = rx.recv().await {
+    while let Some(mut assignments) = rx.recv().await {
+        while let Ok(newer) = rx.try_recv() {
+            assignments = newer;
+        }
+        // Don't replay a disconnected session's backlog over the next Welcome.
+        if tx.is_closed() {
+            break;
+        }
         let Some(id) = agent.identity() else { continue };
         let revs: Vec<(String, u64)> = assignments
             .iter()
             .map(|a| (a.id.clone(), a.revision))
             .collect();
-        let all = crate::merged_assignments(&agent, assignments);
-        if let Err(e) = agent.road.apply(id.device_id.as_str(), all).await {
+        if let Err(e) = agent
+            .apply_networks(id.device_id.as_str(), Some(assignments))
+            .await
+        {
             tracing::warn!("road config refused: {e}");
             continue;
         }
@@ -589,7 +600,8 @@ fn reach_signature(road: &hive_proto::heartbeat::RoadStatus) -> String {
     use hive_proto::net::PathKind;
     let mut parts: Vec<String> = Vec::new();
     for n in &road.networks {
-        parts.push(format!("{}:{}", n.id, n.running));
+        // The generation too: the desk waits for it during a rekey (review G-02).
+        parts.push(format!("{}:{}:{:?}", n.id, n.running, n.generation));
         for p in &n.peers {
             if p.path != PathKind::Unreachable {
                 let who = p
@@ -615,6 +627,116 @@ mod tests {
     use hive_proto::envelope::Action;
     use hive_proto::exec::{ExecEvent, ExecParams, ExecResult};
     use hive_proto::grant::{AccessRequest, PendingRequest, RequestKind};
+
+    #[tokio::test(start_paused = true)]
+    async fn rekey_burst_applies_only_the_newest_queued_set() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let [a, _] = crate::agent::test_pair(dir.path());
+        let (tx, mut replies) = mpsc::channel(8);
+        let (push, pending) = mpsc::channel(8);
+        for rev in 1..=3 {
+            push.send(vec![crate::lifecycle_tests::main_road(rev)])
+                .await
+                .unwrap();
+        }
+        drop(push);
+        apply_assignments(a.clone(), tx, pending).await;
+        assert_eq!(a.road.applies.load(Ordering::Relaxed), 1);
+        assert_eq!(a.road.assignments()[0].generation, 3);
+        // No EasyTier binary: applying alone must never acknowledge a card.
+        assert!(replies.recv().await.is_none());
+        a.road.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn boot_uses_saved_road_only_if_welcome_did_not_apply() {
+        use crate::lifecycle_tests::main_road;
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let [online, offline] = crate::agent::test_pair(dir.path());
+        let mut boots = vec![];
+        for saved in [online, offline] {
+            crate::paths::write_private(
+                &saved.paths.assignments(),
+                &serde_json::to_vec(&[main_road(1)]).unwrap(),
+            )
+            .unwrap();
+            let agent = Agent::open(saved.cfg.clone()).unwrap();
+            let id = agent.identity().unwrap();
+            let fallback = tokio::spawn(crate::boot_fallback(agent.clone(), id.device_id.clone()));
+            boots.push((agent, fallback));
+        }
+        tokio::task::yield_now().await;
+        let online = &boots[0].0;
+        let id = online.identity().unwrap();
+        tokio::time::advance(Duration::from_secs(
+            hive_proto::limits::BOOT_DESK_FIRST_SECS - 1,
+        ))
+        .await;
+        assert!(
+            boots
+                .iter()
+                .all(|(a, _)| a.road.applies.load(Ordering::Relaxed) == 0)
+        );
+        let welcome = ServerFrame::Welcome {
+            device_id: id.device_id.clone(),
+            server_time: crate::now(),
+            assignments: vec![main_road(2)],
+            directory: vec![],
+            revocations: vec![],
+            restores: vec![],
+        };
+        apply_welcome(online, id.device_id.as_str(), welcome)
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for ((a, task), generation) in boots.into_iter().zip([2, 1]) {
+            task.await.unwrap();
+            assert_eq!(a.road.applies.load(Ordering::Relaxed), 1);
+            assert_eq!(a.road.assignments()[0].generation, generation);
+            a.road.stop().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_in_the_boot_window_sticks_until_start() {
+        use crate::lifecycle_tests::main_road;
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let [saved, _] = crate::agent::test_pair(dir.path());
+        crate::paths::write_private(
+            &saved.paths.assignments(),
+            &serde_json::to_vec(&[main_road(1)]).unwrap(),
+        )
+        .unwrap();
+        let agent = Agent::open(saved.cfg.clone()).unwrap();
+        let id = agent.identity().unwrap().device_id;
+        let fallback = tokio::spawn(crate::boot_fallback(agent.clone(), id.clone()));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        agent.road.stop().await;
+        assert!(agent.road.is_stopped());
+        tokio::time::advance(Duration::from_secs(
+            hive_proto::limits::BOOT_DESK_FIRST_SECS,
+        ))
+        .await;
+        fallback.await.unwrap();
+        // A Welcome while stopped is kept, not run (review G-07).
+        let welcome = ServerFrame::Welcome {
+            device_id: id.clone(),
+            server_time: crate::now(),
+            assignments: vec![main_road(2)],
+            directory: vec![],
+            revocations: vec![],
+            restores: vec![],
+        };
+        apply_welcome(&agent, id.as_str(), welcome).await.unwrap();
+        assert_eq!(agent.road.applies.load(Ordering::Relaxed), 0);
+        assert!(agent.road.is_stopped());
+        agent.road.start(id.as_str()).await;
+        assert!(!agent.road.is_stopped());
+        assert_eq!(agent.road.applies.load(Ordering::Relaxed), 1);
+        assert_eq!(agent.road.assignments()[0].generation, 2);
+        agent.road.stop().await;
+    }
 
     #[tokio::test(start_paused = true)]
     async fn relayed_exec_recovers_signed_result_without_resubmission() {
@@ -877,7 +999,9 @@ mod tests {
                 peers: vec![l],
                 nodes: vec![],
                 relays,
+                generation: None,
             }],
+            open_ports: Default::default(),
         };
         let a = reach_signature(&road(link(10, PathKind::Direct), vec![]));
         let b = reach_signature(&road(link(80, PathKind::Fallback), vec![]));

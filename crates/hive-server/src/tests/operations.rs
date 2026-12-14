@@ -163,7 +163,7 @@ async fn desktop_get_routes_and_live_capabilities() {
     assert_eq!(l.app.events.receiver_count(), 0);
 }
 
-fn hb(agent: &Agent) -> Heartbeat {
+pub(super) fn hb(agent: &Agent) -> Heartbeat {
     Heartbeat {
         v: 1,
         device_id: agent.id().clone(),
@@ -189,7 +189,9 @@ fn hb(agent: &Agent) -> Heartbeat {
                 peers: vec![],
                 nodes: vec![],
                 relays: vec![],
+                generation: None,
             }],
+            open_ports: Default::default(),
         },
         busy: Default::default(),
         clock_skew_secs: None,
@@ -343,7 +345,7 @@ async fn broken_or_unconfirmed_canary_blocks_promotion() {
                 _ => Light::Green,
             };
             crate::heartbeat::store(ctx, Device::load(ctx.db, b.id())?, h)?;
-            assert_eq!(lights::view(&Device::load(ctx.db, b.id())?).light, light);
+            assert_eq!(lights::view(&Device::load(ctx.db, b.id())?, 0).light, light);
             rollout::tick(ctx, None)?;
             assert_eq!(Device::load(ctx.db, a.id())?.update.is_some(), case == 5);
         }
@@ -587,4 +589,184 @@ async fn rollout_requires_release_key_and_canary_heartbeat() {
         .unwrap();
     l.app.tx(|ctx| rollout::tick(ctx, None)).await.unwrap();
     until(&mut admin, |f| matches!(f, S::Rollout { .. })).await;
+}
+
+#[tokio::test]
+async fn holds_list_is_x_only_pending_only_and_covers_both_kinds() {
+    use hive_proto::{
+        net::RoadAdmission,
+        revocation::{Revocation, RevocationNotice},
+        ui::{HeldItem, HeldKind},
+    };
+    let l = Lab::new().await;
+    let x = l.a.child("owner", Role::X);
+    let b = l.a.child("worker", Role::B);
+    let mut admin = l.connect(&l.a).await;
+    let mut owner = l.connect(&x).await;
+    let mut worker = l.connect(&b).await;
+
+    assert_eq!(query(&mut owner, "/ui/v1/holds", 200).await, json!([]));
+    query(&mut admin, "/ui/v1/holds", 403).await;
+    query(&mut worker, "/ui/v1/holds", 403).await;
+
+    // Fill A's hourly revocation limit, then trigger one held revocation with a reason.
+    for i in 0..3 {
+        let t = l.a.child(&format!("rev-{i}"), Role::B);
+        let _ws = l.connect(&t).await;
+        send(&mut admin, l.a.notice(&t)).await;
+        until(
+            &mut owner,
+            |f| matches!(f, S::Revocations { revocations, .. } if revocations.len() == i + 1),
+        )
+        .await;
+    }
+    let held_target = l.a.child("rev-held", Role::B);
+    let _ws = l.connect(&held_target).await;
+    let notice = RevocationNotice {
+        revocation: l.a.key.sign(&Revocation {
+            v: 1,
+            id: new_nonce(),
+            target_device: held_target.id().clone(),
+            target_pubkey: held_target.key.public(),
+            target_role: held_target.b.role,
+            target_manager: None,
+            reason: "device retired".into(),
+            issuer: Issuer::Device(l.a.id().clone()),
+            issued_at: now(),
+        }),
+        issuer_chain: l.a.chain.clone(),
+    };
+    send(&mut admin, D::PublishRevocation { notice }).await;
+    until(
+        &mut owner,
+        |f| matches!(f, S::Notify { notification } if notification.kind == "held"),
+    )
+    .await;
+
+    // Fill the hourly rekey limit, then trigger two held rekeys (one switching admission, one plain).
+    for _ in 0..3 {
+        assert!(desk(&mut admin, &l.a, Action::RoadRekey, json!({})).await);
+    }
+    let r2 = desk_reply(
+        &mut admin,
+        &l.a,
+        Action::RoadRekey,
+        json!({"admission": "shared"}),
+    )
+    .await;
+    assert!(r2.ok && r2.result["held_id"] == 2);
+    let r3 = desk_reply(&mut admin, &l.a, Action::RoadRekey, json!({})).await;
+    assert!(r3.ok && r3.result["held_id"] == 3);
+
+    // Simulate a legacy pre-migration row with NULL `at`.
+    l.app
+        .tx(|ctx| {
+            ctx.db.execute("UPDATE holds SET at=NULL WHERE id=3", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // A and B are still forbidden; X sees all three pending holds oldest first.
+    query(&mut admin, "/ui/v1/holds", 403).await;
+    query(&mut worker, "/ui/v1/holds", 403).await;
+    let raw = query(&mut owner, "/ui/v1/holds", 200).await;
+    let text = raw.to_string();
+    for forbidden in ["issuer_chain", "\"sig\"", "signature"] {
+        assert!(!text.contains(forbidden), "leaked {forbidden} in {text}");
+    }
+    let items: Vec<HeldItem> = serde_json::from_value(raw).unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].id, 1);
+    assert_eq!(items[0].kind, HeldKind::Revocation);
+    assert_eq!(items[0].requested_by.as_ref(), Some(l.a.id()));
+    assert_eq!(items[0].target.as_ref(), Some(held_target.id()));
+    assert_eq!(items[0].reason.as_deref(), Some("device retired"));
+    assert_eq!(items[0].admission, None);
+    assert!(items[0].held_at.is_some());
+
+    assert_eq!(items[1].id, 2);
+    assert_eq!(items[1].kind, HeldKind::Rekey);
+    assert_eq!(items[1].requested_by.as_ref(), Some(l.a.id()));
+    assert_eq!(items[1].target, None);
+    assert_eq!(items[1].reason, None);
+    assert_eq!(items[1].admission, Some(RoadAdmission::Shared));
+    assert!(items[1].held_at.is_some());
+
+    assert_eq!(items[2].id, 3);
+    assert_eq!(items[2].kind, HeldKind::Rekey);
+    assert_eq!(items[2].admission, None);
+    assert_eq!(items[2].held_at, None);
+
+    // Release revocation #1: target becomes revoked and disappears from pending holds.
+    assert!(
+        desk(
+            &mut owner,
+            &x,
+            Action::HeldRelease,
+            json!({"held_id": 1, "release": true})
+        )
+        .await
+    );
+    assert!(l.device(held_target.id()).await.revoked);
+
+    // Drop rekey #2: admission stays credential and #2 disappears from pending holds.
+    assert!(
+        desk(
+            &mut owner,
+            &x,
+            Action::HeldRelease,
+            json!({"held_id": 2, "release": false})
+        )
+        .await
+    );
+    let left: Vec<HeldItem> =
+        serde_json::from_value(query(&mut owner, "/ui/v1/holds", 200).await).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, 3);
+
+    // Release rekey #3: generation advances and pending list becomes empty.
+    assert!(
+        desk(
+            &mut owner,
+            &x,
+            Action::HeldRelease,
+            json!({"held_id": 3, "release": true})
+        )
+        .await
+    );
+    assert_eq!(query(&mut owner, "/ui/v1/holds", 200).await, json!([]));
+    l.app
+        .tx(|ctx| {
+            assert_eq!(crate::road::admission(ctx.db)?, RoadAdmission::Credential);
+            assert_eq!(crate::road::generation(ctx.db)?, 4);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Dropping a held revocation leaves the target active and clears it from /holds.
+    let drop_target = l.a.child("rev-drop", Role::B);
+    let _ws = l.connect(&drop_target).await;
+    send(&mut admin, l.a.notice(&drop_target)).await;
+    until(
+        &mut owner,
+        |f| matches!(f, S::Notify { notification } if notification.kind == "held"),
+    )
+    .await;
+    let items: Vec<HeldItem> =
+        serde_json::from_value(query(&mut owner, "/ui/v1/holds", 200).await).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].target.as_ref(), Some(drop_target.id()));
+    assert!(
+        desk(
+            &mut owner,
+            &x,
+            Action::HeldRelease,
+            json!({"held_id": items[0].id, "release": false})
+        )
+        .await
+    );
+    assert!(!l.device(drop_target.id()).await.revoked);
+    assert_eq!(query(&mut owner, "/ui/v1/holds", 200).await, json!([]));
 }

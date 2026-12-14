@@ -2,7 +2,7 @@
  * App frame: sidebar on wide screens, bottom tab bar on phones (safe areas respected),
  * a quiet top status strip. Navigation items come from the viewer's features only.
  */
-import { Activity, Bell, FolderOpen, Inbox, LayoutGrid, Link2, type LucideIcon, Moon, Send, Settings, ShieldAlert, Sun } from "lucide-react";
+import { Activity, Bell, FolderOpen, Inbox, KeyRound, LayoutGrid, Link2, type LucideIcon, Moon, Send, Settings, ShieldAlert, Sun } from "lucide-react";
 import { type ReactNode, useId } from "react";
 import { Link, useLocation } from "wouter";
 import { useSummary, useViewer } from "../api/hooks";
@@ -181,6 +181,20 @@ export function StatusStrip() {
         <Tip content={s.fallback.reason ?? "公益中继和直连都不通时，由你的服务器临时中转"}>
           <Badge tone="warn" className="h-6 px-2.5">
             <ShieldAlert className="size-3" />兜底中继已启用
+          </Badge>
+        </Tip>
+      ) : null}
+      {s.road?.rekey ? (
+        <Tip
+          content={
+            s.road.rekey.state === "waiting_for_vps"
+              ? "新锁已经定好，等你的服务器先换上；在这之前其他设备照常用旧锁"
+              : "所有设备正在换到新的网络名和密码，在线设备会断开几秒；离线的设备回来时会自动领新配置"
+          }
+        >
+          <Badge tone="warn" className="h-6 px-2.5">
+            <KeyRound className="size-3" />
+            {s.road.rekey.state === "waiting_for_vps" ? "换锁：等服务器就位" : `正在换锁 ${s.road.rekey.moved.toLocaleString("zh-CN")}/${s.road.rekey.total.toLocaleString("zh-CN")}`}
           </Badge>
         </Tip>
       ) : null}

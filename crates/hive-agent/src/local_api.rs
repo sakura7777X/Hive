@@ -87,6 +87,8 @@ pub fn router(agent: Arc<Agent>) -> Router {
         .route("/activity", get(activity))
         .route("/inbox", get(inbox))
         .route("/inbox/{id}/decide", post(decide))
+        .route("/holds", get(desk_proxy))
+        .route("/holds/{id}", post(hold_release))
         .route("/events", get(events))
         .route("/devices/{id}/meta", post(meta))
         .route("/devices/{id}/ps", post(ps))
@@ -102,7 +104,8 @@ pub fn router(agent: Arc<Agent>) -> Router {
         .route("/local/enroll", post(local_enroll))
         .route("/local/settings", get(settings_get).put(settings_put))
         .route("/local/update/apply", post(update_apply))
-        .route("/local/road/{what}", post(road_switch));
+        .route("/local/road/{what}", post(road_switch))
+        .route("/road/rekey", post(road_rekey));
     let cli = Router::new()
         .route("/directory", get(directory))
         .route("/status/{id}", get(remote_status))
@@ -332,6 +335,8 @@ fn cached_view(viewer: Option<&(DeviceId, Role)>, p: &hive_proto::ws::PeerEntry)
         manager: p.manager.clone(),
         badge_valid_until: None,
         viewer_capabilities: capabilities,
+        road_join: None,
+        open_ports: Default::default(),
     }
 }
 
@@ -711,8 +716,16 @@ async fn settings_put(
     State(agent): State<AppState>,
     Json(s): Json<LocalSettings>,
 ) -> ApiResult<Json<LocalSettings>> {
-    agent.set_settings(s)?;
-    Ok(Json(agent.settings()))
+    // Finish applying persisted changes even if the local caller disconnects.
+    let saved = tokio::spawn(async move { agent.set_settings(s).await })
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings update failed".into(),
+            )
+        })??;
+    Ok(Json(saved))
 }
 
 async fn update_apply(State(agent): State<AppState>) -> ApiResult<StatusCode> {
@@ -736,7 +749,10 @@ async fn road_switch(
 ) -> ApiResult<StatusCode> {
     match what.as_str() {
         "stop" => agent.road.stop().await,
-        "start" => agent.road.start().await,
+        "start" => {
+            let me = agent.identity().map(|i| i.device_id.to_string());
+            agent.road.start(me.as_deref().unwrap_or_default()).await
+        }
         _ => return Err(bad_request("stop or start")),
     }
     Ok(StatusCode::NO_CONTENT)
@@ -818,6 +834,45 @@ async fn desk_letter(
     }
     let d = crate::outgoing::to_desk(&agent, b.action, &b.params).await?;
     Ok(Json(serde_json::to_value(d).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct HoldReleaseBody {
+    release: bool,
+}
+
+/// `held.release` from the desktop app or CLI: this device (role X) signs it to the desk.
+/// Returns the desk's result; a refusal becomes a 409 with the desk's message.
+async fn hold_release(
+    State(agent): State<AppState>,
+    Path(held_id): Path<u64>,
+    Json(b): Json<HoldReleaseBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let p = hive_proto::envelope::HeldReleaseParams {
+        held_id,
+        release: b.release,
+    };
+    let d = crate::outgoing::to_desk(&agent, Action::HeldRelease, &p).await?;
+    if !d.ok {
+        let msg = d.error.map_or_else(|| "refused".to_string(), |e| e.message);
+        return Err(ApiError(StatusCode::CONFLICT, msg));
+    }
+    Ok(Json(d.result))
+}
+
+/// `road.rekey` from the desktop app (D-24): this device signs it, the desk decides (A or X
+/// only). Returns the desk's result (`null`, or `{ "held_id": n }` when the owner's hourly
+/// limit held it); a refusal (e.g. agents too old for a shared secret) becomes a 409.
+async fn road_rekey(
+    State(agent): State<AppState>,
+    Json(p): Json<hive_proto::envelope::RoadRekeyParams>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let d = crate::outgoing::to_desk(&agent, Action::RoadRekey, &p).await?;
+    if !d.ok {
+        let msg = d.error.map_or_else(|| "refused".to_string(), |e| e.message);
+        return Err(ApiError(StatusCode::CONFLICT, msg));
+    }
+    Ok(Json(d.result))
 }
 
 #[derive(Deserialize)]
@@ -945,6 +1000,126 @@ pub async fn serve(agent: Arc<Agent>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn holds_routes_need_the_local_token_and_the_desk() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let get_holds = |authorized: bool| {
+            let mut req = Request::get("/ui/v1/holds");
+            if authorized {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                );
+            }
+            router(agent.clone()).oneshot(req.body(Body::empty()).unwrap())
+        };
+        assert_eq!(
+            get_holds(false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(!get_holds(true).await.unwrap().status().is_success());
+
+        let post_hold = |authorized: bool| {
+            let mut req =
+                Request::post("/ui/v1/holds/1").header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                );
+            }
+            router(agent.clone()).oneshot(req.body(Body::from(r#"{"release":true}"#)).unwrap())
+        };
+        assert_eq!(
+            post_hold(false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(!post_hold(true).await.unwrap().status().is_success());
+    }
+
+    #[tokio::test]
+    async fn road_rekey_needs_the_local_token_and_the_desk() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let post = |authorized: bool| {
+            let mut req =
+                Request::post("/ui/v1/road/rekey").header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                );
+            }
+            router(agent.clone())
+                .oneshot(req.body(Body::from(r#"{"admission":"shared"}"#)).unwrap())
+        };
+        assert_eq!(
+            post(false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Not enrolled, no desk: the letter cannot be signed or sent, and nothing pretends it was.
+        assert!(!post(true).await.unwrap().status().is_success());
+    }
+
+    #[tokio::test]
+    async fn road_ports_require_a_local_token_and_reject_reserved_or_excess_ports() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            local_port: 8500,
+            rpc_port: 9000,
+            ..Default::default()
+        })
+        .unwrap();
+        let put = |s: &LocalSettings, authorized: bool| {
+            let mut req = Request::put("/ui/v1/local/settings")
+                .header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                );
+            }
+            router(agent.clone()).oneshot(
+                req.body(Body::from(serde_json::to_vec(s).unwrap()))
+                    .unwrap(),
+            )
+        };
+        let mut s = agent.settings();
+        s.road_open.tcp = vec![agent.cfg.peer_port];
+        assert_eq!(
+            put(&s, false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for port in [0, 8500, 9000, 9001, 9002] {
+            s.road_open.udp = vec![port];
+            assert_eq!(
+                put(&s, true).await.unwrap().status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        s.road_open.udp = (1..=hive_proto::limits::ROAD_OPEN_PORTS_MAX as u16).collect();
+        assert_eq!(
+            put(&s, true).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(agent.settings().road_open.is_empty());
+        assert!(agent.audit.recent(1, None).is_empty());
+        s.road_open.udp.clear();
+        assert_eq!(put(&s, true).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(agent.settings(), s);
+    }
 
     #[test]
     fn cached_cards_have_the_dashboard_shape() {

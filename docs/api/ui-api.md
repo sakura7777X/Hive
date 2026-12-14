@@ -47,6 +47,7 @@ Errors: HTTP status + `{"code": ErrorCode, "message": "..."}` (`hive_proto::enve
 | GET | `/devices/{id}` | `DeviceDetail` |
 | GET | `/devices/{id}/metrics?range=24h\|30d` | `MetricsPoint[]` |
 | GET | `/inbox` | `InboxItem[]` (requests to me; for X viewers also copies of everyone's) |
+| GET | `/holds` | `HeldItem[]`: operations the desk held back for the owner (decision 1). X viewers only (others: 403); oldest first |
 | GET | `/activity?device=&kind=&before=&limit=` | `ActivityPage` |
 | GET | `/events` | Server-Sent Events, each `data:` is a `UiEvent` JSON |
 
@@ -85,6 +86,7 @@ device relays are sealed end-to-end).
 | PUT | `/devices/{id}/files/content?folder=&c=&path=` | bytes → `PutResult` |
 | DELETE | `/devices/{id}/files/content?folder=&c=&path=` | → 204 |
 | POST | `/inbox/{id}/decide` | `{"approve": bool, "scopes": [...], "ttl_secs": n, "note": ""}` → `DeskReply` |
+| POST | `/holds/{id}` | `{"release": bool}` → the desk's result; the agent signs `held.release` (this device must be X); 409 with the desk's message when refused |
 | GET | `/grants` | → `GrantList` (this device's grants) |
 | POST | `/grants` | `GrantsCreateParams` → `GrantView` |
 | DELETE | `/grants/{id}` (`all` = 全部收回) | → 204 |
@@ -98,9 +100,22 @@ device relays are sealed end-to-end).
 | --- | --- | --- |
 | GET | `/local` | `LocalStatus` |
 | POST | `/local/enroll` | `LocalEnrollBody` → `LocalStatus` |
-| GET/PUT | `/local/settings` | `LocalSettings` |
+| POST | `/road/rekey` | `{ "admission"?: "credential" \| "shared" }` → desk result (`null` or `{ "held_id": n }`); 409 with the desk's message when refused (D-24; this device must be A or X) |
+| GET/PUT | `/local/settings` | `LocalSettings` (`road_open`: extra road ports, D-24; only this device can set them; a change restarts its road for a few seconds) |
 | POST | `/local/update/apply` | → 202 |
 | POST | `/local/road/stop`, `/local/road/start` | → 204 (owner's own machine only) |
+
+`PUT /local/settings` replaces the full settings object. Read it first and preserve unrelated
+fields. `road_open` is `{"tcp":[3389,8080],"udp":[3389]}`; empty lists (or an omitted
+`road_open`) clear all extras. The local agent sorts and deduplicates each list before
+returning it. At most 16 TCP/UDP entries combined, 1–65535; the local API and EasyTier RPC
+ports (`rpc_port` through `rpc_port + 2`) are reserved (422). The peer port stays open.
+
+Only the local bearer-token API can change these lists. A change is audited as `road_ports`
+and restarts only this device's main network; a deliberately stopped road stays stopped.
+Private lines and the standby relay ignore the lists. Every heartbeat reports the setting in
+`road.open_ports`. Any main-network device can reach the allowed services, including services
+bound to `127.0.0.1` in no-TUN mode.
 
 `LocalStatus.update` only advertises a newer compatible release. Stable builds exclude
 prereleases; changes to SemVer build metadata alone are not upgrades. Apply is single-flight.

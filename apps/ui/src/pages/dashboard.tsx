@@ -67,7 +67,11 @@ export function DashboardPage() {
     <>
       <PageHeader
         title="看板"
-        subtitle={summary ? `${summary.total} 台设备 · ${summary.online} 台在线${summary.fallback.enabled ? " · 兜底中继工作中" : ""}` : "正在载入…"}
+        subtitle={
+          summary
+            ? `${summary.total} 台设备 · ${summary.online} 台在线${summary.fallback.enabled ? " · 兜底中继工作中" : ""}${summary.road?.rekey ? " · 正在换锁" : ""}`
+            : "正在载入…"
+        }
         actions={
           <Segmented
             value={view}

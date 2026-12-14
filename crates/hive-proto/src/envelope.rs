@@ -82,6 +82,9 @@ pub enum Action {
     WebUnban,
     #[serde(rename = "relay.fallback")]
     RelayFallback,
+    /// Rekey the road, optionally switching the admission (A or X, decision D-24).
+    #[serde(rename = "road.rekey")]
+    RoadRekey,
     /// The owner releases a high-risk operation the desk held back (rate limit, plan §5.6).
     #[serde(rename = "held.release")]
     HeldRelease,
@@ -115,6 +118,7 @@ impl Action {
             | Action::WebInvite
             | Action::WebUnban
             | Action::RelayFallback
+            | Action::RoadRekey
             | Action::HeldRelease => return None,
         })
     }
@@ -136,6 +140,7 @@ impl Action {
                 | Action::WebInvite
                 | Action::WebUnban
                 | Action::RelayFallback
+                | Action::RoadRekey
                 | Action::HeldRelease
         )
     }
@@ -275,6 +280,15 @@ pub enum FallbackMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayFallbackParams {
     pub mode: FallbackMode,
+}
+
+/// Parameters of `road.rekey` (to the front desk, from A or X; decision D-24): give the
+/// main network a new name and secret now. With `admission`, the new network uses that
+/// admission (switching between pass cards and a shared secret is one rekey).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoadRekeyParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::net::RoadAdmission>,
 }
 
 /// `invite.register` (A → desk): park an invite so the new device can enroll.

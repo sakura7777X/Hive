@@ -34,6 +34,8 @@ pub enum AuditKind {
     Unban,
     MetaSet,
     Denied,
+    /// A device changed the extra ports it opens on the road (local settings, D-24).
+    RoadPorts,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

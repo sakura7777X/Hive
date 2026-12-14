@@ -18,7 +18,7 @@ use crate::grant::{AccessRequest, GrantView};
 use crate::heartbeat::RoadStatus;
 use crate::ids::{DeviceId, Nonce, Role, UnixTime};
 use crate::keys::PublicKey;
-use crate::net::FallbackState;
+use crate::net::{FallbackState, OpenPorts, RoadOverview};
 use crate::signed::Signed;
 use crate::ws::Notification;
 
@@ -68,6 +68,9 @@ pub struct Summary {
     pub online: u32,
     pub total: u32,
     pub fallback: FallbackState,
+    /// Admission, generation and a rekey in progress (D-24).
+    #[serde(default)]
+    pub road: RoadOverview,
     pub pending_inbox: u32,
     pub alerts: Vec<Notification>,
     pub server_time: UnixTime,
@@ -203,13 +206,50 @@ pub struct SessionInfo {
     pub chain: Option<crate::badge::BadgeChain>,
 }
 
+// ---------------------------------------------------------------- held operations
+
+/// What kind of operation the desk held back for the owner (decision 1: high-risk
+/// operations beyond the hourly limits wait for the owner).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldKind {
+    /// A revocation from A beyond `limits::A_REVOCATIONS_PER_HOUR`.
+    Revocation,
+    /// A `road.rekey` letter beyond `limits::REKEY_PER_HOUR`.
+    Rekey,
+}
+
+/// One held operation, `GET /ui/v1/holds` (the owner, role X, only). Released or dropped
+/// with the X-signed `held.release` letter (`HeldReleaseParams`). Never carries secrets,
+/// network names or the signed documents themselves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldItem {
+    /// The `held_id` for `held.release`.
+    pub id: u64,
+    pub kind: HeldKind,
+    /// Who asked for it (the revocation's issuer / the letter's sender).
+    pub requested_by: Option<DeviceId>,
+    /// The device it is about (the device to revoke); `None` for a rekey.
+    pub target: Option<DeviceId>,
+    /// A revocation's reason, as its issuer wrote it.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// A rekey that also switches the admission.
+    #[serde(default)]
+    pub admission: Option<crate::net::RoadAdmission>,
+    /// When it was held; `None` for holds older than this field.
+    #[serde(default)]
+    pub held_at: Option<UnixTime>,
+}
+
 // ---------------------------------------------------------------- live events (SSE)
 
 /// `GET /ui/v1/events` (Server-Sent Events, `data:` lines carry these as JSON).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum UiEvent {
-    Device { device: DeviceView },
+    // Boxed: a device view is several times larger than the other events.
+    Device { device: Box<DeviceView> },
     DeviceRemoved { device_id: DeviceId },
     Summary { summary: Summary },
     Notification { notification: Notification },
@@ -256,4 +296,8 @@ pub struct LocalSettings {
     /// Quiet hours for installing updates, local time, e.g. (3, 5).
     pub update_window: Option<(u8, u8)>,
     pub notify_file_arrived: bool,
+    /// Extra ports opened on the road besides the agent port (D-24). Only this device can
+    /// change them; changing them restarts the road on this device for a few seconds.
+    #[serde(default)]
+    pub road_open: OpenPorts,
 }

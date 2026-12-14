@@ -1,8 +1,9 @@
 use crate::{
     enroll::{self, Ticket},
     fallback,
+    holds::{self, Outcome},
     http::Fault,
-    revocation, rollout,
+    rekey, rollout,
     roster::{self, Device},
     state::Ctx,
     web_auth,
@@ -15,7 +16,7 @@ use hive_proto::{
     audit::AuditKind,
     badge::HolderKind,
     envelope::{
-        Action, DeskReply, Envelope, ErrorCode, InviteRegisterParams, MetaSetParams,
+        Action, DeskReply, Envelope, ErrorBody, ErrorCode, InviteRegisterParams, MetaSetParams,
         RelayFallbackParams, WebInviteParams,
     },
     limits::AVATAR_MAX,
@@ -28,6 +29,7 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
     let id = &a.device_id;
     let p = e.params;
     let mut result = serde_json::Value::Null;
+    let mut outcome = Outcome::Applied;
     match (e.action, a.role) {
         (Action::ExecResult, _) if a.holder == HolderKind::Agent => {
             result = serde_json::to_value(crate::mailbox::lookup(
@@ -73,7 +75,7 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
             }
             d.save(ctx)?;
             ctx.event(hive_proto::ui::UiEvent::Device {
-                device: crate::lights::view(&d),
+                device: Box::new(crate::lights::view(&d, crate::road::generation(ctx.db)?)),
             });
             roster::changed(ctx)?;
             ctx.audit(
@@ -116,13 +118,27 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
         (Action::RelayFallback, Role::A | Role::X) => {
             fallback::tick(ctx, Some((id, from_value::<RelayFallbackParams>(p)?.mode)))?
         }
-        (Action::HeldRelease, Role::X) => revocation::release(ctx, id, from_value(p)?)?,
+        (Action::RoadRekey, Role::A | Role::X) => {
+            outcome = rekey::request(ctx, id, from_value(p)?, Some(&e.id))?;
+        }
+        (Action::HeldRelease, Role::X) => outcome = holds::release(ctx, id, from_value(p)?)?,
         _ => bail!(Fault(ErrorCode::Forbidden)),
+    }
+    let mut error = None;
+    match outcome {
+        Outcome::Applied => (),
+        Outcome::Held(id) => result = serde_json::json!({"held_id": id}),
+        Outcome::Incompatible(ids) => {
+            error = Some(ErrorBody {
+                code: ErrorCode::Conflict,
+                message: format!("Upgrade these devices before switching: {}", ids.join(", ")),
+            });
+        }
     }
     Ok(DeskReply {
         in_reply_to: e.id,
-        ok: true,
-        error: None,
+        ok: error.is_none(),
+        error,
         result,
     })
 }

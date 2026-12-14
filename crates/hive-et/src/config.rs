@@ -1,16 +1,20 @@
 //! NetworkAssignment + local options → EasyTier TOML (v2.6.4) and environment variables.
 //!
 //! Rules from the lab (`docs/findings/easytier-lab.md` §13–14):
-//! - Secrets never go into files: admin nodes use `network_secret = "${VAR}"` placeholders,
+//! - Secrets never go into files: secret holders use `network_secret = "${VAR}"` placeholders,
 //!   credential members get `ET_CREDENTIAL` in the environment (only one per process).
 //! - Every risky default is written explicitly: listeners, UPnP, SOCKS5 bound to 127.0.0.1.
-//! - No-TUN nodes forward road traffic to `127.0.0.1:<port>`, so they get an inbound
-//!   whitelist (only the agent's peer port) by default (decision D-19).
+//! - Inbound road traffic reaches only the agent's peer port, plus the extra ports the
+//!   device opened itself on the main network (decisions D-19, D-24; TUN nodes too, lab
+//!   `docs/findings/shared-secret-netns.md` X6).
+//! - Every network with an address accepts routes only for its own subnet (`routes`):
+//!   anyone holding a plain-mode secret could otherwise announce subnets and pull other
+//!   members' traffic to itself (lab X1).
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use hive_proto::net::{NetKind, NetworkAssignment, RelayData, RoadAuth};
+use hive_proto::net::{NetKind, NetworkAssignment, OpenPorts, RelayData, RoadAuth};
 use zeroize::Zeroizing;
 
 use crate::EtError;
@@ -53,6 +57,9 @@ pub struct NodeOptions {
     pub tcp_whitelist: Option<Vec<u16>>,
     /// Inbound UDP ports the road may reach. `None` = EasyTier default (all).
     pub udp_whitelist: Option<Vec<u16>>,
+    /// Extra ports the device opened on the main network (its local settings, D-24); added
+    /// to the whitelists of the main network only, never to private lines.
+    pub open: OpenPorts,
     /// Keep EasyTier from opening router ports via UPnP / NAT-PMP (default true).
     pub disable_upnp: bool,
     /// `None` = EasyTier default (true). Loopback lab setups need `Some(false)`.
@@ -74,10 +81,13 @@ impl NodeOptions {
             hostname: hostname.into(),
             no_tun,
             socks5_base: no_tun.then_some(peer_port),
-            // D-19: on no-TUN nodes every localhost service would be reachable; allow only the agent.
-            tcp_whitelist: no_tun.then(|| vec![peer_port]),
+            // D-19, D-24: the road reaches the agent and nothing else, with or without TUN
+            // (no-TUN nodes would expose every localhost service; TUN nodes every service
+            // listening on all addresses).
+            tcp_whitelist: Some(vec![peer_port]),
             // Port 9 (discard) effectively closes UDP while keeping the list non-empty.
-            udp_whitelist: no_tun.then(|| vec![9]),
+            udp_whitelist: Some(vec![9]),
+            open: OpenPorts::default(),
             disable_upnp: true,
             bind_device: None,
             credential_file: None,
@@ -96,6 +106,7 @@ impl NodeOptions {
             socks5_base: None,
             tcp_whitelist: None,
             udp_whitelist: None,
+            open: OpenPorts::default(),
             disable_upnp: true,
             bind_device: Some(false),
             credential_file: None,
@@ -141,7 +152,8 @@ impl std::fmt::Debug for RenderedNetwork {
         f.debug_struct("RenderedNetwork")
             .field("id", &self.id)
             .field("instance_name", &self.instance_name)
-            .field("network_name", &self.network_name)
+            // Unknown to revoked devices; keep it out of logs (D-24).
+            .field("network_name", &"<redacted>")
             .field("file_name", &self.file_name)
             .field(
                 "env_keys",
@@ -205,6 +217,38 @@ fn q_list<I: IntoIterator<Item = String>>(items: I) -> String {
     format!("[{}]", v.join(", "))
 }
 
+/// File name of the credential file of `instance` at `generation`, next to the configured
+/// `credential_file`: `credentials.json` / `credentials-<instance>.json` for generation 0
+/// (as before D-24), `credentials-g<n>.json` / `credentials-<instance>-g<n>.json` after.
+pub fn credential_file_name(instance: &str, generation: u64) -> String {
+    match (instance == "main", generation) {
+        (true, 0) => "credentials.json".into(),
+        (false, 0) => format!("credentials-{instance}.json"),
+        (true, g) => format!("credentials-g{g}.json"),
+        (false, g) => format!("credentials-{instance}-g{g}.json"),
+    }
+}
+
+/// `10.88.0.5/24` → `10.88.0.0/24`.
+fn subnet_of(ipv4: &str) -> Option<String> {
+    let (ip, len) = ipv4.split_once('/')?;
+    let ip: std::net::Ipv4Addr = ip.parse().ok()?;
+    let len: u32 = len.parse().ok().filter(|l| *l <= 32)?;
+    let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
+    Some(format!(
+        "{}/{len}",
+        std::net::Ipv4Addr::from(u32::from(ip) & mask)
+    ))
+}
+
+/// `base` plus `extra`, sorted, without duplicates.
+fn ports(base: &[u16], extra: &[u16]) -> Vec<u16> {
+    let mut v: Vec<u16> = base.iter().chain(extra).copied().collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 fn is_placeholder_safe(secret: &str) -> bool {
     !secret.is_empty() && secret.chars().all(|c| c.is_ascii_alphanumeric())
 }
@@ -249,6 +293,11 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
     let _ = writeln!(t, "hostname = {}", q(&o.hostname));
     if !relay {
         let _ = writeln!(t, "ipv4 = {}", q(&a.ipv4));
+        // Only our own subnet: routes other members announce are ignored (lab X1).
+        let net = subnet_of(&a.ipv4).ok_or_else(|| {
+            EtError::InvalidAssignment("ipv4 must be an address with a prefix".into())
+        })?;
+        let _ = writeln!(t, "routes = {}", q_list([net]));
     }
     let _ = writeln!(t, "dhcp = false");
     let _ = writeln!(t, "listeners = {}", q_list(a.listeners.iter().cloned()));
@@ -260,32 +309,36 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
             q(&format!("socks5://127.0.0.1:{p}"))
         );
     }
+    let main = a.kind == NetKind::Main;
+    let none = OpenPorts::default();
+    let open = if main { &o.open } else { &none };
     if let Some(w) = &o.tcp_whitelist {
         let _ = writeln!(
             t,
             "tcp_whitelist = {}",
-            q_list(w.iter().map(|p| p.to_string()))
+            q_list(ports(w, &open.tcp).iter().map(|p| p.to_string()))
         );
     }
     if let Some(w) = &o.udp_whitelist {
         let _ = writeln!(
             t,
             "udp_whitelist = {}",
-            q_list(w.iter().map(|p| p.to_string()))
+            q_list(ports(w, &open.udp).iter().map(|p| p.to_string()))
         );
     }
     if let Some(s) = &o.stun_servers {
         let _ = writeln!(t, "stun_servers = {}", q_list(s.iter().cloned()));
     }
-    let admin = matches!(a.auth, RoadAuth::Secret { .. });
+    // Only a secure-mode secret holder issues cards and keeps a credential file.
+    let admin = a.issues_credentials();
     if admin && let Some(cf) = &o.credential_file {
         // One file per network: each instance keeps its own issued credentials, and
         // several management instances in one process must not overwrite each other's.
-        let file = if instance == "main" {
-            cf.clone()
-        } else {
-            cf.with_file_name(format!("credentials-{instance}.json"))
-        };
+        // One file per rekey generation too: a pass card is not bound to the network
+        // name, so a new network must start with an empty file or the old cards still
+        // work there (lab: docs/findings/shared-secret-netns.md X4). Removing the old
+        // files is the agent's job ([`credential_file_name`]).
+        let file = cf.with_file_name(credential_file_name(&instance, a.generation));
         let _ = writeln!(t, "credential_file = {}", q(&file.to_string_lossy()));
     }
 
@@ -444,6 +497,7 @@ mod tests {
             relay_network_whitelist: None,
             revision: 3,
             phase: AssignmentPhase::Active,
+            generation: 0,
         }
     }
 
@@ -466,13 +520,111 @@ mod tests {
         assert!(r.toml.contains("private_mode = true"));
         assert!(!r.toml.contains("[secure_mode]"));
         assert!(
-            !r.toml.contains("tcp_whitelist"),
-            "TUN node: no whitelist by default"
+            r.toml
+                .contains("tcp_whitelist = [\"7443\"]\nudp_whitelist = [\"9\"]"),
+            "TUN nodes too: the road reaches only the agent (D-24)"
         );
         assert!(!format!("{r:?}").contains("Q1JFREVOVElBTA"));
         // must be valid TOML
         let parsed: toml::Table = r.toml.parse().expect("valid toml");
         assert_eq!(parsed["dhcp"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn plain_secret_holders_issue_nothing() {
+        // Shared admission or a private line: the secret, no secure mode.
+        let mut a = main_member();
+        a.auth = RoadAuth::Secret {
+            network_secret: "AbC123xyz".into(),
+        };
+        a.secure_mode = false;
+        assert!(!a.issues_credentials());
+        let mut o = keyed(NodeOptions::new("x1-0001", false, 7443));
+        o.credential_file = Some(PathBuf::from("/var/lib/hive/et/credentials.json"));
+        let r = render(&a, &o).unwrap();
+        assert!(!r.uses_credential);
+        assert!(
+            r.toml
+                .contains("network_secret = \"${HIVE_ET_SECRET_MAIN}\"")
+        );
+        assert!(!r.toml.contains("AbC123xyz"));
+        assert!(!r.toml.contains("[secure_mode]"));
+        assert!(!r.toml.contains("credential_file"));
+        assert!(!r.env.iter().any(|(k, _)| k.starts_with("HIVE_ET_KEY")));
+        // A pass card needs secure mode.
+        a.auth = RoadAuth::Credential {
+            credential: "Q1JFREVOVElBTA==".into(),
+        };
+        assert!(render(&a, &o).is_err());
+        // The same holder in secure mode does issue cards.
+        a.auth = RoadAuth::Secret {
+            network_secret: "AbC123xyz".into(),
+        };
+        a.secure_mode = true;
+        assert!(a.issues_credentials());
+        assert!(render(&a, &o).unwrap().toml.contains("credential_file"));
+    }
+
+    #[test]
+    fn each_generation_starts_with_its_own_credential_file() {
+        let mut a = main_member();
+        a.auth = RoadAuth::Secret {
+            network_secret: "AbC123xyz".into(),
+        };
+        let mut o = keyed(NodeOptions::new("s1-0001", true, 7443));
+        o.credential_file = Some(PathBuf::from("/var/lib/hive/et/credentials.json"));
+        let r = render(&a, &o).unwrap();
+        assert!(r.toml.contains("credentials.json\""));
+        a.generation = 4;
+        let r = render(&a, &o).unwrap();
+        assert!(r.toml.contains("credentials-g4.json\""));
+        assert_eq!(
+            credential_file_name("cline-c7", 2),
+            "credentials-cline-c7-g2.json"
+        );
+    }
+
+    #[test]
+    fn routes_only_for_our_own_subnet() {
+        let r = render(&main_member(), &NodeOptions::new("b2-7f3a", false, 7443)).unwrap();
+        assert!(r.toml.contains("routes = [\"10.88.0.0/24\"]"));
+        let parsed: toml::Table = r.toml.parse().expect("valid toml");
+        assert!(parsed["routes"].is_array(), "a top-level key");
+        let mut line = main_member();
+        line.id = "cline:c7-ab12".into();
+        line.kind = NetKind::CLine {
+            b: hive_proto::DeviceId::parse("b2-7f3a").unwrap(),
+            c: hive_proto::DeviceId::parse("c7-ab12").unwrap(),
+        };
+        line.ipv4 = "10.89.3.1/29".into();
+        let r = render(&line, &NodeOptions::new("b2-7f3a", false, 7443)).unwrap();
+        assert!(r.toml.contains("routes = [\"10.89.3.0/29\"]"));
+        assert_eq!(subnet_of("10.89.3.6/29").as_deref(), Some("10.89.3.0/29"));
+        assert_eq!(subnet_of("10.88.0.5"), None);
+    }
+
+    #[test]
+    fn extra_ports_open_on_the_main_network_only() {
+        let mut o = NodeOptions::new("x1-0001", false, 7443);
+        o.open = OpenPorts {
+            tcp: vec![3389, 7443],
+            udp: vec![3389],
+        };
+        let r = render(&main_member(), &o).unwrap();
+        assert!(r.toml.contains("tcp_whitelist = [\"3389\", \"7443\"]"));
+        assert!(r.toml.contains("udp_whitelist = [\"9\", \"3389\"]"));
+        let mut line = main_member();
+        line.id = "cline:c7-ab12".into();
+        line.kind = NetKind::CLine {
+            b: hive_proto::DeviceId::parse("x1-0001").unwrap(),
+            c: hive_proto::DeviceId::parse("c7-ab12").unwrap(),
+        };
+        line.ipv4 = "10.89.3.1/29".into();
+        let r = render(&line, &o).unwrap();
+        assert!(
+            r.toml
+                .contains("tcp_whitelist = [\"7443\"]\nudp_whitelist = [\"9\"]")
+        );
     }
 
     #[test]

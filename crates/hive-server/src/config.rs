@@ -1,7 +1,7 @@
 use crate::db::{Db, private_file};
 use anyhow::{Result, ensure};
 use hive_crypto::rand::random_base62;
-use hive_proto::{PublicKey, net::BootstrapPeer};
+use hive_proto::PublicKey;
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -42,6 +42,14 @@ pub struct Telegram {
 }
 
 #[derive(Deserialize, Serialize)]
+pub struct PublicPeer {
+    pub uri: String,
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub secure: bool,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub struct Road {
     pub cli_bin: PathBuf,
@@ -50,7 +58,7 @@ pub struct Road {
     pub main_subnet: Ipv4Net,
     pub member_listeners: Vec<String>,
     pub vps_listeners: Vec<String>,
-    pub peers: Vec<BootstrapPeer>,
+    pub peers: Vec<PublicPeer>,
     /// TCP port of the standby relay (decision D-07, revised). Members reach it at
     /// `tcp://<public_url host>:<relay_port>`; it only listens while the fallback is on.
     /// 0 = no standby relay.

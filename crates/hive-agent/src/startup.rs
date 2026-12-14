@@ -244,6 +244,7 @@ mod tests {
             mode: RoadMode::Tun,
             networks: vec![],
             et_version: None,
+            open_ports: Default::default(),
         };
         assert!(!ready(true, Role::B, &road, std::iter::empty()));
         road.mode = RoadMode::Stopped;

@@ -10,7 +10,7 @@ const FILTERS: { label: string; kinds: AuditKind[] | null }[] = [
   { label: "命令", kinds: ["exec", "shell"] },
   { label: "文件", kinds: ["file_put", "file_get", "file_delete"] },
   { label: "授权", kinds: ["grant_create", "grant_revoke", "request_submit", "request_decide"] },
-  { label: "安全", kinds: ["revoke", "restore", "ban", "unban", "login_failed", "denied", "rekey"] },
+  { label: "安全", kinds: ["revoke", "restore", "ban", "unban", "login_failed", "denied", "rekey", "road_ports"] },
 ];
 
 export function ActivityPage() {

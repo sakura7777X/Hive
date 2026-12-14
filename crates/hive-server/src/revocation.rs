@@ -1,17 +1,17 @@
 use crate::{
     db::{json, put},
-    now,
+    now, rekey, road,
     roster::{self, Device},
     state::Ctx,
 };
 use anyhow::{Result, ensure};
 use hive_crypto::{RevocationSet, verify, verify_by};
 use hive_proto::{
-    DeviceId, Role, Signed,
+    Role, Signed,
     audit::AuditKind,
     badge::Issuer,
-    envelope::HeldReleaseParams,
     limits::{A_REVOCATIONS_PER_HOUR, MAX_CLOCK_SKEW_SECS},
+    net::RekeyReason,
     revocation::{Restore, RevocationNotice},
     ws::{NotifyLevel, ServerFrame},
 };
@@ -52,8 +52,8 @@ pub fn publish(ctx: &mut Ctx, notice: RevocationNotice, released: bool) -> Resul
             )?;
             if !released && count >= A_REVOCATIONS_PER_HOUR {
                 ctx.db.execute(
-                    "INSERT INTO holds(nonce,notice) VALUES(?,?)",
-                    params![r.id.as_str(), json(&notice)?],
+                    "INSERT INTO holds(nonce,notice,at) VALUES(?,?,?)",
+                    params![r.id.as_str(), json(&notice)?, now()],
                 )?;
                 let title = format!("Revocation held #{}", ctx.db.last_insert_rowid());
                 ctx.notify("held", &title, Some(d.id()), NotifyLevel::Critical)?;
@@ -81,30 +81,6 @@ pub fn publish(ctx: &mut Ctx, notice: RevocationNotice, released: bool) -> Resul
     )?;
     apply(ctx, set)
 }
-pub fn release(ctx: &mut Ctx, x: &DeviceId, p: HeldReleaseParams) -> Result<()> {
-    let doc: String = ctx.db.query_row(
-        "SELECT notice FROM holds WHERE id=? AND notice IS NOT NULL",
-        [p.held_id],
-        |r| r.get(0),
-    )?;
-    // Retain the nonce as a tombstone, even for a dropped hold.
-    ctx.db
-        .execute("UPDATE holds SET notice=NULL WHERE id=?", [p.held_id])?;
-    ctx.audit(
-        AuditKind::Revoke,
-        Some(x),
-        None,
-        if p.release {
-            "Hold released"
-        } else {
-            "Hold dropped"
-        },
-    )?;
-    if p.release {
-        publish(ctx, serde_json::from_str(&doc)?, true)?;
-    }
-    Ok(())
-}
 pub fn restore(ctx: &mut Ctx, restore: Signed<Restore>) -> Result<()> {
     let root = &ctx.app.config.root_pubkey;
     let r = verify_by(&restore, root)?;
@@ -124,6 +100,8 @@ fn apply(ctx: &mut Ctx, set: RevocationSet) -> Result<()> {
         revocations: set.notices().to_vec(),
         restores: set.restores().to_vec(),
     });
+    let admission = road::admission(ctx.db)?;
+    let mut rotate = false;
     for mut d in Device::all(ctx.db)? {
         // A revoked parent invalidates all chains through it, not just its own socket.
         let mut revoked = false;
@@ -135,6 +113,7 @@ fn apply(ctx: &mut Ctx, set: RevocationSet) -> Result<()> {
         }
         d.revoked = revoked;
         if revoked {
+            rotate |= d.holds_secret(admission);
             let id = d.id().clone();
             if let Some(key) = d.credential.take() {
                 ctx.db.execute(
@@ -159,7 +138,12 @@ fn apply(ctx: &mut Ctx, set: RevocationSet) -> Result<()> {
         }
         d.save(ctx)?;
     }
-    roster::refresh_vps(ctx)?;
+    if rotate {
+        // Commit the whole cascade and its single replacement generation together.
+        rekey::prepare(ctx, admission, RekeyReason::Revocation, None)?;
+    } else {
+        roster::refresh_vps(ctx)?;
+    }
     roster::changed(ctx)?;
     ctx.after(move |s| *s.revocations.lock().unwrap() = set);
     Ok(())

@@ -132,6 +132,8 @@ pub fn net_status(
             })
             .collect(),
         relays,
+        // The agent knows which assignment this is; EasyTier does not.
+        generation: None,
     }
 }
 

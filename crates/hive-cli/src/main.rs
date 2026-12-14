@@ -12,7 +12,8 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Parser, Subcommand, ValueEnum};
 use hive_proto::envelope::{Action, FallbackMode};
-use hive_proto::limits::AVATAR_MAX;
+use hive_proto::limits::{AVATAR_MAX, ROAD_OPEN_PORTS_MAX};
+use hive_proto::net::OpenPorts;
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -113,6 +114,17 @@ enum Command {
     ReconnectAll,
     /// 切换兜底中继
     Fallback { mode: Mode },
+    /// 立即给全网换锁（新的网络名和密码）；加 --admission 同时切换入网方式
+    Rekey {
+        /// cards = 过路卡（默认方式），shared = 共享密码
+        #[arg(long, value_parser = ["cards", "shared"])]
+        admission: Option<String>,
+    },
+    /// 查看或处理被拦下的高危操作（仅本人可用）
+    Held {
+        #[command(subcommand)]
+        action: Option<HeldAction>,
+    },
     /// 管理专线
     #[command(subcommand)]
     C(Line),
@@ -143,10 +155,19 @@ enum Command {
         #[arg(value_parser = ["stop", "start"])]
         what: String,
     },
-    /// 查看设置或开关公共文件夹
+    /// 查看设置，开关公共文件夹或调整本机主网端口
     Settings {
         #[arg(long, value_parser = ["on", "off"])]
         public_shelf: Option<String>,
+        /// 替换额外开放的 TCP 端口，逗号分隔；改动会短暂重启本机道路
+        #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u16).range(1..))]
+        road_tcp: Option<Vec<u16>>,
+        /// 替换额外开放的 UDP 端口，逗号分隔
+        #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u16).range(1..))]
+        road_udp: Option<Vec<u16>>,
+        /// 关闭所有额外开放的道路端口
+        #[arg(long, conflicts_with_all = ["road_tcp", "road_udp"])]
+        road_clear: bool,
     },
 }
 
@@ -164,6 +185,14 @@ enum Web {
         #[arg(long)]
         fingerprint: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum HeldAction {
+    /// 放行指定编号的操作
+    Release { id: u64 },
+    /// 不放行指定编号的操作
+    Drop { id: u64 },
 }
 
 #[derive(Subcommand)]
@@ -289,6 +318,31 @@ impl Command {
                 )
                 .await
             }
+            Self::Rekey { admission } => {
+                let params = match admission.as_deref() {
+                    Some("cards") => json!({"admission":"credential"}),
+                    Some(_) => json!({"admission":"shared"}),
+                    None => json!({}),
+                };
+                api.post(
+                    "/cli/v1/desk",
+                    &json!({"action":Action::RoadRekey,"params":params}),
+                )
+                .await
+            }
+            Self::Held { action: None } => api.get("/ui/v1/holds").await,
+            Self::Held {
+                action: Some(HeldAction::Release { id }),
+            } => {
+                api.post_with_conflict(&format!("/ui/v1/holds/{id}"), &json!({"release":true}))
+                    .await
+            }
+            Self::Held {
+                action: Some(HeldAction::Drop { id }),
+            } => {
+                api.post_with_conflict(&format!("/ui/v1/holds/{id}"), &json!({"release":false}))
+                    .await
+            }
             Self::C(Line::Add { name }) => api.post("/cli/v1/c/add", &json!({"name":name})).await,
             Self::C(Line::List) => api.get("/cli/v1/c").await,
             Self::C(Line::Remove { c }) => api.post("/cli/v1/c/remove", &json!({"c":c})).await,
@@ -330,19 +384,44 @@ impl Command {
             Self::Road { what } => {
                 json_response(api.request(Method::POST, &format!("/ui/v1/local/road/{what}"))).await
             }
-            Self::Settings { public_shelf } => {
+            Self::Settings {
+                public_shelf,
+                road_tcp,
+                road_udp,
+                road_clear,
+            } => {
                 let path = "/ui/v1/local/settings";
                 let mut settings = api.get(path).await?;
-                if let Some(switch) = public_shelf {
-                    ensure!(
-                        settings["public_shelf_open"].is_boolean(),
-                        "无法确认原有设置"
-                    );
-                    settings["public_shelf_open"] = json!(switch == "on");
-                    settings =
-                        json_response(api.request(Method::PUT, path).json(&settings)).await?;
+                let edit_ports = *road_clear || road_tcp.is_some() || road_udp.is_some();
+                if public_shelf.is_none() && !edit_ports {
+                    return Ok(settings);
                 }
-                Ok(settings)
+                ensure!(
+                    settings["public_shelf_open"].is_boolean(),
+                    "无法确认原有设置"
+                );
+                if let Some(switch) = public_shelf {
+                    settings["public_shelf_open"] = json!(switch == "on");
+                }
+                if edit_ports {
+                    let mut ports: OpenPorts =
+                        serde_json::from_value(settings["road_open"].clone())
+                            .context("本机管家未返回道路端口设置，请检查版本")?;
+                    if *road_clear {
+                        ports = OpenPorts::default();
+                    }
+                    if let Some(tcp) = road_tcp {
+                        ports.tcp.clone_from(tcp);
+                    }
+                    if let Some(udp) = road_udp {
+                        ports.udp.clone_from(udp);
+                    }
+                    let ports = ports.normalized(&[]).map_err(|_| {
+                        anyhow::anyhow!("TCP 和 UDP 合计最多额外开放 {ROAD_OPEN_PORTS_MAX} 个端口")
+                    })?;
+                    settings["road_open"] = json!(ports);
+                }
+                json_response(api.request(Method::PUT, path).json(&settings)).await
             }
         }
     }
@@ -390,6 +469,10 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["hive", "exec", "b02"]).is_err());
         assert!(Cli::try_parse_from(["hive", "invite", "--role", "A", "--name", "new"]).is_err());
+        assert!(Cli::try_parse_from(["hive", "held"]).is_ok());
+        assert!(Cli::try_parse_from(["hive", "held", "release", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["hive", "held", "drop", "2"]).is_ok());
+        assert!(Cli::try_parse_from(["hive", "held", "release", "abc"]).is_err());
         assert_eq!(invite_hours("2d").unwrap(), 48);
         assert!(invite_hours("90m").is_err());
     }

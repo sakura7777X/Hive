@@ -3,7 +3,7 @@
  * cookie; every write is a letter signed in this browser with its non-extractable key, so
  * the desk only relays it (it cannot forge or change it).
  */
-import { type Backend, type Decision, type GrantInput, type MetaPatch, ApiError, readError } from "./backend";
+import { type Backend, type Decision, type GrantInput, type MetaPatch, type RekeyAnswer, ApiError, readError } from "./backend";
 import {
   type BrowserKey,
   browserFingerprint,
@@ -27,11 +27,13 @@ import type {
   FileListing,
   FolderRef,
   GrantList,
+  HeldItem,
   InboxItem,
   MetricsPoint,
   ProcessInfo,
   PutResult,
   RequestKind,
+  RoadAdmission,
   SessionInfo,
   Summary,
   UiEvent,
@@ -181,6 +183,10 @@ export class DeskBackend implements Backend {
   device = (id: string) => this.get<DeviceDetail>(`/devices/${encodeURIComponent(id)}`);
   metrics = (id: string, range: "24h" | "30d") => this.get<MetricsPoint[]>(`/devices/${encodeURIComponent(id)}/metrics?range=${range}`);
   inbox = () => this.get<InboxItem[]>("/inbox");
+  holds = () => this.get<HeldItem[]>("/holds");
+  releaseHold = async (id: number, release: boolean) => {
+    await this.call("server", "held.release", { held_id: id, release });
+  };
   activity = (q: { device?: string; kind?: string; before?: number; limit?: number }) => {
     const p = new URLSearchParams();
     for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") p.set(k, String(v));
@@ -190,6 +196,7 @@ export class DeskBackend implements Backend {
   setMeta = async (device: string, patch: MetaPatch) => {
     await this.call("server", "meta.set", { device, ...patch });
   };
+  rekey = (admission?: RoadAdmission) => this.call<RekeyAnswer>("server", "road.rekey", admission ? { admission } : {});
   ps = (device: string, limit = 60) => this.call<ProcessInfo[]>(device, "ps.list", { limit });
   listFiles = (device: string, folder: FolderRef, path = "") => this.call<FileListing>(device, "files.list", { folder: folderParam(folder), path });
 

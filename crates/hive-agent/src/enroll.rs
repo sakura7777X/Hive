@@ -301,6 +301,13 @@ async fn line_invite(agent: &Arc<Agent>, code: CInviteCode) -> anyhow::Result<En
         b.role() == Role::B,
         "the code did not come from a managing device"
     );
+    anyhow::ensure!(
+        matches!(&code.line.kind, hive_proto::net::NetKind::CLine { b: manager, c }
+            if manager == b.device_id() && c == &code.device_id && c != manager)
+            && !code.line.secure_mode
+            && matches!(code.line.auth, hive_proto::net::RoadAuth::Secret { .. }),
+        "invalid private line; ask the managing device for a new code"
+    );
 
     let mut id = Identity::create(&agent.paths, code.device_id.clone(), code.name.clone())?;
     id.root = Some(code.root.clone());

@@ -1,7 +1,7 @@
 use crate::{
     db::{all, get, put},
     fallback, now,
-    road::Card,
+    road::{self, Card},
     state::Ctx,
 };
 use anyhow::{Context, Result, ensure};
@@ -13,7 +13,10 @@ use hive_proto::{
     heartbeat::Heartbeat,
     ids::Platform,
     limits::{CREDENTIAL_TTL_SECS, PEER_API_PORT},
-    net::{AssignmentPhase, BootstrapPeer, NetKind, NetworkAssignment, RelayData, RoadAuth},
+    net::{
+        AssignmentPhase, BootstrapPeer, NetKind, NetworkAssignment, RelayData, RoadAdmission,
+        RoadAuth,
+    },
     ws::{CLineReport, PeerEntry, ServerFrame},
 };
 use rusqlite::{Connection, params};
@@ -124,20 +127,76 @@ impl Device {
     pub fn main(&self) -> bool {
         self.badge.holder == HolderKind::Agent && self.badge.role != Role::C
     }
+    pub fn valid_main(&self) -> bool {
+        // Registration verified the chain; revocation updates `revoked` for the
+        // entire chain. Issuer badges can expire before the device's own badge.
+        let t = now();
+        self.main()
+            && !self.revoked
+            && self.badge.valid_until >= t
+            && self
+                .chain
+                .0
+                .iter()
+                .skip(1)
+                .all(|link| link.decode_unverified().is_ok_and(|b| b.valid_until >= t))
+    }
+    pub fn holds_secret(&self, admission: RoadAdmission) -> bool {
+        self.main()
+            && (admission == RoadAdmission::Shared || matches!(self.badge.role, Role::A | Role::S))
+    }
     pub fn assignments(&self) -> Vec<NetworkAssignment> {
         self.assignment.iter().chain(&self.relay).cloned().collect()
     }
+    pub fn assigned(&self, generation: u64) -> bool {
+        self.assignment
+            .as_ref()
+            .is_some_and(|a| a.generation == generation)
+    }
+    /// The generation its main network **runs** (D-24): a saved config that EasyTier does
+    /// not run, or a stopped road, is no evidence of having moved (review G-02).
+    pub fn reported_generation(&self) -> Option<u64> {
+        let road = &self.hb.as_ref()?.road;
+        if road.mode == hive_proto::heartbeat::RoadMode::Stopped {
+            return None;
+        }
+        road.networks
+            .iter()
+            .find(|n| n.id == "main" && n.running)?
+            .generation
+    }
+    /// An agent too old to know generations: it reports a main network without one. A new
+    /// agent still waiting for its first assignment reports no main network (review G-06).
+    pub fn lacks_generations(&self) -> bool {
+        self.hb.as_ref().is_some_and(|h| {
+            h.road
+                .networks
+                .iter()
+                .any(|n| n.id == "main" && n.generation.is_none())
+        })
+    }
     pub fn assign(&mut self, ctx: &mut Ctx, card: Option<Card>) -> Result<()> {
-        ensure!(self.main() && !self.revoked);
+        ensure!(self.valid_main());
         let road = &ctx.app.config.road;
+        let admission = road::admission(ctx.db)?;
+        let secure_mode = admission == RoadAdmission::Credential;
+        let generation = road::generation(ctx.db)?;
         let vps = self.badge.role == Role::S;
+        if !vps && crate::rekey::waiting(ctx.db)? {
+            ensure!(card.is_none());
+            return Ok(());
+        }
         let (network_name, network_secret): (String, String) =
             get(ctx.db, "system", "main")?.context("missing network")?;
         let subnet = road.main_subnet;
         let ipv4 = if let Some(a) = &self.assignment {
             a.ipv4.clone()
         } else {
-            let taken: HashSet<_> = Self::all(ctx.db)?.iter().filter_map(Self::ip).collect();
+            let taken: HashSet<_> = Self::all(ctx.db)?
+                .iter()
+                .filter(|d| !vps || d.valid_main())
+                .filter_map(Self::ip)
+                .collect();
             let ip = subnet
                 .hosts()
                 .enumerate()
@@ -146,7 +205,10 @@ impl Device {
                 .1;
             format!("{ip}/{}", subnet.prefix_len())
         };
-        let auth = if matches!(self.badge.role, Role::A | Role::S) {
+        let auth = if self.holds_secret(admission) {
+            ensure!(card.is_none());
+            self.credential = None;
+            self.expires = 0;
             RoadAuth::Secret { network_secret }
         } else if let Some(card) = card {
             ensure!(
@@ -166,14 +228,19 @@ impl Device {
                 credential: card.secret,
             }
         } else {
-            ensure!(self.expires > now());
+            ensure!(self.credential.is_some() && self.expires > now());
             self.assignment
                 .as_ref()
+                .filter(|a| {
+                    a.network_name == network_name
+                        && a.generation == generation
+                        && matches!(a.auth, RoadAuth::Credential { .. })
+                })
                 .context("card required")?
                 .auth
                 .clone()
         };
-        let peers = bootstrap_peers(ctx, vps);
+        let peers = bootstrap_peers(ctx, vps, secure_mode);
         // The VPS's main node never carries data, for the main network or for private lines:
         // it introduces devices to each other. Carrying data is the standby relay's job.
         let mut a = NetworkAssignment {
@@ -195,15 +262,14 @@ impl Device {
                 RelayData::Normal
             },
             private_mode: !vps,
-            secure_mode: true,
+            secure_mode,
             relay_network_whitelist: vps.then(Vec::new),
             phase: AssignmentPhase::Active,
+            generation,
             revision: self.revision,
         };
         let mut relay = None;
         if vps && road.relay_port != 0 && fallback::load(ctx.db)?.state.enabled {
-            let (_, network_secret): (String, String) =
-                get(ctx.db, "system", "main")?.context("missing network")?;
             // The main network itself must be on the list: a node whose own network is
             // missing from its whitelist tells everyone to avoid it for data, and the black
             // hole stays (lab: docs/findings/easytier-netns-lab.md §7).
@@ -212,7 +278,7 @@ impl Device {
                 id: "relay".into(),
                 kind: NetKind::Relay,
                 network_name,
-                auth: RoadAuth::Secret { network_secret },
+                auth: a.auth.clone(),
                 ipv4: String::new(),
                 // Meet the main node first: that is where the list of trusted road
                 // credentials comes from.
@@ -227,9 +293,10 @@ impl Device {
                 listeners: vec![format!("tcp://0.0.0.0:{}", road.relay_port)],
                 relay_data: RelayData::Normal,
                 private_mode: false,
-                secure_mode: true,
+                secure_mode,
                 relay_network_whitelist: Some(carries),
                 phase: AssignmentPhase::Active,
+                generation,
                 revision: self.revision,
             });
         }
@@ -309,7 +376,7 @@ pub fn changed(ctx: &mut Ctx) -> Result<()> {
 /// standby relay. Both VPS nodes are reached through the desk's own domain (decision 3:
 /// everything goes by name, the VPS address changes). The VPS itself gets only the public
 /// nodes.
-fn bootstrap_peers(ctx: &Ctx, vps: bool) -> Vec<BootstrapPeer> {
+fn bootstrap_peers(ctx: &Ctx, vps: bool, secure_mode: bool) -> Vec<BootstrapPeer> {
     let road = &ctx.app.config.road;
     let host = ctx.app.config.public_url.host_str().unwrap_or_default();
     let ours = |p: &BootstrapPeer| {
@@ -321,8 +388,12 @@ fn bootstrap_peers(ctx: &Ctx, vps: bool) -> Vec<BootstrapPeer> {
     let mut peers: Vec<BootstrapPeer> = road
         .peers
         .iter()
+        .filter(|p| !secure_mode || p.secure)
+        .map(|p| BootstrapPeer {
+            uri: p.uri.clone(),
+            public_key: p.public_key.clone(),
+        })
         .filter(|p| !(vps && ours(p)))
-        .cloned()
         .collect();
     if !vps && !host.is_empty() {
         if !peers.iter().any(&ours)
@@ -364,7 +435,7 @@ fn whitelist(db: &Connection) -> Result<Vec<String>> {
 }
 pub fn refresh_vps(ctx: &mut Ctx) -> Result<()> {
     for mut d in Device::all(ctx.db)? {
-        if !d.revoked && d.badge.role == Role::S {
+        if d.badge.role == Role::S && d.valid_main() {
             d.assign(ctx, None)?;
             d.save(ctx)?;
         }

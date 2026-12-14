@@ -2,7 +2,7 @@
  * Demo back end with realistic fake data — for designing and testing the UI without a
  * front desk (`?demo` in development builds only; never shipped as a login bypass).
  */
-import type { Backend, Decision, GrantInput, LocalApi, MetaPatch } from "../api/backend";
+import type { Backend, Decision, GrantInput, LocalApi, MetaPatch, RekeyAnswer } from "../api/backend";
 import type {
   ActivityPage,
   AuditEvent,
@@ -13,6 +13,7 @@ import type {
   FolderRef,
   GrantList,
   GrantView,
+  HeldItem,
   InboxItem,
   LocalSettings,
   LocalStatus,
@@ -20,6 +21,8 @@ import type {
   ProcessInfo,
   PutResult,
   RequestKind,
+  RoadAdmission,
+  RoadOverview,
   Summary,
   UiEvent,
   Viewer,
@@ -103,6 +106,9 @@ function makeDevices(): DeviceView[] {
       manager: role === "C" ? "b-coder-04" : null,
       badge_valid_until: t + 86400 * 150,
       viewer_capabilities: caps("X", role),
+      // Pass-card admission: A, the VPS and a C on its line hold a secret, the rest a card.
+      road_join: { card_expires: role === "A" || role === "S" || role === "C" ? null : t + 86400 * (24 - 2 * i), current: !offline },
+      open_ports: id === "x-laptop-1a2b" ? { tcp: [3389], udp: [] } : { tcp: [], udp: [] },
     } satisfies DeviceView;
   }).map((d) => (d.device_id === "d-depot-01" ? { ...d, light: "yellow", light_reason: "磁盘超过 90%" } : d));
 }
@@ -148,6 +154,8 @@ function makeWorstDevices(): DeviceView[] {
       { name: "", note: "", avatar: "data:image/png;base64,AAAA" },
     ),
     at(5, {
+      // Every extra port a device may open (16), TCP and UDP.
+      open_ports: { tcp: [22, 80, 443, 3000, 3389, 5432, 5900, 6379, 8000, 8080, 8443, 9000], udp: [53, 3389, 51820, 65535] },
       metrics: {
         ...base[5].metrics!,
         cpu_pct: 100,
@@ -162,7 +170,18 @@ function makeWorstDevices(): DeviceView[] {
       online_since: t - 86400 * 1234,
     }),
     ...base.slice(6),
-  ];
+  ].map((d) => ({ ...d, road_join: d.road_join ? { card_expires: null, current: d.light !== "red" } : null }));
+}
+
+/** The road as the dashboard sees it: pass cards, a quiet network; the worst case is a switch
+ * back to pass cards that waits for the VPS while 1,284 devices are still on the old lock. */
+function makeRoad(data: DemoData): RoadOverview {
+  if (data !== "worst") return { admission: "credential", generation: data === "empty" ? 0 : 3, rekey: null };
+  return {
+    admission: "credential",
+    generation: 128,
+    rekey: { generation: 128, state: "waiting_for_vps", reason: "admission_change", admission: "credential", started_at: now() - 75, moved: 0, total: 1284 },
+  };
 }
 
 function makeData(data: DemoData): DeviceView[] {
@@ -211,12 +230,60 @@ const ACTIVITY: Omit<AuditEvent, "seq" | "prev_hash" | "hash">[] = [
   { at: now() - 86400, kind: "badge_issue", actor: "a1-chief-7f3a", target: "c-worker-07", summary: "client 外包机 7 joined", detail: {} },
 ];
 
+function makeHolds(data: DemoData): HeldItem[] {
+  const t = now();
+  if (data === "empty") return [];
+  if (data === "one") {
+    return [
+      { id: 1, kind: "revocation", requested_by: "a1-chief-7f3a", target: "c-worker-07", reason: "项目已结束，收回外包机权限", admission: null, held_at: t - 420 },
+    ];
+  }
+  if (data !== "worst") {
+    return [
+      { id: 1, kind: "revocation", requested_by: "a1-chief-7f3a", target: "c-worker-07", reason: "项目已结束，收回外包机权限", admission: null, held_at: t - 420 },
+      { id: 2, kind: "rekey", requested_by: "a1-chief-7f3a", target: null, reason: null, admission: "shared", held_at: t - 95 },
+    ];
+  }
+  return [
+    {
+      id: 101,
+      kind: "revocation",
+      requested_by: "x-laptop-1a2b",
+      target: "b-research-02",
+      reason:
+        "外包项目第二阶段（2026-Q4 海外数据采集与清洗）已提前终止，核查发现 https://staging-build-artifacts.northwind-industries-holdings.example.com/logs/2026-12-14/audit-9f8e7d6c5b4a3210 存在异常外联记录，需立即吊销工牌并复查历史传输文件。",
+      admission: null,
+      held_at: t - 180,
+    },
+    { id: 102, kind: "revocation", requested_by: "a1-chief-7f3a", target: LONG_ID, reason: "", admission: null, held_at: t - 480 },
+    { id: 103, kind: "rekey", requested_by: "a1-chief-7f3a", target: null, reason: null, admission: "shared", held_at: t - 600 },
+    { id: 104, kind: "rekey", requested_by: "x-laptop-1a2b", target: null, reason: null, admission: "credential", held_at: null },
+    { id: 105, kind: "revocation", requested_by: null, target: "c-unknown-retired-node-00987654321", reason: "长期离线且联系不上负责人", admission: null, held_at: t - 1900 },
+    { id: 106, kind: "rekey", requested_by: "a1-chief-7f3a", target: null, reason: null, admission: null, held_at: t - 2100 },
+    ...Array.from({ length: 6 }, (_, i): HeldItem => ({
+      id: 107 + i,
+      kind: i % 2 === 0 ? "revocation" : "rekey",
+      requested_by: "a1-chief-7f3a",
+      target: i % 2 === 0 ? `c-worker-batch-${i + 1}` : null,
+      reason: i % 2 === 0 ? `批量清理第 ${i + 1} 台临时机器` : null,
+      admission: i % 2 === 1 ? (i === 1 ? "shared" : "credential") : null,
+      held_at: t - (2400 + i * 120),
+    })),
+  ];
+}
+
 export class DemoBackend implements Backend {
   readonly kind = "agent" as const;
   private devs: DeviceView[];
 
+  private road: RoadOverview;
+  private heldItems: HeldItem[];
+
   constructor(private data: DemoData = "demo") {
     this.devs = makeData(data);
+    this.road = makeRoad(data);
+    this.heldItems = makeHolds(data);
+    if (data === "worst") this.settingsValue = { ...this.settingsValue, road_open: { tcp: [3389, 5900], udp: [3389] } };
   }
   private inboxItems: InboxItem[] = [
     {
@@ -248,7 +315,7 @@ export class DemoBackend implements Backend {
       device_id: "x-laptop-1a2b",
       server: "https://hive.example.com",
       desk_connected: true,
-      road: { mode: "tun", et_version: "2.6.4", networks: [] },
+      road: { mode: "tun", et_version: "2.6.4", networks: [], open_ports: this.settingsValue.road_open },
       manager_name: null,
       agent_version: "0.1.0",
       pending_since: null,
@@ -260,7 +327,7 @@ export class DemoBackend implements Backend {
     applyUpdate: async () => {},
     road: async () => {},
   };
-  private settingsValue: LocalSettings = { public_shelf_open: true, update_window: [3, 5], notify_file_arrived: true };
+  private settingsValue: LocalSettings = { public_shelf_open: true, update_window: [3, 5], notify_file_arrived: true, road_open: { tcp: [], udp: [] } };
 
   private delay<T>(v: T, ms = 160): Promise<T> {
     return new Promise((r) => setTimeout(() => r(structuredClone(v)), ms));
@@ -272,6 +339,7 @@ export class DemoBackend implements Backend {
       online: this.devs.filter((d) => d.light !== "red" && d.light !== "gray").length,
       total: this.devs.length,
       fallback: { enabled: false, mode: "auto", since: null, reason: null },
+      road: this.road,
       pending_inbox: this.inboxItems.filter((i) => i.state === "pending").length,
       alerts: [{ id: 1, at: now() - 3600, level: "warning", title: "夜猫子 离线", body: "超过 3 分钟没有心跳", device: "b-sleepy-05", kind: "device_red" }],
       server_time: now(),
@@ -284,7 +352,36 @@ export class DemoBackend implements Backend {
   };
   metrics = (id: string) => this.delay(history(id.length));
   inbox = () => this.delay(this.inboxItems);
+  holds = () => this.delay(this.heldItems);
+  releaseHold = async (id: number, _release: boolean) => {
+    this.heldItems = this.heldItems.filter((h) => h.id !== id);
+  };
   activity = () => this.delay<ActivityPage>({ events: ACTIVITY.map((a, i) => ({ ...a, seq: 100 - i, prev_hash: "", hash: `h${i}` })), next_before: null });
+
+  /** A rekey that the devices follow within a few seconds. */
+  rekey = async (admission?: RoadAdmission): Promise<RekeyAnswer> => {
+    const generation = this.road.generation + 1;
+    const next = admission ?? this.road.admission;
+    const total = this.devs.filter((d) => d.role !== "C").length;
+    this.road = {
+      admission: next,
+      generation,
+      rekey: { generation, state: "moving", reason: next !== this.road.admission ? "admission_change" : "manual", admission: next, started_at: now(), moved: 0, total },
+    };
+    const t = now();
+    this.devs = this.devs.map((d) => ({
+      ...d,
+      road_join: { card_expires: next === "shared" || d.role === "A" || d.role === "S" || d.role === "C" ? null : t + 86400 * 30, current: d.light !== "red" },
+    }));
+    const step = (moved: number) =>
+      setTimeout(() => {
+        if (this.road.generation !== generation) return;
+        this.road = { ...this.road, rekey: moved < total ? { ...this.road.rekey!, moved } : null };
+        if (moved < total) step(moved + 1);
+      }, 900);
+    step(1);
+    return null;
+  };
 
   setMeta = async (device: string, patch: MetaPatch) => {
     this.devs = this.devs.map((d) => (d.device_id === device ? { ...d, meta: { ...d.meta, ...patch } } : d));

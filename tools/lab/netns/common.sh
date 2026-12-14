@@ -14,11 +14,11 @@ DOMAIN=hive.test
 
 # name → underlay address
 declare -A IP=(
-  [vps]=10.99.0.10 [p1]=10.99.0.11 [p2]=10.99.0.12
+  [vps]=10.99.0.10 [p1]=10.99.0.11 [p2]=10.99.0.12 [p3]=10.99.0.13
   [a1]=10.99.0.21 [b1]=10.99.0.31 [b2]=10.99.0.32
   [x1]=10.99.0.41 [c1]=10.99.0.51 [m3]=10.99.0.61
 )
-NODES=(vps p1 p2 a1 b1 b2 x1 c1 m3)
+NODES=(vps p1 p2 p3 a1 b1 b2 x1 c1 m3)
 
 ns() { echo "hl-$1"; }
 inns() { local n=$1; shift; ip netns exec "$(ns "$n")" "$@"; }

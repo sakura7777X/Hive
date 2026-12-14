@@ -12,6 +12,7 @@ import type {
   FileListing,
   FolderRef,
   GrantList,
+  HeldItem,
   InboxItem,
   LocalSettings,
   LocalStatus,
@@ -19,6 +20,7 @@ import type {
   ProcessInfo,
   PutResult,
   RequestKind,
+  RoadAdmission,
   Summary,
   UiEvent,
   Viewer,
@@ -33,6 +35,8 @@ export class ApiError extends Error {
     super(message);
   }
 }
+
+export type RekeyAnswer = { held_id?: number } | null;
 
 export interface MetaPatch {
   name?: string;
@@ -73,6 +77,8 @@ export interface Backend {
   device(id: string): Promise<DeviceDetail>;
   metrics(id: string, range: "24h" | "30d"): Promise<MetricsPoint[]>;
   inbox(): Promise<InboxItem[]>;
+  holds(): Promise<HeldItem[]>;
+  releaseHold(id: number, release: boolean): Promise<void>;
   activity(q: { device?: string; kind?: string; before?: number; limit?: number }): Promise<ActivityPage>;
 
   setMeta(device: string, patch: MetaPatch): Promise<void>;
@@ -87,6 +93,9 @@ export interface Backend {
   grants(device: string): Promise<GrantList>;
   createGrant(device: string, g: GrantInput): Promise<void>;
   revokeGrant(device: string, id: string | "all"): Promise<void>;
+  /** Rekey the road now, optionally switching the admission (D-24; X or A). `held_id`: the
+   * hourly limit held it for the owner. */
+  rekey(admission?: RoadAdmission): Promise<RekeyAnswer>;
   /** Live events; returns an unsubscribe function. */
   subscribe(onEvent: (e: UiEvent) => void): () => void;
   local?: LocalApi;

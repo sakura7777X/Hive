@@ -45,7 +45,8 @@ pub enum EtError {
 }
 
 /// Remove anything that looks like a secret from text that came out of EasyTier
-/// (it prints `network_secret` in INFO logs and in `node info`/`node config`).
+/// (it prints `network_secret` in INFO logs and in `node info`/`node config`), and mask
+/// our network names (`hv-…`): revoked devices must not learn the current one (D-24).
 pub fn scrub(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
@@ -57,10 +58,35 @@ pub fn scrub(text: &str) -> String {
         {
             out.push_str("<line hidden: may contain a secret>");
         } else {
-            out.push_str(line);
+            out.push_str(&mask_network_names(line));
         }
         out.push('\n');
     }
+    out
+}
+
+/// `… network hv-7Qm2xK9pLa not found` → `… network hv-<…> not found`.
+fn mask_network_names(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(i) = rest.find("hv-") {
+        let starts_word = rest[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        out.push_str(&rest[..i + 3]);
+        rest = &rest[i + 3..];
+        if starts_word {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(rest.len());
+            if end > 0 {
+                out.push_str("<…>");
+                rest = &rest[end..];
+            }
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -74,5 +100,13 @@ mod tests {
         assert!(!s.contains("xyz"));
         assert!(s.contains("ok line"));
         assert!(s.contains("fine"));
+    }
+
+    #[test]
+    fn scrub_masks_network_names() {
+        let s = super::scrub("join hv-7Qm2xK9pLa failed (\"hv-Ab_c-9\"), shv-x stays\nhv-");
+        assert!(!s.contains("7Qm2xK9pLa") && !s.contains("Ab_c-9"));
+        assert!(s.contains("join hv-<…> failed (\"hv-<…>\"), shv-x stays"));
+        assert!(s.ends_with("hv-\n"));
     }
 }

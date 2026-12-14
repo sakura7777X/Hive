@@ -108,3 +108,21 @@ export function hueOf(id: string): number {
   for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) % 360;
   return h;
 }
+
+/** Extra ports a device opened on the road (D-24); by default only Hive's own port is open. */
+export function portsText(p?: { tcp: number[]; udp: number[] } | null): string {
+  const parts = [p?.tcp.length ? `TCP ${p.tcp.join("、")}` : "", p?.udp.length ? `UDP ${p.udp.join("、")}` : ""].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "只开放 Hive";
+}
+
+/** "3389, 5900 8080" → sorted unique ports, or an error in plain words. */
+export function parsePorts(text: string): { ports: number[] } | { error: string } {
+  const parts = text.split(/[\s,，、;；]+/).filter(Boolean);
+  const out = new Set<number>();
+  for (const p of parts) {
+    const n = Number(p);
+    if (!/^\d+$/.test(p) || n < 1 || n > 65535) return { error: `“${p.length > 12 ? `${p.slice(0, 12)}…` : p}”不是 1 到 65535 之间的端口号` };
+    out.add(n);
+  }
+  return { ports: [...out].sort((a, b) => a - b) };
+}

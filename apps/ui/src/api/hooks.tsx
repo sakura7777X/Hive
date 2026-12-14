@@ -59,6 +59,9 @@ function LiveEvents() {
           if (e.notification.level !== "info") {
             toast(e.notification.title, { description: e.notification.body });
           }
+          if (e.notification.kind === "held") {
+            void qc.invalidateQueries({ queryKey: ["holds"] });
+          }
           break;
         case "inbox":
           void qc.invalidateQueries({ queryKey: ["inbox"] });
@@ -80,7 +83,8 @@ export function useViewer() {
 
 export function useSummary() {
   const b = useBackend();
-  return useQuery({ queryKey: ["summary"], queryFn: () => b.summary(), refetchInterval: 15_000 });
+  // While the road is being rekeyed, follow the progress closely.
+  return useQuery({ queryKey: ["summary"], queryFn: () => b.summary(), refetchInterval: (q) => (q.state.data?.road?.rekey ? 3_000 : 15_000) });
 }
 
 export function useDevices() {
@@ -96,6 +100,11 @@ export function useDevice(id: string) {
 export function useInbox() {
   const b = useBackend();
   return useQuery({ queryKey: ["inbox"], queryFn: () => b.inbox(), refetchInterval: 30_000 });
+}
+
+export function useHolds(enabled: boolean) {
+  const b = useBackend();
+  return useQuery({ queryKey: ["holds"], queryFn: () => b.holds(), enabled, refetchInterval: enabled ? 30_000 : false });
 }
 
 export function useActivity(q: { device?: string; kind?: string }) {

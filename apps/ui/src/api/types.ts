@@ -89,6 +89,44 @@ export interface DeviceView {
   manager: DeviceId | null;
   badge_valid_until: UnixTime | null;
   viewer_capabilities: Capability[];
+  /** How it joins the road (D-24); absent before its first assignment. */
+  road_join?: RoadJoin | null;
+  /** Extra ports it opened on the road itself (its own local settings, D-24). */
+  open_ports?: OpenPorts;
+}
+
+/** D-24: how main-network devices join the road. */
+export type RoadAdmission = "credential" | "shared";
+
+export interface OpenPorts {
+  tcp: number[];
+  udp: number[];
+}
+
+export interface RoadJoin {
+  /** Joins with its own pass card valid until then; null = holds the network secret. */
+  card_expires: UnixTime | null;
+  /** Runs the current generation of its network. */
+  current: boolean;
+}
+
+export type RekeyReason = "manual" | "admission_change" | "revocation" | "scheduled" | "badge_expired";
+export type RekeyState = "waiting_for_vps" | "moving";
+
+export interface RekeyProgress {
+  generation: number;
+  state: RekeyState;
+  reason: RekeyReason;
+  admission: RoadAdmission;
+  started_at: UnixTime;
+  moved: number;
+  total: number;
+}
+
+export interface RoadOverview {
+  admission: RoadAdmission;
+  generation: number;
+  rekey?: RekeyProgress | null;
 }
 
 export interface MetricsPoint {
@@ -125,6 +163,8 @@ export interface Summary {
   online: number;
   total: number;
   fallback: FallbackState;
+  /** Admission, generation and a rekey in progress (D-24). Absent from older desks. */
+  road?: RoadOverview;
   pending_inbox: number;
   alerts: Notification[];
   server_time: UnixTime;
@@ -155,7 +195,8 @@ export type AuditKind =
   | "ban"
   | "unban"
   | "meta_set"
-  | "denied";
+  | "denied"
+  | "road_ports";
 
 export interface AuditEvent {
   seq: number;
@@ -206,6 +247,18 @@ export interface InboxItem {
   to_name: string;
   cc_owner: boolean;
   received_at: UnixTime;
+}
+
+export type HeldKind = "revocation" | "rekey";
+
+export interface HeldItem {
+  id: number;
+  kind: HeldKind;
+  requested_by: DeviceId | null;
+  target: DeviceId | null;
+  reason?: string | null;
+  admission?: RoadAdmission | null;
+  held_at?: UnixTime | null;
 }
 
 export type FileOwner = { kind: "local" } | { kind: "device"; id: DeviceId };
@@ -303,12 +356,15 @@ export interface NetStatus {
   ipv4: string | null;
   peers: { device: DeviceId | null; ipv4: string | null; path: PathKind; latency_ms: number | null }[];
   nodes: { uri: string; up: boolean; latency_ms: number | null }[];
+  relays?: string[];
+  generation?: number | null;
 }
 
 export interface RoadStatus {
   mode: RoadMode;
   et_version: string | null;
   networks: NetStatus[];
+  open_ports?: OpenPorts;
 }
 
 export interface LocalStatus {
@@ -327,6 +383,8 @@ export interface LocalSettings {
   public_shelf_open: boolean;
   update_window: [number, number] | null;
   notify_file_arrived: boolean;
+  /** Extra road ports (D-24). Only this device can set them; changing restarts its road briefly. */
+  road_open?: OpenPorts;
 }
 
 export interface SessionInfo {

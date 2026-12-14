@@ -96,8 +96,21 @@ fn canned(r: &Recorded) -> Response {
                 "kind":{"kind":"access","scopes":["exec","files.read"],"ttl_secs":7200}}},
             {"id":"abc2","state":"pending","request":{"kind":{"kind":"application","text":"test"}}}
         ]),
+        "/ui/v1/holds" => json!([
+            {"id":1,"kind":"revocation","requested_by":"a01","target":"c07","reason":"项目结束","admission":null,"held_at":1700000000},
+            {"id":2,"kind":"rekey","requested_by":"a01","target":null,"reason":null,"admission":"shared","held_at":null}
+        ]),
+        "/ui/v1/holds/9" => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"conflict","message":"Upgrade these devices before switching: b02"})),
+            )
+                .into_response();
+        }
+        _ if path.starts_with("/ui/v1/holds/") && r.method == Method::POST => Value::Null,
         "/ui/v1/local/settings" if r.method == Method::GET => json!({
-            "public_shelf_open":true, "notify_file_arrived":true, "update_window":[1,2]
+            "public_shelf_open":true, "notify_file_arrived":true, "update_window":[1,2],
+            "road_open":{"tcp":[8080],"udp":[5353]}
         }),
         "/ui/v1/local/settings" => r.json(),
         "/ui/v1/local/enroll" => {
@@ -110,6 +123,14 @@ fn canned(r: &Recorded) -> Response {
                 .into_response();
         }
         "/cli/v1/exec" => return exec_stream(&r.json()),
+        "/cli/v1/desk" if r.json()["action"] == "road.rekey" => {
+            match r.json()["params"]["admission"].as_str() {
+                Some("shared") => json!({"ok":false,"error":{"code":"conflict",
+                    "message":"Upgrade these devices before switching: b02"}}),
+                Some(_) => json!({"ok":true,"result":{"held_id":7}}),
+                None => json!({"ok":true,"result":null}),
+            }
+        }
         _ if path.ends_with("/content") && r.method == Method::GET => {
             return b"abc\0".into_response();
         }
@@ -296,7 +317,8 @@ async fn management_mapping_and_read_modify_write() {
     assert_eq!(
         api.take(Method::PUT, "/ui/v1/local/settings").json(),
         json!({
-            "public_shelf_open":false, "notify_file_arrived":true, "update_window":[1,2]
+            "public_shelf_open":false, "notify_file_arrived":true, "update_window":[1,2],
+            "road_open":{"tcp":[8080],"udp":[5353]}
         })
     );
     api.run(&["fallback", "on"], 0).await;
@@ -315,6 +337,37 @@ async fn management_mapping_and_read_modify_write() {
         api.take(Method::POST, "/cli/v1/invite").json(),
         json!({"role":"B","name":"test","ttl_hours":24})
     );
+}
+
+#[tokio::test]
+async fn road_settings_preserve_unspecified_protocol_and_clear_explicitly() {
+    let mut api = Fake::start().await;
+    let path = "/ui/v1/local/settings";
+    let display = api.run(&["settings"], 0).await;
+    api.take(Method::GET, path);
+    let display = String::from_utf8(display.stdout).unwrap();
+    assert!(display.contains("TCP [8080]") && display.contains("UDP [5353]"));
+    for (args, expected) in [
+        (
+            vec!["settings", "--road-tcp", "8080,3389,8080"],
+            json!({"tcp":[3389,8080],"udp":[5353]}),
+        ),
+        (
+            vec!["settings", "--road-tcp", "3389,8080", "--road-udp", "3389"],
+            json!({"tcp":[3389,8080],"udp":[3389]}),
+        ),
+        (vec!["settings", "--road-clear"], json!({"tcp":[],"udp":[]})),
+    ] {
+        api.run(&args, 0).await;
+        api.take(Method::GET, path);
+        let body = api.take(Method::PUT, path).json();
+        assert_eq!(body["road_open"], expected);
+        assert_eq!(body["update_window"], json!([1, 2]));
+    }
+    api.run(&["settings", "--road-clear", "--road-tcp", "80"], 2)
+        .await;
+    api.run(&["settings", "--road-udp", "0"], 2).await;
+    assert!(api.calls.is_empty());
 }
 
 #[tokio::test]
@@ -423,4 +476,71 @@ async fn mcp_stdio_exposes_only_the_allowlist_and_never_streams_exec_text() {
             .unwrap()
             .success()
     );
+}
+
+#[tokio::test]
+async fn rekey_says_accepted_held_or_why_refused() {
+    // Review G-08: a held or refused rekey is never reported as done.
+    let mut api = Fake::start().await;
+    let out = api.run(&["rekey"], 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/cli/v1/desk").json(),
+        json!({"action":"road.rekey","params":{}})
+    );
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("已提交换锁")
+    );
+    let out = api.run(&["rekey", "--admission", "cards"], 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/cli/v1/desk").json()["params"],
+        json!({"admission":"credential"})
+    );
+    let held = String::from_utf8(out.stdout).unwrap();
+    assert!(held.contains("拦下") && held.contains("#7"));
+    let out = api.run(&["rekey", "--admission", "shared"], 1).await;
+    assert!(String::from_utf8(out.stderr).unwrap().contains("b02"));
+}
+
+#[tokio::test]
+async fn held_list_release_drop_and_refusal() {
+    let mut api = Fake::start().await;
+    let out = api.run(&["held"], 0).await;
+    api.take(Method::GET, "/ui/v1/holds");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("#1")
+            && text.contains("吊销设备")
+            && text.contains("c07")
+            && text.contains("项目结束")
+    );
+    assert!(text.contains("#2") && text.contains("换锁并切换为共享密码"));
+
+    let out = api.run(&["--json", "held"], 0).await;
+    api.take(Method::GET, "/ui/v1/holds");
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+
+    let out = api.run(&["held", "release", "1"], 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/ui/v1/holds/1").json(),
+        json!({"release": true})
+    );
+    assert!(String::from_utf8(out.stdout).unwrap().contains("已放行 #1"));
+
+    let out = api.run(&["held", "drop", "2"], 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/ui/v1/holds/2").json(),
+        json!({"release": false})
+    );
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("已不放行 #2")
+    );
+
+    let out = api.run(&["held", "release", "9"], 1).await;
+    api.take(Method::POST, "/ui/v1/holds/9");
+    assert!(String::from_utf8(out.stderr).unwrap().contains("b02"));
 }

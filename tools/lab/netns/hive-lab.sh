@@ -65,12 +65,14 @@ desk_init() { # desk_init <root public key>
   mkdir -p "$H"; chmod 700 "$H"
   rm -rf "$H/desk"
   "$HIVE_BIN/hive-server" init --data-dir "$H/desk" --public-url "https://$DOMAIN" --root-pubkey "$1" >/dev/null
-  # public nodes for everyone
-  python3 -I - "$H/desk/hive-server.toml" "${IP[p1]}" "${IP[p2]}" <<'PY'
+  # public nodes: p1, p2 run secure mode (handed out with pass cards and shared admission),
+  # p3 is a plain node with default settings (handed out only with shared admission).
+  python3 -I - "$H/desk/hive-server.toml" "${IP[p1]}" "${IP[p2]}" "${IP[p3]}" <<'PY'
 import re, sys
-path, p1, p2 = sys.argv[1:4]
+path, p1, p2, p3 = sys.argv[1:5]
 t = open(path).read()
-peers = f'peers = [{{ uri = "tcp://{p1}:11010" }}, {{ uri = "tcp://{p2}:11010" }}]'
+peers = (f'peers = [{{ uri = "tcp://{p1}:11010", secure = true }}, {{ uri = "tcp://{p2}:11010", secure = true }}, '
+         f'{{ uri = "tcp://{p3}:11010", secure = false }}]')
 t, n = re.subn(r"(?m)^peers = \[\]$", peers, t)
 assert n == 1, "no 'peers = []' line in the generated config"
 open(path, "w").write(t)

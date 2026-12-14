@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{DeviceId, Platform, UnixTime};
-use crate::net::PathKind;
+use crate::net::{OpenPorts, PathKind};
 use crate::signed::SignedType;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -60,6 +60,10 @@ pub struct NetStatus {
     /// together without the standby relay before switching it off.
     #[serde(default)]
     pub relays: Vec<String>,
+    /// Rekey generation of the assignment this network runs (D-24); the desk counts who has
+    /// moved to a new main network from this.
+    #[serde(default)]
+    pub generation: Option<u64>,
 }
 
 /// How this device runs the road.
@@ -79,6 +83,9 @@ pub struct RoadStatus {
     pub mode: RoadMode,
     pub et_version: Option<String>,
     pub networks: Vec<NetStatus>,
+    /// Extra ports this device opened on the main network (local settings, D-24).
+    #[serde(default)]
+    pub open_ports: OpenPorts,
 }
 
 impl RoadStatus {

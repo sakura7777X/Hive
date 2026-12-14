@@ -52,7 +52,6 @@ use std::time::Duration;
 
 use hive_proto::DeviceId;
 use hive_proto::ids::Role;
-use hive_proto::net::NetworkAssignment;
 
 /// Seconds since the Unix epoch (local clock; never adjusted from the desk — D-11).
 pub fn now() -> i64 {
@@ -60,22 +59,6 @@ pub fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-/// Desk assignments plus a B's own private lines.
-pub fn merged_assignments(
-    agent: &agent::Agent,
-    desk: Vec<NetworkAssignment>,
-) -> Vec<NetworkAssignment> {
-    #[cfg(feature = "manage")]
-    {
-        lines::merged_assignments(agent, desk)
-    }
-    #[cfg(not(feature = "manage"))]
-    {
-        let _ = agent;
-        desk
-    }
 }
 
 /// Is `c` an active client on one of our private lines?
@@ -98,13 +81,15 @@ pub async fn run(agent: Arc<agent::Agent>) {
 
 pub async fn run_service(agent: Arc<agent::Agent>, trial: Option<startup::Trial>) {
     update::reconcile(&agent);
+    let mut tasks = tokio::task::JoinSet::new();
     if let Some(id) = agent.identity() {
         if id.manager_link.is_some() {
             enroll::pin_manager(&agent);
+            agent.road.resume(id.device_id.as_str()).await;
+        } else {
+            tasks.spawn(boot_fallback(agent.clone(), id.device_id));
         }
-        agent.road.resume(id.device_id.as_str()).await; // plan §8.2: road first, desk later
     }
-    let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(local_api_task(agent.clone()));
     tasks.spawn(startup::self_check(agent.clone(), trial));
     tasks.spawn(update::automatic(agent.clone()));
@@ -113,6 +98,15 @@ pub async fn run_service(agent: Arc<agent::Agent>, trial: Option<startup::Trial>
     tasks.spawn(role_workers(agent.clone()));
     tasks.spawn(maintenance(agent.clone()));
     while tasks.join_next().await.is_some() {}
+}
+
+/// Race the normal desk worker, not a second connection. Nothing else waits for the desk.
+async fn boot_fallback(agent: Arc<agent::Agent>, device: DeviceId) {
+    tokio::time::sleep(Duration::from_secs(
+        hive_proto::limits::BOOT_DESK_FIRST_SECS,
+    ))
+    .await;
+    agent.road.resume(device.as_str()).await;
 }
 
 async fn role_workers(agent: Arc<agent::Agent>) {

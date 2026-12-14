@@ -67,8 +67,9 @@ pub fn store(ctx: &mut Ctx, mut d: Device, h: Heartbeat) -> Result<()> {
     d.hostname = Some(h.hostname.clone());
     d.hb = Some(h);
     d.save(ctx)?;
+    crate::rekey::heartbeat(ctx, &d)?;
     ctx.event(UiEvent::Device {
-        device: lights::view(&d),
+        device: Box::new(lights::view(&d, crate::road::generation(ctx.db)?)),
     });
     Ok(())
 }
@@ -78,7 +79,7 @@ pub fn alerts(ctx: &mut Ctx) -> Result<()> {
             d.red_alert = true;
             d.save(ctx)?;
             ctx.event(UiEvent::Device {
-                device: lights::view(&d),
+                device: Box::new(lights::view(&d, crate::road::generation(ctx.db)?)),
             });
             ctx.notify(
                 "device_red",

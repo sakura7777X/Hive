@@ -248,6 +248,9 @@ pub fn holds_without_relay(nodes: &[Node]) -> bool {
 }
 
 pub(crate) fn observe(ctx: &Ctx, t: i64) -> Result<Observation> {
+    if crate::rekey::settling(ctx.db, t)? {
+        return Ok(Observation::default());
+    }
     let devices = Device::all(ctx.db)?;
     let live = ctx.app.live.lock().unwrap();
     let online: Vec<&Device> = devices
