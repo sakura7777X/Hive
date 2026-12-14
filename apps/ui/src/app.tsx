@@ -4,7 +4,7 @@
  * - `<HiveApp backend={new DeskBackend(...)} />` behind the web entry.
  */
 import { Loader2, RefreshCw, ServerOff } from "lucide-react";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Toaster } from "sonner";
 import { Route, Router, Switch } from "wouter";
 import { useHashLocation } from "wouter/use-hash-location";
@@ -14,15 +14,17 @@ import { BackendProvider, useViewer } from "./api/hooks";
 import { AppShell } from "./components/shell";
 import { TooltipProvider } from "./components/ui/primitives";
 import { ThemeProvider, useTheme } from "./lib/theme";
-import { ActivityPage } from "./pages/activity";
 import { CompactFilesPage, ConnectionPage, RequestsPage } from "./pages/compact";
 import { DashboardPage } from "./pages/dashboard";
-import { DevicePage } from "./pages/device";
 import { EnrollPage } from "./pages/enroll";
-import { FilesPage } from "./pages/files";
-import { InboxPage } from "./pages/inbox";
 import { LoginPage } from "./pages/login";
-import { SettingsPage } from "./pages/settings";
+
+// Pages past the first screen load when opened (smaller first download on a phone).
+const ActivityPage = lazy(() => import("./pages/activity").then((m) => ({ default: m.ActivityPage })));
+const DevicePage = lazy(() => import("./pages/device").then((m) => ({ default: m.DevicePage })));
+const FilesPage = lazy(() => import("./pages/files").then((m) => ({ default: m.FilesPage })));
+const InboxPage = lazy(() => import("./pages/inbox").then((m) => ({ default: m.InboxPage })));
+const SettingsPage = lazy(() => import("./pages/settings").then((m) => ({ default: m.SettingsPage })));
 
 function Routes({ onLogout }: { onLogout?: () => void }) {
   const { data: me, isLoading } = useViewer();
@@ -36,6 +38,13 @@ function Routes({ onLogout }: { onLogout?: () => void }) {
   const compact = me.features.includes("connection");
   return (
     <AppShell>
+      <Suspense
+        fallback={
+          <div className="grid min-h-[40vh] place-items-center">
+            <Loader2 className="size-5 animate-spin-fast text-fg-3" />
+          </div>
+        }
+      >
       <Switch>
         {compact ? <Route path="/" component={ConnectionPage} /> : <Route path="/" component={DashboardPage} />}
         <Route path="/connection" component={ConnectionPage} />
@@ -47,6 +56,7 @@ function Routes({ onLogout }: { onLogout?: () => void }) {
         <Route path="/settings">{() => <SettingsPage onLogout={onLogout} />}</Route>
         <Route>{compact ? <ConnectionPage /> : <DashboardPage />}</Route>
       </Switch>
+      </Suspense>
     </AppShell>
   );
 }

@@ -1,15 +1,17 @@
 import { Globe2, LayoutGrid, Search, ServerOff } from "lucide-react";
-import { useMemo, useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { useLocation } from "wouter";
 import { useDevices, useSummary } from "../api/hooks";
 import type { DeviceView } from "../api/types";
 import { DeviceCard } from "../components/device-card";
 import { PageHeader } from "../components/shell";
 import { Empty, Input, Segmented, Skeleton } from "../components/ui/primitives";
-import { WorldMap } from "../components/world-map";
 import { pct } from "../lib/utils";
 
 const ORDER: Record<string, number> = { red: 0, yellow: 1, green: 2, gray: 3 };
+
+// The map brings the world outline and the projection code: load it only when asked for.
+const WorldMap = lazy(() => import("../components/world-map").then((m) => ({ default: m.WorldMap })));
 
 function Stat({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
@@ -82,7 +84,9 @@ export function DashboardPage() {
       </div>
 
       {view === "map" ? (
-        <WorldMap devices={visible} onOpen={(id) => navigate(`/devices/${encodeURIComponent(id)}`)} />
+        <Suspense fallback={<Skeleton className="aspect-[960/500] w-full rounded-[14px]" />}>
+          <WorldMap devices={visible} onOpen={(id) => navigate(`/devices/${encodeURIComponent(id)}`)} />
+        </Suspense>
       ) : (
         <>
           {(devices?.length ?? 0) > 6 ? (
