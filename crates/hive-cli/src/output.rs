@@ -147,6 +147,13 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
             }
         }
         DisconnectAll | ReconnectAll => println!("已发出通知"),
+        // Accepted is not done: the rekey runs in the background (review G-08).
+        Rekey { .. } => match v["result"]["held_id"].as_u64() {
+            Some(id) => println!(
+                "这次换锁被拦下了：一小时内最多换锁 3 次。编号 #{id}，要等你放行，网络没有变化。"
+            ),
+            None => println!("已提交换锁：设备会陆续换到新锁，在线设备断开几秒；看板会显示进度。"),
+        },
         _ => println!("已完成"),
     }
     Ok(())

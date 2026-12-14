@@ -163,7 +163,13 @@ pub async fn json_response(req: RequestBuilder) -> Result<Value> {
         return Ok(json!({"ok":true}));
     }
     let value: Value = response.json().await.context("管家没有返回有效的 JSON")?;
-    ensure!(value["ok"] != false, "前台拒绝了请求，请检查权限和参数");
+    if value["ok"] == false {
+        // The desk says why (e.g. which agents must be upgraded before a switch).
+        match value["error"]["message"].as_str() {
+            Some(why) => bail!("前台拒绝了请求：{why}"),
+            None => bail!("前台拒绝了请求，请检查权限和参数"),
+        }
+    }
     Ok(value)
 }
 

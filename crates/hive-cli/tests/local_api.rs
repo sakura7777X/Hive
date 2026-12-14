@@ -111,6 +111,14 @@ fn canned(r: &Recorded) -> Response {
                 .into_response();
         }
         "/cli/v1/exec" => return exec_stream(&r.json()),
+        "/cli/v1/desk" if r.json()["action"] == "road.rekey" => {
+            match r.json()["params"]["admission"].as_str() {
+                Some("shared") => json!({"ok":false,"error":{"code":"conflict",
+                    "message":"Upgrade these devices before switching: b02"}}),
+                Some(_) => json!({"ok":true,"result":{"held_id":7}}),
+                None => json!({"ok":true,"result":null}),
+            }
+        }
         _ if path.ends_with("/content") && r.method == Method::GET => {
             return b"abc\0".into_response();
         }
@@ -456,4 +464,29 @@ async fn mcp_stdio_exposes_only_the_allowlist_and_never_streams_exec_text() {
             .unwrap()
             .success()
     );
+}
+
+#[tokio::test]
+async fn rekey_says_accepted_held_or_why_refused() {
+    // Review G-08: a held or refused rekey is never reported as done.
+    let mut api = Fake::start().await;
+    let out = api.run(&["rekey"], 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/cli/v1/desk").json(),
+        json!({"action":"road.rekey","params":{}})
+    );
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("已提交换锁")
+    );
+    let out = api.run(&["rekey", "--admission", "cards"], 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/cli/v1/desk").json()["params"],
+        json!({"admission":"credential"})
+    );
+    let held = String::from_utf8(out.stdout).unwrap();
+    assert!(held.contains("拦下") && held.contains("#7"));
+    let out = api.run(&["rekey", "--admission", "shared"], 1).await;
+    assert!(String::from_utf8(out.stderr).unwrap().contains("b02"));
 }
