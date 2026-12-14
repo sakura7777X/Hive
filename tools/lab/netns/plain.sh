@@ -3,12 +3,12 @@
 set -euo pipefail
 
 # x25519 key pair for TOML secure mode (EasyTier needs both keys in TOML, lab §2.1).
-# Sets the private key in the env var named $1 and prints the public key.
+# Sets the private key in the env var named $1 and the public key in GEN_PUB (no subshell!).
 gen_key() {
   local k; k=$(mktemp)
   openssl genpkey -algorithm X25519 -out "$k" 2>/dev/null
   export "$1=$(openssl pkey -in "$k" -outform DER | tail -c 32 | base64)"
-  openssl pkey -in "$k" -pubout -outform DER | tail -c 32 | base64
+  GEN_PUB=$(openssl pkey -in "$k" -pubout -outform DER | tail -c 32 | base64)
   rm -f "$k"
 }
 
