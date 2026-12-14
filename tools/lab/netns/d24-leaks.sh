@@ -40,6 +40,11 @@ dump = os.path.join(W, "db-audit-notifications.txt")
 with open(dump, "w") as out:
     for (e,) in db.execute("select event from audit"): out.write(e + "\n")
     for (d,) in db.execute("select doc from notifications"): out.write(d + "\n")
+# heartbeats as the desk stored them (the device records also hold the assignment, which
+# carries the secret by design; only the heartbeat part is checked here)
+with open(os.path.join(W, "db-heartbeats.txt"), "w") as out:
+    for (d,) in db.execute("select doc from records where bucket='device'"):
+        out.write(json.dumps(json.loads(d).get("hb")) + "\n")
 pat = re.compile(r"hv-[A-Za-z0-9]{10}")
 total = 0
 for f in sorted(glob.glob(os.path.join(W, "*"))):

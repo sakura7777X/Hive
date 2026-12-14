@@ -49,9 +49,12 @@ PAIRS=()
 pingers_start() {
   local tag=$1 p; shift
   BIP=$(ip_of B); XIP=$(ip_of X); AIP=$(ip_of A); LB=$(line_b)
-  PAIRS=("a1 $XIP ax" "a1 $BIP ab" "x1 $BIP xb" "c1 $LB cb")
+  SIP=$(ip_of S)
+  if [[ -n ${PAIRSET:-} ]]; then PAIRS=("a1 $BIP ab" "a1 $SIP as" "c1 $LB cb")   # after x1 was revoked
+  else PAIRS=("a1 $XIP ax" "a1 $BIP ab" "x1 $BIP xb" "c1 $LB cb"); fi
   for p in "${PAIRS[@]}"; do
     set -- $p
+    [[ $# -eq 3 ]] || continue      # a pair whose address is unknown (device offline)
     setsid ip netns exec "$(ns "$1")" ping -D -n -i 0.2 -W 1 "$2" >"$RUN/$tag-$3.log" 2>&1 </dev/null &
     echo $! >"$RUN/$tag-$3.pid"
   done
@@ -59,10 +62,11 @@ pingers_start() {
 }
 pingers_stop() { local f; for f in "$RUN/$PTAG"-*.pid; do [[ -f $f ]] && { kill "$(cat "$f")" 2>/dev/null; rm -f "$f"; }; done; }
 gaps() { # longest gap per pair between two epoch seconds
-  local p out=""
-  for p in ax ab xb cb; do
+  local p out="" f
+  for f in "$RUN/$PTAG"-*.log; do
+    p=${f##*-}; p=${p%.log}
     out+="$p=$(grep -ao '^\[[0-9.]*\]' "$RUN/$PTAG-$p.log" | tr -d '[]' | awk -v a="$1" -v b="$2" '$1>=a && $1<=b { if(q) {d=$1-q; if(d>m)m=d}; q=$1} END{printf "%.1f", m}')s "
   done
-  echo "$out(a1↔x1, a1↔b1, x1↔b1, c1↔b1 line)"
+  echo "$out(ax=a1↔x1 ab=a1↔b1 xb=x1↔b1 as=a1↔S cb=c1↔b1 line)"
 }
 now_s() { date +%s; }
