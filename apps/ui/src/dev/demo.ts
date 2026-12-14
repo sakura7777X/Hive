@@ -6,6 +6,7 @@ import type { Backend, Decision, GrantInput, LocalApi, MetaPatch, RekeyAnswer } 
 import type {
   ActivityPage,
   AuditEvent,
+  AuditKind,
   Capability,
   DeviceDetail,
   DeviceView,
@@ -170,6 +171,30 @@ function makeWorstDevices(): DeviceView[] {
       online_since: t - 86400 * 1234,
     }),
     ...base.slice(6),
+    // Extra devices in worst mode to stress-test long device dropdowns, non-Latin scripts, RTL and many entries.
+    at(2, { device_id: "b-vn-han-01", ipv4: "10.88.0.10" }, { name: "Đặng Thị Ngọc Hân — 河内编译节点", note: "越南语叠加变音符测试节点" }),
+    at(2, { device_id: "b-ar-noor-02", ipv4: "10.88.0.11" }, { name: "نور الهدى عبد الرحمن", note: "RTL 名称测试节点" }),
+    at(4, { device_id: "b-priya-mac-03", ipv4: "10.88.0.12" }, { name: "👩🏽‍💻 Priya 的主力构建机（法兰克福备用）", note: "ZWJ emoji 与中英混排" }),
+    at(5, { device_id: "c-idle-unused-01", ipv4: "10.88.0.13", light: "gray", status: "disconnected" }, { name: "已暂停的闲置归档机（无活动记录）", note: "" }),
+    ...Array.from({ length: 14 }, (_, i) =>
+      at(
+        (i % 4) + 1,
+        {
+          device_id: `b-fleet-region-${String(i + 1).padStart(2, "0")}`,
+          hostname: `fleet-node-${String(i + 1).padStart(2, "0")}.internal`,
+          ipv4: `10.88.1.${i + 1}`,
+        },
+        {
+          name:
+            i % 3 === 0
+              ? `海外数据镜像集群・亚太区第 ${i + 1} 号计算节点 (ap-southeast-${(i % 3) + 1})`
+              : i % 3 === 1
+                ? `Aleksandra Wiśniewska-Kowalczyk's Workstation #${i + 1}`
+                : `定时巡检节点 ${i + 1}`,
+          note: "批量扩展设备",
+        },
+      ),
+    ),
   ].map((d) => ({ ...d, road_join: d.road_join ? { card_expires: null, current: d.light !== "red" } : null }));
 }
 
@@ -230,6 +255,193 @@ const ACTIVITY: Omit<AuditEvent, "seq" | "prev_hash" | "hash">[] = [
   { at: now() - 86400, kind: "badge_issue", actor: "a1-chief-7f3a", target: "c-worker-07", summary: "client 外包机 7 joined", detail: {} },
 ];
 
+const RETIRED_LONG_ID = "c-retired-archive-worker-ap-east-099-z8x"; // 40-char id absent from the device list
+
+/**
+ * Realistic worst-case activity log (1,084 entries, newest first):
+ * - Spreads distinct failures across the first 10 rows: long mixed CJK/English names, emoji,
+ *   unknown/retired 40-char device ids, null actor ("系统"), target === actor, one-letter name,
+ *   Vietnamese diacritics & RTL names, unbreakable CLI/URL/Windows path, multi-line command,
+ *   empty summary, HTML/Markdown characters, unknown future `kind`s, future clock skew,
+ *   last-year same-day timestamp, and a zero (1970) timestamp.
+ * - Intentionally contains zero `file_*` events so the "文件" filter triggers the filtered empty state.
+ */
+function makeActivity(data: DemoData): AuditEvent[] {
+  if (data === "empty") return [];
+  if (data === "one") {
+    return [{ ...ACTIVITY[2], seq: 1, prev_hash: "", hash: "h00000001" }];
+  }
+  if (data !== "worst") {
+    return ACTIVITY.map((a, i) => ({ ...a, seq: 100 - i, prev_hash: "", hash: `h${i}` }));
+  }
+
+  const t = now();
+  const top: Omit<AuditEvent, "seq" | "prev_hash" | "hash">[] = [
+    {
+      at: t - 8,
+      kind: "exec",
+      actor: "x-laptop-1a2b",
+      target: "b-research-02",
+      summary:
+        'exec "curl -fsSL https://artifacts.northwind-industries-holdings.example.com/releases/2026-12-14/hive-agent-0.3.2-x86_64-unknown-linux-musl.tar.zst?sha256=9f8e7d6c5b4a3210fedcba9876543210&token=redacted --output /var/lib/hive/cache/agent.tar.zst" → 0',
+      detail: {},
+    },
+    {
+      at: t + 240, // 4 minutes ahead (device clock skew)
+      kind: "denied",
+      actor: "a1-chief-7f3a",
+      target: "c-worker-07",
+      summary:
+        'refused files.get: C:\\Users\\Administrator\\Documents\\2026-Q4-Overseas-Research\\Board_Decks\\Q3 Board Deck — FINAL (revised) v12 [approved by legal]\\export_20261214_183022_HDR_final_final.pdf (needs a grant)',
+      detail: {},
+    },
+    {
+      at: t - 3600 * 18,
+      kind: "shell",
+      actor: RETIRED_LONG_ID,
+      target: LONG_ID,
+      summary:
+        "set -euo pipefail\ncd /srv/hive/pipelines/overseas-crawler-v4\nrsync -avz --delete ./output/2026-12-14/ depot@10.88.0.7:/mnt/depot/archive/\nsystemctl reload hive-agent.service",
+      detail: {},
+    },
+    {
+      at: t - 86400 * 365, // same date last year
+      kind: "cert_rotate_auto" as AuditKind,
+      actor: null,
+      target: "x-laptop-1a2b",
+      summary:
+        "已为设备自动轮换双向认证证书（新序列号 9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f，旧证书将在 72 小时后失效，期间双证书并行有效）",
+      detail: {},
+    },
+    {
+      at: t - 86400 * 2,
+      kind: "meta_set",
+      actor: "b-writer-03",
+      target: "b-writer-03", // target === actor
+      summary: 'meta.set note="<script>alert(1)</script> &amp; **bold** 巡检节点"',
+      detail: {},
+    },
+    {
+      at: t - 86400 * 5,
+      kind: "grant_create",
+      actor: "b-vn-han-01",
+      target: "b-ar-noor-02",
+      summary: "",
+      detail: {},
+    },
+    {
+      at: t - 86400 * 12,
+      kind: "login_failed",
+      actor: null,
+      target: null,
+      summary:
+        "POST https://hive-desk.northwind-industries-holdings.example.com/_p/9f8e7d6c5b4a3210/ui/v1/auth/login?via=browser&attempt=5&reason=bad_pin → 401",
+      detail: {},
+    },
+    {
+      at: 0, // zero timestamp (1970-01-01)
+      kind: "road_mesh_topology_rebalance_notification" as AuditKind,
+      actor: "s-vps-01",
+      target: "d-depot-01",
+      summary: "road_rebalance: switched 1,284 peers from fallback-relay-hk-01.example.test:11020 to direct UDP",
+      detail: {},
+    },
+    {
+      at: t - 86400 * 40,
+      kind: "rekey",
+      actor: "a1-chief-7f3a",
+      target: null,
+      summary:
+        "rekey:generation=128,admission=credential,sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,moved=1284/1284",
+      detail: {},
+    },
+    {
+      at: t - 86400 * 400, // over a year ago
+      kind: "revoke",
+      actor: "x-laptop-1a2b",
+      target: RETIRED_LONG_ID,
+      summary:
+        "吊销原因：外包项目第二阶段（2026-Q4 海外数据采集与清洗）已提前终止，核查发现异常外联记录，需立即吊销工牌并复查历史传输文件。",
+      detail: {},
+    },
+  ];
+
+  // Remaining 1,074 historical entries (total 1,084) — intentionally excluding file_* kinds.
+  const bulkKinds: AuditKind[] = [
+    "exec",
+    "shell",
+    "grant_create",
+    "grant_revoke",
+    "request_submit",
+    "request_decide",
+    "enroll",
+    "badge_issue",
+    "restore",
+    "rekey",
+    "disconnect",
+    "reconnect",
+    "update",
+    "rollback",
+    "fallback",
+    "login",
+    "ban",
+    "unban",
+    "meta_set",
+    "road_ports",
+  ];
+  const actors: (string | null)[] = [
+    "x-laptop-1a2b",
+    "a1-chief-7f3a",
+    "b-research-02",
+    "b-writer-03",
+    LONG_ID,
+    "c-worker-07",
+    "b-priya-mac-03",
+    null,
+  ];
+  const targets: (string | null)[] = [
+    "b-research-02",
+    "c-worker-07",
+    "d-depot-01",
+    "s-vps-01",
+    "b-vn-han-01",
+    "b-ar-noor-02",
+    "b-fleet-region-01",
+    null,
+  ];
+  const bulkCount = 1074;
+  const total = top.length + bulkCount;
+  const out: AuditEvent[] = top.map((a, i) => ({
+    ...a,
+    seq: total - i,
+    prev_hash: "",
+    hash: `w${String(total - i).padStart(7, "0")}`,
+  }));
+  for (let i = 0; i < bulkCount; i++) {
+    const seq = bulkCount - i;
+    const kind = bulkKinds[i % bulkKinds.length];
+    const actor = actors[i % actors.length];
+    const target = targets[(i * 3 + 1) % targets.length];
+    out.push({
+      seq,
+      at: t - 86400 * 2 - i * 4200,
+      kind,
+      actor,
+      target,
+      summary:
+        kind === "exec"
+          ? `exec "systemctl status hive-agent --no-pager" → 0 (#${seq})`
+          : kind === "road_ports"
+            ? "road ports: tcp 3389,5900 udp 3389"
+            : `${kind} event #${seq} (${actor ?? "system"} → ${target ?? "desk"})`,
+      detail: {},
+      prev_hash: "",
+      hash: `w${String(seq).padStart(7, "0")}`,
+    });
+  }
+  return out;
+}
+
 function makeHolds(data: DemoData): HeldItem[] {
   const t = now();
   if (data === "empty") return [];
@@ -278,11 +490,13 @@ export class DemoBackend implements Backend {
 
   private road: RoadOverview;
   private heldItems: HeldItem[];
+  private activityEvents: AuditEvent[];
 
   constructor(private data: DemoData = "demo") {
     this.devs = makeData(data);
     this.road = makeRoad(data);
     this.heldItems = makeHolds(data);
+    this.activityEvents = makeActivity(data);
     if (data === "worst") this.settingsValue = { ...this.settingsValue, road_open: { tcp: [3389, 5900], udp: [3389] } };
   }
   private inboxItems: InboxItem[] = [
@@ -347,7 +561,7 @@ export class DemoBackend implements Backend {
   devices = () => this.delay(this.devs);
   device = (id: string) => {
     const d = this.devs.find((x) => x.device_id === id)!;
-    const events = ACTIVITY.filter((a) => a.actor === id || a.target === id).map((a, i) => ({ ...a, seq: i + 1, prev_hash: "", hash: `h${i}` }));
+    const events = this.activityEvents.filter((a) => a.actor === id || a.target === id).slice(0, 20);
     return this.delay<DeviceDetail>({ device: d, history: history(id.length), recent_activity: events });
   };
   metrics = (id: string) => this.delay(history(id.length));
@@ -356,7 +570,17 @@ export class DemoBackend implements Backend {
   releaseHold = async (id: number, _release: boolean) => {
     this.heldItems = this.heldItems.filter((h) => h.id !== id);
   };
-  activity = () => this.delay<ActivityPage>({ events: ACTIVITY.map((a, i) => ({ ...a, seq: 100 - i, prev_hash: "", hash: `h${i}` })), next_before: null });
+  activity = (q: { device?: string; kind?: string; before?: number; limit?: number } = {}) => {
+    const limit = Math.max(1, Math.min(200, q.limit ?? 50));
+    let list = this.activityEvents;
+    if (q.before != null) list = list.filter((e) => e.seq < q.before!);
+    if (q.device) list = list.filter((e) => e.actor === q.device || e.target === q.device);
+    if (q.kind) list = list.filter((e) => e.kind === q.kind);
+    const hasMore = list.length > limit;
+    const events = list.slice(0, limit);
+    const next_before = hasMore ? events[events.length - 1].seq : null;
+    return this.delay<ActivityPage>({ events, next_before });
+  };
 
   /** A rekey that the devices follow within a few seconds. */
   rekey = async (admission?: RoadAdmission): Promise<RekeyAnswer> => {
