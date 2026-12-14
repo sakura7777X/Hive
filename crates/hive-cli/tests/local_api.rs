@@ -166,6 +166,10 @@ fn exec_stream(request: &Value) -> Response {
     let exit = json!({"t":"exit","result":result});
     match request["target"].as_str().unwrap() {
         "error" => return "{\"t\":\"error\",\"message\":\"failed\"}\n".into_response(),
+        "denied" => {
+            return "{\"t\":\"error\",\"code\":\"needs_grant\",\"message\":\"secret-ish\"}\n"
+                .into_response();
+        }
         "short" => return "{\"t\":\"started\",\"pid\":12}\n".into_response(),
         "relay" => return exit.to_string().into_response(),
         _ => (),
@@ -257,6 +261,12 @@ async fn both_exec_paths_and_stream_failures() {
         let out = api.run(&["exec", dev, "--", "df"], 1).await;
         assert!(out.stdout.is_empty() && !out.stderr.is_empty());
     }
+    // A refusal says what to do next and never echoes the agent's message.
+    let out = api.run(&["exec", "denied", "--", "df"], 1).await;
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("没有在 denied 上执行命令的权限"), "{err}");
+    assert!(err.contains("hive request denied --exec"), "{err}");
+    assert!(!err.contains("secret-ish"), "{err}");
 }
 
 #[tokio::test]
@@ -299,6 +309,16 @@ async fn approval_checks_prefix_and_scope_before_posting() {
             "to":"b02","kind":{"kind":"access","scopes":["exec","files.read"],"ttl_secs":7200},"reason":"test"
         })
     );
+    // Tables say the state in Chinese; --json keeps the wire words.
+    let table = String::from_utf8(api.run(&["inbox"], 0).await.stdout).unwrap();
+    assert!(table.contains("abc1full  待处理  b03  b02"), "{table}");
+    let raw = api.run(&["--json", "inbox"], 0).await.stdout;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).unwrap()[0]["state"],
+        "pending"
+    );
+    api.take(Method::GET, "/ui/v1/inbox");
+    api.take(Method::GET, "/ui/v1/inbox");
     for args in [
         &["approve", "abc"][..],
         &["approve", "abc1", "--scopes", "shell"],

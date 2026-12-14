@@ -13,6 +13,33 @@ fn text(v: &Value) -> String {
     }
 }
 
+const DEVICE_STATUS: &[(&str, &str)] = &[
+    ("pending", "待批准"),
+    ("active", "在用"),
+    ("disconnected", "道路已断开"),
+    ("revoked", "已吊销"),
+];
+const INBOX_STATE: &[(&str, &str)] = &[
+    ("pending", "待处理"),
+    ("approved", "已批准"),
+    ("denied", "已拒绝"),
+    ("expired", "已过期"),
+];
+
+/// The list with one status word per row shown in Chinese (unknown words stay as they are;
+/// `--json` output is never translated).
+fn localized(list: &Value, field: &str, words: &[(&str, &str)]) -> Value {
+    let mut list = list.clone();
+    for item in list.as_array_mut().into_iter().flatten() {
+        if let Some(v) = item.pointer_mut(field)
+            && let Some((_, zh)) = words.iter().find(|(en, _)| v.as_str() == Some(en))
+        {
+            *v = Value::String((*zh).into());
+        }
+    }
+    list
+}
+
 fn rows(list: &Value, fields: &[&str]) -> Result<()> {
     let items = list.as_array().context("管家没有返回列表")?;
     if items.is_empty() {
@@ -82,7 +109,10 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
         ),
         Devices => {
             println!("设备编号  名称  状态或缓存地址");
-            rows(v, &["/device_id", "/meta/name|/name", "/status|/ipv4"])?;
+            rows(
+                &localized(v, "/status", DEVICE_STATUS),
+                &["/device_id", "/meta/name|/name", "/status|/ipv4"],
+            )?;
         }
         Ps { .. } => {
             println!("PID  进程名  CPU(%)  内存(字节)");
@@ -98,7 +128,7 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
         Inbox => {
             println!("编号  状态  申请方  接收方  文字或权限  时长(秒)  原因");
             rows(
-                v,
+                &localized(v, "/state", INBOX_STATE),
                 &[
                     "/id",
                     "/state",

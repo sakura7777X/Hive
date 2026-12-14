@@ -837,8 +837,12 @@ async fn exec(State(agent): State<AppState>, Json(b): Json<ExecBody>) -> ApiResu
         })
         .await;
         if let Err(e) = res {
-            let _ =
-                tx.send(serde_json::json!({ "t": "error", "message": e.to_string() }).to_string());
+            // The typed code (if any) lets the CLI say why without echoing the message.
+            let code = e.downcast_ref::<ErrorBody>().map(|b| b.code);
+            let _ = tx.send(
+                serde_json::json!({ "t": "error", "code": code, "message": e.to_string() })
+                    .to_string(),
+            );
         }
     });
     let stream = futures::stream::unfold(rx, |mut rx| async move {
