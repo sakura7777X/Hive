@@ -117,5 +117,14 @@ Private lines and the standby relay ignore the lists. Every heartbeat reports th
 `road.open_ports`. Any main-network device can reach the allowed services, including services
 bound to `127.0.0.1` in no-TUN mode.
 
+While a main-network enrollment waits for its badge, `LocalStatus.pending_since` is set. When
+the desk answers that it was turned down or that the invite ran out before anyone approved it,
+the agent stops waiting: `pending_since` becomes `null` and `enroll_failed` is
+`{ "reason": "rejected" | "expired", "at": <unix> }` (kept across restarts, cleared by the next
+code or a badge). An enrollment approved in time is still collected after the invite's expiry;
+one whose device was revoked before it collected the badge is answered as rejected (if the
+device is restored later, invite it again: the original code cannot be submitted twice).
+Older agents omit `enroll_failed`.
+
 `LocalStatus.update` only advertises a newer compatible release. Stable builds exclude
 prereleases; changes to SemVer build metadata alone are not upgrades. Apply is single-flight.

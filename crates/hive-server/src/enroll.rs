@@ -211,19 +211,26 @@ pub async fn poll(
                     reason: "Rejected".into(),
                 });
             }
-            if e.expires < now() {
-                return Ok(EnrollState::Expired);
-            }
             if !e.done {
-                return Ok(EnrollState::Pending);
+                // Only an invite nobody approved runs out: one approved in time is still
+                // collected after its expiry (a device switched off right after enrolling).
+                return Ok(if e.expires < now() {
+                    EnrollState::Expired
+                } else {
+                    EnrollState::Pending
+                });
             }
             let d = Device::load(ctx.db, &req.device_id)?;
-            ensure!(
-                !d.revoked
-                    && d.badge.pubkey == req.pubkey
-                    && d.badge.enc_pubkey == Some(req.enc_pubkey),
-                Fault(ErrorCode::Forbidden)
-            );
+            // Approved, then revoked (or the id went to another key) before the device came
+            // to collect: a final answer, so it stops asking instead of retrying forever.
+            if d.revoked
+                || d.badge.pubkey != req.pubkey
+                || d.badge.enc_pubkey != Some(req.enc_pubkey)
+            {
+                return Ok(EnrollState::Rejected {
+                    reason: "revoked".into(),
+                });
+            }
             ctx.app.verify(&d.chain)?;
             Ok(EnrollState::Issued {
                 assignments: d.assignments(),

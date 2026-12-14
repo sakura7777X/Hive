@@ -124,6 +124,9 @@ pub struct Agent {
     /// Open dashboard event streams of the desktop app (drives `UiSubscribe`).
     pub ui_subscribers: AtomicUsize,
     identity: RwLock<Option<Identity>>,
+    /// Held while an identity is checked, saved and swapped in, so two writers (a new code
+    /// and a late answer about the old one) never interleave.
+    identity_writes: std::sync::Mutex<()>,
     identity_changed: tokio::sync::Notify,
     peers: RwLock<Option<PeerClient>>,
     settings: RwLock<LocalSettings>,
@@ -190,6 +193,7 @@ impl Agent {
             local_token,
             ui_subscribers: AtomicUsize::new(0),
             identity: RwLock::new(None),
+            identity_writes: std::sync::Mutex::new(()),
             identity_changed: tokio::sync::Notify::new(),
             peers: RwLock::new(None),
             settings: RwLock::new(settings),
@@ -223,9 +227,42 @@ impl Agent {
 
     /// Install a (new) identity: saves it, refreshes the peer client and folders.
     pub fn set_identity(&self, id: Identity) {
+        let _writing = self
+            .identity_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.install_identity(id);
+    }
+
+    /// Change the identity from its current value (`None` on a machine never set up): `f`
+    /// returns the new one, or `None` to leave it as it is. Checked, saved and installed
+    /// under the same lock as `set_identity`, so a change made meanwhile is never
+    /// overwritten; unlike `set_identity`, nothing changes unless it was saved.
+    /// Returns whether `f` changed it.
+    pub fn update_identity(
+        &self,
+        f: impl FnOnce(Option<&Identity>) -> Option<Identity>,
+    ) -> anyhow::Result<bool> {
+        let _writing = self
+            .identity_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(next) = f(self.identity().as_ref()) else {
+            return Ok(false);
+        };
+        next.save(&self.paths)?;
+        self.activate_identity(next);
+        Ok(true)
+    }
+
+    fn install_identity(&self, id: Identity) {
         if let Err(e) = id.save(&self.paths) {
             tracing::error!("saving identity failed: {e}");
         }
+        self.activate_identity(id);
+    }
+
+    fn activate_identity(&self, id: Identity) {
         if let Some(role) = id.role() {
             self.shelves.ensure_layout(role);
         }

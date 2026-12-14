@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hive_crypto::RootKey;
 use hive_crypto::issue::{IssuerKey, issue_badge};
@@ -9,12 +10,13 @@ use hive_proto::invite::{BADGE_CODE_PREFIX, BadgeCode};
 use hive_proto::net::{AssignmentPhase, NetKind, NetworkAssignment, RelayData, RoadAuth};
 use hive_proto::release::{Artifact, Package, ReleaseManifest};
 use hive_proto::signed::encode_code;
+use hive_proto::ui::EnrollFailReason;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 
 use crate::agent::Agent;
 use crate::config::AgentConfig;
-use crate::identity::{Identity, ManagerLink};
+use crate::identity::{Identity, ManagerLink, Pending};
 use crate::{cside, enroll, local_api, now, update};
 
 fn release(version: &str) -> ReleaseManifest {
@@ -377,4 +379,270 @@ async fn live_line_enrollment_wakes_sync_without_restart() {
         );
     }
     assert!(!agent.desk.is_connected());
+}
+
+/// A fake desk that answers every enrollment poll with `state`, after `before` ran.
+async fn fake_desk(
+    state: serde_json::Value,
+    before: impl Fn() + Clone + Send + Sync + 'static,
+) -> String {
+    let app = axum::Router::new().route(
+        "/api/v1/enroll/{id}",
+        axum::routing::get(move || {
+            let (state, before) = (state.clone(), before.clone());
+            async move {
+                before();
+                axum::Json(state)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn waiting(agent: &Agent, server: &str) -> hive_proto::ids::Nonce {
+    let invite_id = hive_crypto::rand::new_nonce();
+    let mut id =
+        Identity::create(&agent.paths, "joiner".parse().unwrap(), "joiner".into()).unwrap();
+    id.server = Some(server.into());
+    id.pending = Some(Pending::Main {
+        invite_id: invite_id.clone(),
+        proof: "proof".into(),
+        since: now(),
+    });
+    agent.set_identity(id);
+    invite_id
+}
+
+async fn local_status(agent: &Arc<Agent>) -> hive_proto::ui::LocalStatus {
+    use tower::ServiceExt;
+    let req = axum::http::Request::get("/ui/v1/local")
+        .header("authorization", format!("Bearer {}", agent.local_token))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = local_api::router(agent.clone()).oneshot(req).await.unwrap();
+    assert!(resp.status().is_success());
+    let bytes = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn a_rejected_or_expired_enrollment_stops_waiting_and_says_why() {
+    for (state, reason) in [
+        (
+            serde_json::json!({"state": "rejected", "reason": "Rejected"}),
+            EnrollFailReason::Rejected,
+        ),
+        (
+            serde_json::json!({"state": "expired"}),
+            EnrollFailReason::Expired,
+        ),
+    ] {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = empty(dir.path());
+        let server = fake_desk(state, || {}).await;
+        waiting(&agent, &server);
+        assert!(
+            enroll::poll_pending(&agent, Some(Duration::from_secs(5)))
+                .await
+                .is_err()
+        );
+
+        // The join screen sees why instead of waiting forever, also after a restart.
+        let status = local_status(&agent).await;
+        assert_eq!(status.pending_since, None);
+        assert!(!status.enrolled);
+        assert_eq!(
+            status.enroll_failed.as_ref().map(|f| f.reason),
+            Some(reason)
+        );
+        let reloaded = Identity::load(&agent.paths).unwrap().unwrap();
+        assert!(reloaded.pending.is_none());
+        assert_eq!(reloaded.enroll_failed, status.enroll_failed);
+
+        // The next code starts clean.
+        waiting(&agent, &server);
+        assert_eq!(local_status(&agent).await.enroll_failed, None);
+    }
+}
+
+#[tokio::test]
+async fn a_final_answer_for_a_replaced_code_leaves_the_new_wait_alone() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let agent = empty(dir.path());
+    // While the old request is being answered, the person pastes a new code.
+    let slot: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+    // Weak: a fake desk outliving the test must not keep the agent's files open.
+    let (hook, joiner) = (slot.clone(), Arc::downgrade(&agent));
+    let server = fake_desk(
+        serde_json::json!({"state": "rejected", "reason": "Rejected"}),
+        move || {
+            if let (Some(server), Some(joiner)) = (hook.lock().unwrap().take(), joiner.upgrade()) {
+                waiting(&joiner, &server);
+            }
+        },
+    )
+    .await;
+    let old = waiting(&agent, &server);
+    *slot.lock().unwrap() = Some(server.clone());
+    // The answer was about the old code: the new one is what is waiting now.
+    assert_eq!(
+        enroll::poll_pending(&agent, Some(Duration::from_secs(5)))
+            .await
+            .unwrap(),
+        enroll::EnrollOutcome::Pending
+    );
+    let id = agent.identity().unwrap();
+    assert!(matches!(&id.pending, Some(Pending::Main { invite_id, .. }) if *invite_id != old));
+    assert_eq!(id.enroll_failed, None);
+}
+
+/// The desk's "approved" answer with a real badge for the joiner's key.
+fn issued(agent: &Agent, root: &RootKey) -> serde_json::Value {
+    let mut id = agent.identity().unwrap();
+    id.root = Some(root.public());
+    agent.set_identity(id.clone());
+    let chain = issue_badge(IssuerKey::Root(root), badge(&id, Role::B)).unwrap();
+    serde_json::to_value(hive_proto::invite::EnrollState::Issued {
+        chain,
+        assignments: vec![],
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_approval_installs_the_badge_only_for_the_request_still_waiting() {
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    for replaced in [false, true] {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = empty(dir.path());
+        waiting(&agent, "http://unused.invalid");
+        let answer = issued(&agent, &root);
+        let slot: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+        // Weak: a fake desk outliving the test must not keep the agent's files open.
+        let (hook, joiner) = (slot.clone(), Arc::downgrade(&agent));
+        let server = fake_desk(answer, move || {
+            if let (Some(server), Some(joiner)) = (hook.lock().unwrap().take(), joiner.upgrade()) {
+                waiting(&joiner, &server);
+            }
+        })
+        .await;
+        let mut id = agent.identity().unwrap();
+        id.server = Some(server.clone());
+        agent.set_identity(id);
+        if replaced {
+            // A new code is pasted while the old request's approval is on its way.
+            *slot.lock().unwrap() = Some(server.clone());
+        }
+        let outcome = enroll::poll_pending(&agent, Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        let id = agent.identity().unwrap();
+        let on_disk = Identity::load(&agent.paths).unwrap().unwrap();
+        if replaced {
+            assert_eq!(outcome, enroll::EnrollOutcome::Pending);
+            assert!(!id.is_ready() && !on_disk.is_ready());
+            assert!(matches!(id.pending, Some(Pending::Main { .. })));
+        } else {
+            assert_eq!(outcome, enroll::EnrollOutcome::Done);
+            assert!(id.is_ready() && on_disk.is_ready());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_poll_that_starts_after_the_answer_reports_it() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let agent = empty(dir.path());
+    let server = fake_desk(serde_json::json!({"state": "expired"}), || {}).await;
+    waiting(&agent, &server);
+    // The daemon's poll gets the answer first; the one behind `hive enroll` must not say
+    // "still waiting" (exit 0) afterwards.
+    assert!(
+        enroll::poll_pending(&agent, Some(Duration::from_secs(5)))
+            .await
+            .is_err()
+    );
+    let late = enroll::poll_pending(&agent, Some(Duration::from_secs(5))).await;
+    assert!(late.unwrap_err().to_string().contains("expired"));
+}
+
+#[tokio::test]
+async fn asking_for_an_appointment_forgets_an_old_refusal() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let agent = empty(dir.path());
+    let server = fake_desk(
+        serde_json::json!({"state": "rejected", "reason": "Rejected"}),
+        || {},
+    )
+    .await;
+    waiting(&agent, &server);
+    assert!(
+        enroll::poll_pending(&agent, Some(Duration::from_secs(5)))
+            .await
+            .is_err()
+    );
+    assert!(local_status(&agent).await.enroll_failed.is_some());
+    enroll::appoint_request(&agent, "chief").unwrap();
+    let status = local_status(&agent).await;
+    assert_eq!(status.enroll_failed, None);
+    assert!(status.pending_since.is_some());
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_saved_changes_nothing() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let agent = empty(dir.path());
+    let server = fake_desk(
+        serde_json::json!({"state": "rejected", "reason": "Rejected"}),
+        || {},
+    )
+    .await;
+    waiting(&agent, &server);
+    // The identity file cannot be replaced (its temporary file's name is taken by a folder).
+    let blocker = agent.paths.identity().with_extension("tmp-write");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(
+        enroll::poll_pending(&agent, Some(Duration::from_secs(5)))
+            .await
+            .is_err()
+    );
+    // Not reported as ended while the disk still says "waiting".
+    let id = agent.identity().unwrap();
+    assert!(matches!(id.pending, Some(Pending::Main { .. })));
+    assert_eq!(id.enroll_failed, None);
+    std::fs::remove_dir(&blocker).unwrap();
+}
+
+#[tokio::test]
+async fn a_wait_that_times_out_reports_an_answer_saved_meanwhile() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let agent = empty(dir.path());
+    // The desk still says "pending" to this poll, but the daemon's poll has just saved a
+    // refusal (simulated here while the request is being answered).
+    let joiner = Arc::downgrade(&agent);
+    let server = fake_desk(serde_json::json!({"state": "pending"}), move || {
+        if let Some(agent) = joiner.upgrade() {
+            agent
+                .update_identity(|cur| {
+                    let mut next = cur?.clone();
+                    next.pending = None;
+                    next.enroll_failed = Some(hive_proto::ui::EnrollFailed {
+                        reason: EnrollFailReason::Rejected,
+                        at: now(),
+                    });
+                    Some(next)
+                })
+                .unwrap();
+        }
+    })
+    .await;
+    waiting(&agent, &server);
+    let late = enroll::poll_pending(&agent, Some(Duration::ZERO)).await;
+    assert!(late.unwrap_err().to_string().contains("rejected"));
 }

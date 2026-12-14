@@ -45,3 +45,6 @@ enc.key
 .DS_Store
 Thumbs.db
 *.swp
+
+# Test runs that stop early leave tempdir_in(CARGO_MANIFEST_DIR) folders behind
+.tmp*/

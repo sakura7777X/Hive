@@ -377,6 +377,13 @@ export interface LocalStatus {
   agent_version: string;
   pending_since: UnixTime | null;
   update: { version: string; notes: string; downloaded: boolean } | null;
+  /** The last enrollment ended without a badge; older agents omit it. */
+  enroll_failed?: EnrollFailed | null;
+}
+
+export interface EnrollFailed {
+  reason: "rejected" | "expired";
+  at: UnixTime;
 }
 
 export interface LocalSettings {

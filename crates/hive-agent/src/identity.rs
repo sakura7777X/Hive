@@ -7,6 +7,7 @@ use hive_crypto::{DeviceKey, EncKey, LetterBuilder};
 use hive_proto::badge::{BadgeBody, BadgeChain};
 use hive_proto::ids::{DeviceId, Nonce, Role, UnixTime};
 use hive_proto::keys::PublicKey;
+use hive_proto::ui::EnrollFailed;
 use serde::{Deserialize, Serialize};
 
 use crate::paths::{Paths, write_private};
@@ -48,6 +49,8 @@ struct IdentityFile {
     server: Option<String>,
     manager_link: Option<ManagerLink>,
     pending: Option<Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enroll_failed: Option<EnrollFailed>,
 }
 
 /// Loaded identity. Cheap to clone (keys are shared).
@@ -62,6 +65,8 @@ pub struct Identity {
     pub server: Option<String>,
     pub manager_link: Option<ManagerLink>,
     pub pending: Option<Pending>,
+    /// Why the last main enrollment ended without a badge (shown on the join screen).
+    pub enroll_failed: Option<EnrollFailed>,
     pub chain: Option<BadgeChain>,
     pub badge: Option<BadgeBody>,
 }
@@ -73,12 +78,14 @@ impl std::fmt::Debug for Identity {
             .field("role", &self.role())
             .field("server", &self.server)
             .field("pending", &self.pending)
+            .field("enroll_failed", &self.enroll_failed)
             .finish_non_exhaustive()
     }
 }
 
 impl Identity {
-    /// Create keys if missing and a fresh identity record.
+    /// Create keys if missing and a fresh identity record. Not saved until it is installed
+    /// (`Agent::set_identity`): a code the desk then refuses leaves the old record as it was.
     pub fn create(paths: &Paths, device_id: DeviceId, name: String) -> anyhow::Result<Self> {
         let (key, enc) = load_or_create_keys(paths)?;
         let id = Identity {
@@ -90,10 +97,10 @@ impl Identity {
             server: None,
             manager_link: None,
             pending: None,
+            enroll_failed: None,
             chain: None,
             badge: None,
         };
-        id.save(paths)?;
         Ok(id)
     }
 
@@ -123,6 +130,7 @@ impl Identity {
             server: file.server,
             manager_link: file.manager_link,
             pending: file.pending,
+            enroll_failed: file.enroll_failed,
             chain,
             badge,
         }))
@@ -136,6 +144,7 @@ impl Identity {
             server: self.server.clone(),
             manager_link: self.manager_link.clone(),
             pending: self.pending.clone(),
+            enroll_failed: self.enroll_failed.clone(),
         };
         write_private(
             &paths.identity(),
@@ -170,6 +179,7 @@ impl Identity {
         self.badge = Some(v.leaf);
         self.chain = Some(chain);
         self.pending = None;
+        self.enroll_failed = None;
         Ok(())
     }
 
@@ -233,6 +243,8 @@ mod tests {
             "我的电脑".into(),
         )
         .unwrap();
+        assert!(Identity::load(&paths).unwrap().is_none());
+        id.save(&paths).unwrap();
         let back = Identity::load(&paths).unwrap().unwrap();
         assert_eq!(back.device_id, id.device_id);
         assert_eq!(back.key.public(), id.key.public());

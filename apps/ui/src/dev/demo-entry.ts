@@ -5,12 +5,13 @@
  *
  * - login:  demo = first time on this browser; worst = the desk has locked this browser;
  *           one = a registered browser (PIN only); empty = the browser cannot store the key.
- * - enroll: demo = the code is accepted, then approved after a few seconds; worst = the desk
- *           cannot be reached; empty = the code was already used; one = waiting for 3 days.
+ * - enroll: demo = the code is accepted, then approved after a few seconds; worst = the last
+ *           request ran out and the desk cannot be reached; empty = the last request was
+ *           turned down and the code was already used; one = waiting for 3 days.
  */
 import { ApiError, type LocalApi } from "../api/backend";
 import { DeskBackend } from "../api/desk";
-import type { LocalStatus, SessionInfo } from "../api/types";
+import type { EnrollFailed, LocalStatus, SessionInfo } from "../api/types";
 import type { DemoData } from "./demo";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -24,10 +25,15 @@ const ENROLL_FAILS: Partial<Record<DemoData, string>> = {
   empty: "front desk refused the enrollment: 409 Conflict",
 };
 
+// How the previous request ended (the agent keeps it until the next code).
+const LAST_FAILED: Partial<Record<DemoData, EnrollFailed["reason"]>> = { worst: "expired", empty: "rejected" };
+
 /** The local agent of a computer that has not joined yet. */
 export function demoEnrollLocal(base: LocalApi, data: DemoData): LocalApi {
   let pendingSince: number | null = data === "one" ? now() - (3 * 86400 + 5 * 3600) : null;
   let enrolled = false;
+  const reason = LAST_FAILED[data];
+  let failed: EnrollFailed | null = reason ? { reason, at: now() - 2 * 86400 } : null;
   const status = async (): Promise<LocalStatus> => ({
     ...(await base.status()),
     enrolled,
@@ -36,6 +42,7 @@ export function demoEnrollLocal(base: LocalApi, data: DemoData): LocalApi {
     desk_connected: enrolled,
     road: null,
     pending_since: enrolled ? null : pendingSince,
+    enroll_failed: failed,
   });
   return {
     ...base,
@@ -47,6 +54,7 @@ export function demoEnrollLocal(base: LocalApi, data: DemoData): LocalApi {
       const fail = ENROLL_FAILS[data];
       if (fail) throw new ApiError(502, "unavailable", fail);
       pendingSince = now();
+      failed = null;
       setTimeout(() => (enrolled = true), 6000);
       return status();
     },
