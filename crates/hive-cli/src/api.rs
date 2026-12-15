@@ -115,6 +115,18 @@ impl Api {
     /// POST to a route whose 409 Conflict body carries a safe desk refusal message
     /// (e.g. `POST /ui/v1/holds/{id}`).
     pub async fn post_with_conflict(&self, path: &str, body: &impl Serialize) -> Result<Value> {
+        self.post_explained(path, body, false).await
+    }
+
+    /// Like [`Self::post_with_conflict`], and also shows the reason of a 422 when `checks`
+    /// is set. Only for `POST /cli/v1/rollout`, whose 422 reasons are the agent's pre-checks:
+    /// fixed text plus the canary id and versions the user gave, never secrets (review M-06).
+    pub async fn post_explained(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        checks: bool,
+    ) -> Result<Value> {
         let response = self
             .request(Method::POST, path)
             .json(body)
@@ -127,6 +139,13 @@ impl Api {
                 bail!("前台拒绝了请求：{why}");
             }
             bail!("HTTP 409：当前状态不允许此操作");
+        }
+        if checks && response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            let err: Value = response.json().await.unwrap_or(Value::Null);
+            if let Some(why) = err["message"].as_str().filter(|s| !s.is_empty()) {
+                bail!("请求没通过检查：{why}");
+            }
+            bail!("HTTP 422：请检查参数和完整设备编号");
         }
         check_status(response.status())?;
         parse_json(response).await

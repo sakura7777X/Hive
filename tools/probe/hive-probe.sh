@@ -51,7 +51,8 @@ else say https_out "curl not installed"; fi
 
 # 出站 TCP：公益节点 11010、通用 443
 tcp(){ timeout "$T" bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null && echo ok || echo FAIL; }
-say tcp_11010 "$(tcp public.easytier.cn 11010)   (public.easytier.cn)"
+RELAY="${HIVE_PROBE_RELAY:-225284.xyz}"   # public.easytier.cn no longer resolves (2026-12)
+say tcp_11010 "$(tcp "$RELAY" 11010)   ($RELAY)"
 say tcp_443 "$(tcp github.com 443)   (github.com)"
 
 # UDP 与 NAT 类型（STUN，需要 python3）：同一端口问两台 STUN 服务器，看外面看到的端口是否一致

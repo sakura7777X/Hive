@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use futures::{StreamExt, TryStreamExt};
 use hive_proto::exec::{ExecEvent, ExecParams, ExecResult};
@@ -72,10 +72,18 @@ impl Exec {
             }
             let event: serde_json::Value =
                 serde_json::from_str(&line).context("exec 输出格式错误")?;
-            ensure!(
-                event["t"] != "error",
-                "exec 失败，请检查设备连接、程序和执行权限"
-            );
+            if event["t"] == "error" {
+                let dev = &self.dev;
+                bail!(match event["code"].as_str() {
+                    Some("needs_grant") => format!(
+                        "没有在 {dev} 上执行命令的权限；可以用 hive request {dev} --exec --ttl 1h --reason \"<原因>\" 申请"
+                    ),
+                    Some("forbidden") => format!("没有在 {dev} 上执行命令的权限"),
+                    Some("unavailable" | "timeout") => format!("连不上 {dev}，请检查它是否在线"),
+                    Some("not_found") => format!("找不到设备 {dev} 或要执行的程序"),
+                    _ => "exec 失败，请检查设备连接、程序和执行权限".to_owned(),
+                });
+            }
             ensure!(result.is_none(), "exec 结束后仍收到数据");
             match serde_json::from_value::<ExecEvent>(event).context("exec 事件不完整")? {
                 ExecEvent::Stdout { data } if live => {

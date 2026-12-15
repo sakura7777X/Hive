@@ -85,10 +85,103 @@ const WINDOWS_RESERVED: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-/// Normalize a relative path inside a folder: `/`-separated, no `..`, no absolute parts,
-/// no drive letters or alternate data streams, no control characters, Windows reserved
-/// names defused. Returns the cleaned relative path (may be empty = folder root).
-pub fn sanitize_rel(rel: &str) -> Result<String, FileError> {
+/// File systems cap a single path component at 255 bytes. Existing files created by older
+/// versions (up to 255 bytes on disk) must stay listable, readable, and deletable.
+const MAX_EXISTING_NAME_BYTES: usize = 255;
+/// Newly created names (uploads, numbered names, and temp upload files) are capped at 200
+/// UTF-8 bytes.
+const MAX_NEW_NAME_BYTES: usize = 200;
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn defuse_reserved(name: &str) -> String {
+    let stem = name.split('.').next().unwrap_or("").to_ascii_lowercase();
+    if WINDOWS_RESERVED.contains(&stem.as_str()) {
+        format!("_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+fn fit_once(file: &str, suffix: &str, max_bytes: usize) -> String {
+    let (stem, ext) = match file.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (file, None),
+    };
+    let full = match ext {
+        Some(e) => format!("{stem}{suffix}.{e}"),
+        None => format!("{stem}{suffix}"),
+    };
+    if full.len() <= max_bytes {
+        return full;
+    }
+    let avail = max_bytes.saturating_sub(suffix.len());
+    if let Some(e) = ext {
+        let min_stem = stem.chars().next().map(char::len_utf8).unwrap_or(0);
+        // Preserve the full extension whenever at least one stem character still fits.
+        if min_stem + 1 + e.len() <= avail {
+            let short_stem = truncate_utf8(stem, avail - 1 - e.len());
+            return format!("{short_stem}{suffix}.{e}");
+        }
+        // Extension itself exceeds the budget: keep one stem char and as much extension as fits.
+        let short_stem = &stem[..min_stem];
+        let ext_budget = avail.saturating_sub(min_stem + 1);
+        let short_ext = truncate_utf8(e, ext_budget).trim_end_matches(['.', ' ']);
+        if !short_ext.is_empty() {
+            return format!("{short_stem}{suffix}.{short_ext}");
+        }
+    }
+    let mut short_stem = truncate_utf8(stem, avail);
+    if suffix.is_empty() {
+        short_stem = short_stem.trim_end_matches(['.', ' ']);
+        if short_stem.is_empty() {
+            short_stem = "_";
+        }
+    }
+    format!("{short_stem}{suffix}")
+}
+
+/// Fit a single file name together with an optional numbering suffix and Windows reserved-name
+/// prefix into `max_bytes` UTF-8 bytes without splitting any character.
+fn fit_file_name(file: &str, suffix: &str, max_bytes: usize) -> String {
+    let mut name = defuse_reserved(file);
+    loop {
+        let candidate = fit_once(&name, suffix, max_bytes);
+        let first_part = candidate
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if WINDOWS_RESERVED.contains(&first_part.as_str()) {
+            name = format!("_{name}");
+            continue;
+        }
+        return candidate;
+    }
+}
+
+/// Build a temporary upload file name (`<prefix>.<nonce>.hive-part`) capped at 200 UTF-8 bytes.
+fn temp_file_name(file_name: &str, nonce: &str) -> String {
+    let suffix = format!(".{nonce}.hive-part");
+    let budget = MAX_NEW_NAME_BYTES.saturating_sub(suffix.len());
+    let prefix = truncate_utf8(file_name, budget);
+    if prefix.is_empty() {
+        format!("tmp{suffix}")
+    } else {
+        format!("{prefix}{suffix}")
+    }
+}
+
+fn sanitize_rel_parts(rel: &str) -> Result<Vec<String>, FileError> {
     let mut parts = Vec::new();
     for raw in rel.split(['/', '\\']) {
         if raw.is_empty() || raw == "." {
@@ -110,37 +203,65 @@ pub fn sanitize_rel(rel: &str) -> Result<String, FileError> {
         if trimmed.is_empty() {
             return Err(FileError::InvalidPath("empty name".into()));
         }
-        if trimmed.chars().count() > 200 {
-            return Err(FileError::InvalidPath("name too long".into()));
-        }
-        let stem = trimmed.split('.').next().unwrap_or("").to_ascii_lowercase();
-        let safe = if WINDOWS_RESERVED.contains(&stem.as_str()) {
-            format!("_{trimmed}")
-        } else {
-            trimmed.to_string()
-        };
-        parts.push(safe);
+        parts.push(trimmed.to_string());
     }
     if parts.len() > 16 {
         return Err(FileError::InvalidPath("too deep".into()));
+    }
+    Ok(parts)
+}
+
+/// Normalize a relative path inside a folder for accessing existing files: `/`-separated,
+/// no `..`, no absolute parts, no drive letters or alternate data streams, no control
+/// characters, Windows reserved names defused. Allows up to the 255-byte filesystem cap
+/// so files created by older versions remain listable, readable, and deletable.
+pub fn sanitize_rel(rel: &str) -> Result<String, FileError> {
+    let mut parts = Vec::new();
+    for trimmed in sanitize_rel_parts(rel)? {
+        let safe = defuse_reserved(&trimmed);
+        if safe.len() > MAX_EXISTING_NAME_BYTES {
+            return Err(FileError::InvalidPath("name too long".into()));
+        }
+        parts.push(safe);
+    }
+    Ok(parts.join("/"))
+}
+
+/// Normalize a relative path for newly created files: enforces all path safety checks and
+/// caps every component at 200 UTF-8 bytes (accounting for reserved-name rewriting on the
+/// file name).
+pub fn sanitize_new_rel(rel: &str) -> Result<String, FileError> {
+    let raw_parts = sanitize_rel_parts(rel)?;
+    let last = raw_parts.len().saturating_sub(1);
+    let mut parts = Vec::with_capacity(raw_parts.len());
+    for (idx, trimmed) in raw_parts.into_iter().enumerate() {
+        if trimmed.len() > MAX_NEW_NAME_BYTES {
+            return Err(FileError::InvalidPath("name too long".into()));
+        }
+        let safe = if idx == last {
+            fit_file_name(&trimmed, "", MAX_NEW_NAME_BYTES)
+        } else {
+            let s = defuse_reserved(&trimmed);
+            if s.len() > MAX_NEW_NAME_BYTES {
+                return Err(FileError::InvalidPath("name too long".into()));
+            }
+            s
+        };
+        parts.push(safe);
     }
     Ok(parts.join("/"))
 }
 
 /// `report.pdf` → `report (2).pdf`, `report (2).pdf` → `report (3).pdf`.
+/// Keeps the numbered file name within 200 UTF-8 bytes by truncating the stem on a full
+/// character boundary while preserving the extension whenever possible.
 pub fn numbered(name: &str, n: u32) -> String {
     let (dir, file) = match name.rsplit_once('/') {
         Some((d, f)) => (Some(d), f),
         None => (None, name),
     };
-    let (stem, ext) = match file.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() => (s, Some(e)),
-        _ => (file, None),
-    };
-    let new = match ext {
-        Some(e) => format!("{stem} ({n}).{e}"),
-        None => format!("{stem} ({n})"),
-    };
+    let suffix = format!(" ({n})");
+    let new = fit_file_name(file, &suffix, MAX_NEW_NAME_BYTES);
     match dir {
         Some(d) => format!("{d}/{new}"),
         None => new,
@@ -204,6 +325,19 @@ impl Shelves {
 
     /// Absolute path for `rel` inside `spec`. For `Folder::Path`, `rel` must be absolute.
     pub fn resolve(&self, spec: &FolderSpec, rel: &str) -> Result<(PathBuf, String), FileError> {
+        self.resolve_with(spec, rel, sanitize_rel)
+    }
+
+    fn resolve_new(&self, spec: &FolderSpec, rel: &str) -> Result<(PathBuf, String), FileError> {
+        self.resolve_with(spec, rel, sanitize_new_rel)
+    }
+
+    fn resolve_with(
+        &self,
+        spec: &FolderSpec,
+        rel: &str,
+        sanitize: fn(&str) -> Result<String, FileError>,
+    ) -> Result<(PathBuf, String), FileError> {
         if spec.key == "path" {
             let p = PathBuf::from(rel);
             if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -213,7 +347,7 @@ impl Shelves {
             }
             return Ok((p, rel.to_string()));
         }
-        let clean = sanitize_rel(rel)?;
+        let clean = sanitize(rel)?;
         std::fs::create_dir_all(&spec.root)?;
         let abs = if clean.is_empty() {
             spec.root.clone()
@@ -379,7 +513,7 @@ impl Shelves {
         mark_from_network: bool,
         now: i64,
     ) -> Result<PutResult, FileError> {
-        let (_, clean) = self.resolve(spec, rel)?;
+        let (_, clean) = self.resolve_new(spec, rel)?;
         if clean.is_empty() && spec.key != "path" {
             return Err(FileError::InvalidPath("missing file name".into()));
         }
@@ -388,7 +522,7 @@ impl Shelves {
         if spec.key != "path" {
             let mut n = 2;
             loop {
-                let (abs, _) = self.resolve(spec, &final_rel)?;
+                let (abs, _) = self.resolve_new(spec, &final_rel)?;
                 let rec = self.owner_of(&spec.key, &final_rel)?;
                 let taken_by_other = match &rec {
                     Some((o, _, _)) => o != owner.as_str(),
@@ -406,17 +540,16 @@ impl Shelves {
                 }
             }
         }
-        let (abs, _) = self.resolve(spec, &final_rel)?;
+        let (abs, _) = self.resolve_new(spec, &final_rel)?;
         self.check_quota(spec, owner, &final_rel, size)?;
         if let Some(parent) = abs.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let tmp = abs.with_file_name(format!(
-            "{}.{}.hive-part",
-            abs.file_name()
+        let tmp = abs.with_file_name(temp_file_name(
+            &abs.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            hive_crypto::rand::random_hex(8)
+            &hive_crypto::rand::random_hex(8),
         ));
         let result = async {
             let mut out = tokio::fs::File::create(&tmp).await?;
@@ -667,9 +800,170 @@ mod tests {
             assert!(sanitize_rel(bad).is_err(), "{bad:?}");
         }
         assert_eq!(sanitize_rel("").unwrap(), "");
+        // New-file cap counts UTF-8 bytes: 66 Chinese chars + ".t" (200 bytes) fit, 67 do not.
+        let fits = format!("{}.t", "报".repeat(66));
+        assert_eq!(sanitize_new_rel(&fits).unwrap(), fits);
+        assert!(sanitize_new_rel(&format!("{}.t", "报".repeat(67))).is_err());
+        assert!(sanitize_new_rel(&"a".repeat(201)).is_err());
+        // Reserved-name rewrite that would cross 200 bytes is fitted back to <= 200 bytes.
+        let long_reserved = format!("CON.{}", "a".repeat(196));
+        assert_eq!(long_reserved.len(), 200);
+        let safe_reserved = sanitize_new_rel(&long_reserved).unwrap();
+        assert!(safe_reserved.starts_with('_'));
+        assert!(safe_reserved.len() <= MAX_NEW_NAME_BYTES);
+        // Existing-file cap follows the 255-byte filesystem limit (legacy files stay accessible).
+        let legacy = format!("{}.txt", "报".repeat(70));
+        assert_eq!(legacy.len(), 214);
+        assert_eq!(sanitize_rel(&legacy).unwrap(), legacy);
+        assert_eq!(sanitize_rel(&"a".repeat(255)).unwrap().len(), 255);
+        assert!(sanitize_rel(&"a".repeat(256)).is_err());
         assert_eq!(numbered("report.pdf", 2), "report (2).pdf");
         assert_eq!(numbered("dir/noext", 3), "dir/noext (3)");
         assert_eq!(numbered(".bashrc", 2), ".bashrc (2)");
+    }
+
+    #[test]
+    fn truncation_preserves_utf8_boundaries_and_caps_temp_names() {
+        // 3-byte Chinese characters and 4-byte emoji never get split mid-character.
+        let chinese = format!("{}.txt", "报".repeat(66));
+        let num_cn = numbered(&chinese, 2);
+        assert!(num_cn.len() <= MAX_NEW_NAME_BYTES);
+        assert!(num_cn.ends_with(" (2).txt"));
+        assert_eq!(num_cn, format!("{} (2).txt", "报".repeat(64)));
+
+        let emoji = format!("{}.bin", "🎉".repeat(49)); // 196 + 4 = 200 bytes
+        assert_eq!(emoji.len(), 200);
+        let num_emoji = numbered(&emoji, 12); // " (12)" = 5 bytes -> stem budget 191 -> 47*4=188
+        assert!(num_emoji.len() <= MAX_NEW_NAME_BYTES);
+        assert!(num_emoji.ends_with(" (12).bin"));
+        assert_eq!(num_emoji, format!("{} (12).bin", "🎉".repeat(47)));
+
+        // Huge extension still fits within 200 bytes without breaking UTF-8.
+        let huge_ext = format!("a.{}", "报".repeat(66)); // 2 + 198 = 200 bytes
+        let num_ext = numbered(&huge_ext, 2);
+        assert!(num_ext.len() <= MAX_NEW_NAME_BYTES);
+        assert!(num_ext.contains(" (2)."));
+
+        // Temp file name stays within 200 bytes and keeps the .hive-part suffix.
+        let tmp = temp_file_name(&chinese, "deadbeef");
+        assert!(tmp.len() <= MAX_NEW_NAME_BYTES);
+        assert!(tmp.ends_with(".deadbeef.hive-part"));
+    }
+
+    #[tokio::test]
+    async fn legacy_214_byte_chinese_file_can_be_listed_read_and_deleted() {
+        let (_d, s) = shelves();
+        let spec = s.folder(&Folder::Public, Role::B).unwrap();
+        std::fs::create_dir_all(&spec.root).unwrap();
+        let alice = DeviceId::parse("alice-01").unwrap();
+        let bob = DeviceId::parse("bob-01").unwrap();
+        let legacy_name = format!("{}.txt", "报".repeat(70));
+        assert_eq!(legacy_name.len(), 214);
+        let payload = b"legacy chinese file payload";
+        std::fs::write(spec.root.join(&legacy_name), payload).unwrap();
+
+        // Listed directly from disk.
+        let entries = s.list(&spec, "", &alice).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, legacy_name);
+
+        // Readable via open().
+        let (mut f, len) = s.open(&spec, &legacy_name, 0).await.unwrap();
+        assert_eq!(len, payload.len() as u64);
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, payload);
+
+        // Unowned local file still enforces ownership on remote delete.
+        assert!(!s.is_owner(&spec, &legacy_name, &alice));
+        assert!(matches!(
+            s.delete(&spec, &legacy_name, &alice, false),
+            Err(FileError::NotOwner)
+        ));
+
+        // Record alice as owner (as an older agent would have) and verify ownership + delete.
+        s.store
+            .with(|c| {
+                c.execute(
+                    "INSERT INTO files (folder, rel_path, owner, size, sha256, created_at, expires_at, generation)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, NULL, 1)",
+                    params![spec.key, legacy_name, alice.as_str(), payload.len() as i64, sha(payload)],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        assert!(s.is_owner(&spec, &legacy_name, &alice));
+        assert!(!s.is_owner(&spec, &legacy_name, &bob));
+        assert!(matches!(
+            s.delete(&spec, &legacy_name, &bob, false),
+            Err(FileError::NotOwner)
+        ));
+        s.delete(&spec, &legacy_name, &alice, false).unwrap();
+        assert!(!spec.root.join(&legacy_name).exists());
+
+        // Disk-only legacy file can also be removed when any_owner is true (e.g. local owner).
+        std::fs::write(spec.root.join(&legacy_name), payload).unwrap();
+        s.delete(&spec, &legacy_name, &bob, true).unwrap();
+        assert!(!spec.root.join(&legacy_name).exists());
+    }
+
+    #[tokio::test]
+    async fn colliding_200_byte_chinese_uploads_succeed_with_shortened_numbered_name() {
+        let (_d, s) = shelves();
+        let spec = s.folder(&Folder::Public, Role::B).unwrap();
+        let alice = DeviceId::parse("alice-01").unwrap();
+        let bob = DeviceId::parse("bob-01").unwrap();
+        let name = format!("{}.t", "报".repeat(66));
+        assert_eq!(name.len(), 200);
+
+        let a_data = b"from alice";
+        let b_data = b"from bob";
+        let r1 = s
+            .put(
+                &spec,
+                &name,
+                a_data.len() as u64,
+                &sha(a_data),
+                &alice,
+                &a_data[..],
+                false,
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.path, name);
+        assert_eq!(r1.path.len(), 200);
+
+        let r2 = s
+            .put(
+                &spec,
+                &name,
+                b_data.len() as u64,
+                &sha(b_data),
+                &bob,
+                &b_data[..],
+                false,
+                101,
+            )
+            .await
+            .unwrap();
+        assert_ne!(r2.path, r1.path);
+        assert!(r2.path.len() <= MAX_NEW_NAME_BYTES);
+        assert!(r2.path.ends_with(" (2).t"), "unexpected path: {}", r2.path);
+        assert_eq!(r2.path, format!("{} (2).t", "报".repeat(64)));
+
+        // Both files are readable and belong to their respective uploaders.
+        for (path, expected, owner, other) in [
+            (&r1.path, &a_data[..], &alice, &bob),
+            (&r2.path, &b_data[..], &bob, &alice),
+        ] {
+            let (mut f, _) = s.open(&spec, path, 0).await.unwrap();
+            let mut got = Vec::new();
+            f.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, expected);
+            assert!(s.is_owner(&spec, path, owner));
+            assert!(!s.is_owner(&spec, path, other));
+        }
     }
 
     #[tokio::test]

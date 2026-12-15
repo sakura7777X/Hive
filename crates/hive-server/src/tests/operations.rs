@@ -198,10 +198,10 @@ pub(super) fn hb(agent: &Agent) -> Heartbeat {
     }
 }
 
-fn canary_plan(
+fn plan(
     a: &Agent,
     update: &DeviceKey,
-    target: &Agent,
+    stages: Vec<RolloutStage>,
 ) -> hive_proto::envelope::RolloutStartParams {
     let manifest = update.sign(&ReleaseManifest {
         v: 1,
@@ -218,7 +218,24 @@ fn canary_plan(
         issuer: a.id().clone(),
         issued_at: now(),
         manifest_sha256: hive_crypto::sha256_hex(&manifest.payload_bytes().unwrap()),
-        stages: vec![
+        stages,
+    });
+    hive_proto::envelope::RolloutStartParams {
+        manifest,
+        order,
+        replace: false,
+    }
+}
+
+fn canary_plan(
+    a: &Agent,
+    update: &DeviceKey,
+    target: &Agent,
+) -> hive_proto::envelope::RolloutStartParams {
+    plan(
+        a,
+        update,
+        vec![
             RolloutStage {
                 devices: vec![target.id().clone()],
                 percent: 0,
@@ -230,8 +247,317 @@ fn canary_plan(
                 wait_secs: 0,
             },
         ],
-    });
-    hive_proto::envelope::RolloutStartParams { manifest, order }
+    )
+}
+
+#[tokio::test]
+async fn the_last_batch_reaches_named_lines_next_to_the_whole_main_network() {
+    let (app, a, _, update, _) = Lab::offline_parts().await;
+    let b = a.child("worker", Role::B);
+    let c = b.child("child", Role::C);
+    let stray = b.child("other", Role::C);
+    app.tx(move |ctx| {
+        for agent in [&a, &b, &c, &stray] {
+            let mut d = Device::register(ctx, agent.b.clone(), agent.chain.clone())?;
+            if agent.b.role == Role::C {
+                d.line = Some("test".into());
+            }
+            d.save(ctx)?;
+        }
+        let last = vec![RolloutStage {
+            devices: vec![c.id().clone()],
+            percent: 100,
+            wait_secs: 0,
+        }];
+        rollout::start(ctx, &a.b, plan(&a, &update, last))?;
+        for reached in [&a, &b, &c] {
+            assert_eq!(
+                Device::load(ctx.db, reached.id())?.update.as_deref(),
+                Some("2")
+            );
+        }
+        // A C the order does not name is never guessed by the desk.
+        assert!(Device::load(ctx.db, stray.id())?.update.is_none());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_owners_devices_wait_for_the_last_batch() {
+    let (app, a, _, update, _) = Lab::offline_parts().await;
+    let b = a.child("worker", Role::B);
+    let x = a.child("laptop", Role::X);
+    app.tx(move |ctx| {
+        for agent in [&a, &b, &x] {
+            Device::register(ctx, agent.b.clone(), agent.chain.clone())?.save(ctx)?;
+        }
+        let share = |percent| RolloutStage {
+            devices: vec![],
+            percent,
+            wait_secs: 0,
+        };
+        // A share of the main network before the last batch leaves X out: it only
+        // prompts, and others would wait on it (review N-04).
+        rollout::start(ctx, &a.b, plan(&a, &update, vec![share(100), share(100)]))?;
+        assert_eq!(Device::load(ctx.db, b.id())?.update.as_deref(), Some("2"));
+        assert!(Device::load(ctx.db, x.id())?.update.is_none());
+        // The last batch reaches it.
+        let mut last = plan(&a, &update, vec![share(100)]);
+        last.replace = true;
+        rollout::start(ctx, &a.b, last)?;
+        assert_eq!(Device::load(ctx.db, x.id())?.update.as_deref(), Some("2"));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+fn batch(devices: &[&Agent], percent: u8) -> RolloutStage {
+    RolloutStage {
+        devices: devices.iter().map(|d| d.id().clone()).collect(),
+        percent,
+        wait_secs: 0,
+    }
+}
+
+#[tokio::test]
+async fn orders_that_would_skip_or_hold_up_the_owners_devices_are_refused() {
+    let (app, a, _, update, _) = Lab::offline_parts().await;
+    let b = a.child("worker", Role::B);
+    let c = b.child("child", Role::C);
+    let x = a.child("laptop", Role::X);
+    app.tx(move |ctx| {
+        for agent in [&a, &b, &c, &x] {
+            let mut d = Device::register(ctx, agent.b.clone(), agent.chain.clone())?;
+            if agent.b.role == Role::C {
+                d.line = Some("test".into());
+            }
+            d.save(ctx)?;
+        }
+        // Review M-03. The whole main network first, then only a C: X, left out of the
+        // first share, would never be offered the update.
+        let skip_x = vec![batch(&[], 100), batch(&[&c], 0)];
+        // A share before the last batch, and a last batch that is not all of the rest.
+        let partial = vec![batch(&[], 25), batch(&[], 50)];
+        // X as the canary: everything after it would wait for its owner.
+        let x_first = vec![batch(&[&x], 0), batch(&[], 100)];
+        for stages in [skip_x, partial, x_first] {
+            assert!(rollout::start(ctx, &a.b, plan(&a, &update, stages)).is_err());
+        }
+        for id in [a.id(), b.id(), c.id(), x.id()] {
+            assert!(Device::load(ctx.db, id)?.update.is_none());
+        }
+        // Named in the last (here the only) batch, X is reached.
+        rollout::start(ctx, &a.b, plan(&a, &update, vec![batch(&[&x], 0)]))?;
+        assert_eq!(Device::load(ctx.db, x.id())?.update.as_deref(), Some("2"));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn one_order_walks_to_its_last_batch_and_only_then_reaches_x() {
+    // The order A writes (canary, 25 %, everyone and the named C), and one whose middle
+    // batch finds no one left: each batch goes out once the earlier ones are healthy, and
+    // X is offered the update in the last batch only (review M-03).
+    for empty_middle in [false, true] {
+        let (app, a, _, update, _) = Lab::offline_parts().await;
+        let canary = a.child("canary", Role::B);
+        let others: Vec<Agent> = ["first", "second", "third"]
+            .into_iter()
+            .map(|name| a.child(name, Role::B))
+            .collect();
+        let c = canary.child("child", Role::C);
+        let x = a.child("laptop", Role::X);
+        app.tx(move |ctx| {
+            let main: Vec<&Agent> = [&a, &canary, &x].into_iter().chain(&others).collect();
+            for agent in main.iter().copied().chain([&c]) {
+                let mut d = Device::register(ctx, agent.b.clone(), agent.chain.clone())?;
+                if agent.b.role == Role::C {
+                    d.line = Some("test".into());
+                }
+                d.save(ctx)?;
+            }
+            let mut stages = vec![batch(&[&canary], 0)];
+            if empty_middle {
+                stages.extend([batch(&[], 100), batch(&[], 100)]);
+            } else {
+                stages.push(batch(&[], 25));
+            }
+            stages.push(batch(&[&c], 100));
+            let batches = stages.len();
+            rollout::start(ctx, &a.b, plan(&a, &update, stages))?;
+            let mut seen = vec![];
+            for _ in 1..batches {
+                let mut reached = 0;
+                for agent in &main {
+                    if Device::load(ctx.db, agent.id())?.update.is_some() {
+                        assert_ne!(agent.b.role, Role::X, "X waits for the last batch");
+                        reached += 1;
+                        // Healthy on the new version: the next batch may go.
+                        crate::heartbeat::store(ctx, Device::load(ctx.db, agent.id())?, hb(agent))?;
+                    }
+                }
+                seen.push(reached);
+                rollout::tick(ctx, None)?;
+            }
+            assert_eq!(
+                seen,
+                if empty_middle {
+                    vec![1, 5, 5]
+                } else {
+                    vec![1, 2]
+                }
+            );
+            for agent in main.iter().copied().chain([&c]) {
+                assert_eq!(
+                    Device::load(ctx.db, agent.id())?.update.as_deref(),
+                    Some("2")
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_line_reported_after_its_batch_is_handed_the_update_again() {
+    // The last batch names a C while the desk has no line for it (or its B could not read
+    // it then): B gets the hand-over but cannot keep it. Once B reports the line, the
+    // desk hands it over again without waiting for a reconnect (review M-04).
+    let l = Lab::new().await;
+    let b = l.a.child("manager", Role::B);
+    let c = b.child("late", Role::C);
+    let _admin = l.connect(&l.a).await;
+    let mut ws = l.connect(&b).await;
+    let order = plan(&l.a, &l.update, vec![batch(&[&b], 0), batch(&[&c], 100)]);
+    let (admin, child) = (l.a.b.clone(), c.b.clone());
+    let chain = c.chain.clone();
+    l.app
+        .tx(move |ctx| {
+            Device::register(ctx, child, chain)?.save(ctx)?;
+            rollout::start(ctx, &admin, order).map(|_| ())
+        })
+        .await
+        .unwrap();
+    let to = |who: &Agent| {
+        let id = who.id().clone();
+        move |f: &S| matches!(f, S::Rollout { targets, .. } if *targets == [id.clone()])
+    };
+    until(&mut ws, to(&b)).await;
+    let mut events = l.app.events.subscribe();
+    send(&mut ws, D::Heartbeat { hb: hb(&b) }).await;
+    timeout(Duration::from_secs(3), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    l.app.tx(|ctx| rollout::tick(ctx, None)).await.unwrap();
+    until(&mut ws, to(&c)).await;
+    // The report comes some time after the hand-over (one right after it is skipped).
+    l.app
+        .tx(|ctx| rollout::age_hand_overs(ctx, 60))
+        .await
+        .unwrap();
+    let line = hive_proto::ws::CLineReport {
+        c: c.id().clone(),
+        network_name: "hv-late".into(),
+        c_chain: c.chain.clone(),
+        c_line_ip: "10.89.1.2".into(),
+        b_line_ip: "10.89.1.1".into(),
+    };
+    send(&mut ws, D::ReportCLines { lines: vec![line] }).await;
+    until(&mut ws, to(&c)).await;
+}
+
+#[tokio::test]
+async fn a_line_report_hands_over_only_the_lines_it_reports() {
+    // Review P-07: a reconnect hands every waiting device behind the B over again; a line
+    // report only the C devices it names, not the B itself or its other lines.
+    let (app, a, _, update, _) = Lab::offline_parts().await;
+    let b = a.child("worker", Role::B);
+    let first = b.child("first", Role::C);
+    let second = b.child("second", Role::C);
+    let reported = first.id().clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    app.live.lock().unwrap().insert(b.id().clone(), tx);
+    app.tx(move |ctx| {
+        for agent in [&a, &b, &first, &second] {
+            let mut d = Device::register(ctx, agent.b.clone(), agent.chain.clone())?;
+            if agent.b.role == Role::C {
+                d.line = Some("test".into());
+            }
+            d.save(ctx)?;
+        }
+        let order = plan(&a, &update, vec![batch(&[&b, &first, &second], 0)]);
+        rollout::start(ctx, &a.b, order)?;
+        // Right after a hand-over (a B reports all its lines as it reconnects) nothing is
+        // queued again (review Q-04)...
+        rollout::lines_reported(ctx, b.id(), &[first.id().clone()])?;
+        // ...later, only what the report names.
+        rollout::age_hand_overs(ctx, 60)?;
+        rollout::lines_reported(ctx, b.id(), &[first.id().clone()])
+    })
+    .await
+    .unwrap();
+    let targets: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|f| match f {
+            S::Rollout { targets, .. } => Some(targets),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets.len(), 4, "{targets:?}");
+    assert_eq!(targets[3], vec![reported]);
+}
+
+#[tokio::test]
+async fn a_running_rollout_is_replaced_only_on_purpose() {
+    use crate::holds::Outcome;
+    let (app, a, _, update, _) = Lab::offline_parts().await;
+    let first = a.child("first", Role::B);
+    let second = a.child("second", Role::B);
+    app.tx(move |ctx| {
+        for agent in [&a, &first, &second] {
+            Device::register(ctx, agent.b.clone(), agent.chain.clone())?.save(ctx)?;
+        }
+        // The canary gets the update at once; the 100% stage waits for it to be healthy.
+        let plan = canary_plan(&a, &update, &first);
+        assert!(matches!(rollout::start(ctx, &a.b, plan)?, Outcome::Applied));
+        assert_eq!(
+            Device::load(ctx.db, first.id())?.update.as_deref(),
+            Some("2")
+        );
+
+        // A second order while stages remain is refused and changes nothing.
+        let plan = canary_plan(&a, &update, &second);
+        match rollout::start(ctx, &a.b, plan)? {
+            Outcome::Conflict(why) => assert!(why.contains("still in progress"), "{why}"),
+            _ => panic!("a running rollout must not be overwritten silently"),
+        }
+        assert_eq!(
+            Device::load(ctx.db, first.id())?.update.as_deref(),
+            Some("2")
+        );
+        assert!(Device::load(ctx.db, second.id())?.update.is_none());
+
+        // Replacing on purpose stops offering the old plan to devices that have not
+        // installed it, and starts the new one.
+        let mut plan = canary_plan(&a, &update, &second);
+        plan.replace = true;
+        assert!(matches!(rollout::start(ctx, &a.b, plan)?, Outcome::Applied));
+        assert!(Device::load(ctx.db, first.id())?.update.is_none());
+        assert_eq!(
+            Device::load(ctx.db, second.id())?.update.as_deref(),
+            Some("2")
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -769,4 +1095,21 @@ async fn holds_list_is_x_only_pending_only_and_covers_both_kinds() {
     );
     assert!(!l.device(drop_target.id()).await.revoked);
     assert_eq!(query(&mut owner, "/ui/v1/holds", 200).await, json!([]));
+}
+
+#[tokio::test]
+async fn device_views_carry_the_badge_key_so_a_can_revoke_a_c() {
+    let (app, a, _, _, _) = Lab::offline_parts().await;
+    let b = a.child("worker", Role::B);
+    let c = b.child("child", Role::C);
+    app.tx(move |ctx| {
+        for agent in [&a, &b, &c] {
+            Device::register(ctx, agent.b.clone(), agent.chain.clone())?.save(ctx)?;
+        }
+        let d = Device::load(ctx.db, c.id())?;
+        assert_eq!(crate::lights::view(&d, 0).pubkey, Some(c.key.public()));
+        Ok(())
+    })
+    .await
+    .unwrap();
 }

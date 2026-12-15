@@ -83,6 +83,7 @@ pub async fn send(agent: &Agent, t: &Target, letter: Letter) -> anyhow::Result<R
     if let (Some(ip), Some(pc)) = (road_up(agent, t), agent.peers()) {
         match pc.letter(ip, t.port, &letter).await {
             Ok(r) => return Ok(hive_crypto::verify_reply(&r, &t.pubkey, &letter_id)?),
+            Err(e) if crate::peer_client::PeerClient::answered(&e) => return Err(e),
             Err(e) => tracing::info!("road to {} failed ({e}); trying the front desk", t.id),
         }
     }
@@ -123,7 +124,7 @@ pub(crate) async fn relay_exec(
         .await
     {
         Ok(DeskAnswer::Reply { reply, .. }) => reply,
-        Ok(DeskAnswer::Desk(_)) => anyhow::bail!("command submission refused"),
+        Ok(DeskAnswer::Desk(d)) => return Err(relay_exec_refused(d)),
         Err(_) => loop {
             anyhow::ensure!(start.elapsed() < budget, "command result timed out");
             if agent.desk.is_connected()
@@ -173,5 +174,138 @@ pub fn into_result(r: Reply) -> anyhow::Result<serde_json::Value> {
             .error
             .unwrap_or_else(|| crate::dispatch::err(ErrorCode::Internal, "failed"))
             .into())
+    }
+}
+
+fn relay_exec_refused(d: hive_proto::envelope::DeskReply) -> anyhow::Error {
+    match d.error {
+        Some(err) => crate::dispatch::err(err.code, "command submission refused").into(),
+        None => anyhow::anyhow!("command submission refused"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hive_proto::envelope::{DeskReply, ErrorBody};
+
+    #[test]
+    fn relay_exec_refusal_keeps_typed_code_without_echoing_desk_message() {
+        let reply = DeskReply {
+            in_reply_to: hive_crypto::new_nonce(),
+            ok: false,
+            error: Some(ErrorBody {
+                code: ErrorCode::NeedsGrant,
+                message: "desk internal detail".into(),
+            }),
+            result: serde_json::Value::Null,
+        };
+        let err = relay_exec_refused(reply);
+        let typed = err
+            .downcast_ref::<ErrorBody>()
+            .expect("error should retain typed ErrorBody");
+        assert_eq!(typed.code, ErrorCode::NeedsGrant);
+        assert_eq!(typed.message, "command submission refused");
+        assert!(!err.to_string().contains("desk internal detail"));
+
+        let untyped = relay_exec_refused(DeskReply {
+            in_reply_to: hive_crypto::new_nonce(),
+            ok: false,
+            error: None,
+            result: serde_json::Value::Null,
+        });
+        assert!(untyped.downcast_ref::<ErrorBody>().is_none());
+        assert_eq!(untyped.to_string(), "command submission refused");
+    }
+
+    #[tokio::test]
+    async fn send_does_not_fallback_on_typed_peer_error_and_falls_back_otherwise() {
+        use crate::peer_client::fallback_test_harness::{FakePeerMode, FallbackHarness};
+
+        let h = FallbackHarness::new().await;
+
+        // 1) Typed 403 -> final answer, 0 desk calls.
+        h.set_mode(FakePeerMode::Typed403);
+        let t = target(&h.sender, &h.peer_id).unwrap();
+        let letter = build(
+            &h.sender,
+            Recipient::Device(h.peer_id.clone()),
+            Action::StatusGet,
+            &serde_json::json!({}),
+            120,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = send(&h.sender, &t, letter).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ErrorBody>()
+                .expect("typed error expected")
+                .code,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 0);
+
+        // 2) Typed 503 -> final answer, 0 desk calls.
+        h.set_mode(FakePeerMode::Typed503);
+        let t = target(&h.sender, &h.peer_id).unwrap();
+        let letter = build(
+            &h.sender,
+            Recipient::Device(h.peer_id.clone()),
+            Action::StatusGet,
+            &serde_json::json!({}),
+            120,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = send(&h.sender, &t, letter).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ErrorBody>()
+                .expect("typed error expected")
+                .code,
+            ErrorCode::Unavailable
+        );
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 0);
+
+        // 3) Plain-text 502 -> falls back to desk once and returns desk reply.
+        h.set_mode(FakePeerMode::Plain502);
+        let t = target(&h.sender, &h.peer_id).unwrap();
+        let letter = build(
+            &h.sender,
+            Recipient::Device(h.peer_id.clone()),
+            Action::StatusGet,
+            &serde_json::json!({}),
+            120,
+            None,
+            None,
+        )
+        .unwrap();
+        let reply = send(&h.sender, &t, letter).await.unwrap();
+        assert!(reply.ok);
+        assert_eq!(reply.result, serde_json::json!({"via": "desk"}));
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 1);
+
+        // 4) Connection failure -> falls back to desk once and returns desk reply.
+        h.set_mode(FakePeerMode::ConnectionFailed);
+        let t = target(&h.sender, &h.peer_id).unwrap();
+        let letter = build(
+            &h.sender,
+            Recipient::Device(h.peer_id.clone()),
+            Action::StatusGet,
+            &serde_json::json!({}),
+            120,
+            None,
+            None,
+        )
+        .unwrap();
+        let reply = send(&h.sender, &t, letter).await.unwrap();
+        assert!(reply.ok);
+        assert_eq!(reply.result, serde_json::json!({"via": "desk"}));
+        assert_eq!(h.peer_calls(), 0);
+        assert_eq!(h.desk_calls(), 1);
     }
 }

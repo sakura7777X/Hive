@@ -91,10 +91,11 @@ hive revoke-grant all                          # 收回本机发出的所有授�
 ```sh
 hive invite --role B --name "构建机" --ttl 24h
 hive enroll "替换为收到的完整邀请码或工牌码"
-hive web invite --name "我的手机"
+hive web invite --name "我的手机"       # 打印 64 位密钥和网页入口地址
 hive web unban --ip 192.0.2.10
 hive web unban --fingerprint "替换为浏览器指纹"
 hive revoke b02 --reason "设备退役"
+hive update push ./manifest.json --canary b02 --wait 30m  # 推送签名更新（可填本地路径或 https:// 网址）
 hive disconnect-all                     # 通知全网断开道路
 hive reconnect-all                      # 通知全网恢复道路
 hive fallback on                        # 强制打开兜底中继
@@ -111,7 +112,7 @@ hive c list
 hive c remove c07
 ```
 
-`invite` 的角色可选 `X`、`B`、`D`、`S`。有效期默认 24 小时，只能是整小时，最长 30 天。`web unban` 至少给 IP 或浏览器指纹中的一项。`revoke` 吊销设备工牌，和 `revoke-grant` 收回临时授权不是一回事。全网操作不是演示，请勿随意试跑。
+`invite` 的角色可选 `X`、`B`、`D`、`S`。有效期默认 24 小时，只能是整小时，最长 30 天。`web unban` 至少给 IP 或浏览器指纹中的一项。`revoke` 吊销设备工牌，和 `revoke-grant` 收回临时授权不是一回事。`update push` 仅总管 A 可用：必须指定 `--canary`（可多次），之后按“金丝雀 → 25% → 全部”分批，每批健康满 `--wait`（默认 `30m`）再推下一批，最后一批同时计划交给所有在用专线设备的上级转交（上级离线或还没报上专线时，等它报上来再转交）；有推送还没走完时要加 `--replace` 才能替换。全网操作不是演示，请勿随意试跑。
 
 专线码里包含这条线的共享密码。领工牌只能用一次，但密码在整条线存续期间都有效。怀疑泄露时，请拆掉这条线再重新邀请。
 

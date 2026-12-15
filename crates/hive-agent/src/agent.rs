@@ -117,6 +117,10 @@ pub struct Agent {
     pub(crate) local_bound: AtomicBool,
     pub(crate) confirmed: AtomicBool,
     pub(crate) installing: tokio::sync::Mutex<()>,
+    /// Held by the one background task that keeps asking about a waiting enrollment.
+    pub(crate) enroll_asker: tokio::sync::Mutex<()>,
+    /// Wakes that task early (a new code was entered).
+    pub(crate) enroll_kick: tokio::sync::Notify,
     pub(crate) update_ready: tokio::sync::Notify,
     pub(crate) rollback_order: Option<hive_proto::Nonce>,
     pub(crate) update_key: Option<hive_proto::PublicKey>,
@@ -131,13 +135,48 @@ pub struct Agent {
     peers: RwLock<Option<PeerClient>>,
     settings: RwLock<LocalSettings>,
     next_note: AtomicU64,
+    /// The state folder's lock, held as long as this agent lives (see `open`).
+    _writer: std::fs::File,
+}
+
+/// Another process keeps this state folder: the service (or a previous run still
+/// stopping), or a tool working without the service.
+#[derive(Debug)]
+pub struct StateInUse;
+
+impl std::fmt::Display for StateInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another Hive agent process is using this device's state; try again shortly")
+    }
+}
+
+impl std::error::Error for StateInUse {}
+
+/// Lock the state folder for this process, or `StateInUse`.
+fn take_state(paths: &Paths) -> anyhow::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.writer_lock())?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(StateInUse.into()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 impl Agent {
+    /// Open this device's state for this process, which then keeps it alone until the agent
+    /// is dropped: one process at a time reads and changes the identity, so nothing reads
+    /// a request, and saves it back over a newer one another process saved meanwhile
+    /// (review Q-01). `StateInUse` when another process keeps it. Reading only (`hive-agent
+    /// status`) goes through `Identity::peek` instead.
     pub fn open(cfg: AgentConfig) -> anyhow::Result<Arc<Self>> {
         crate::tls::install_provider();
         let paths = Paths::resolve(&cfg);
         paths.prepare()?;
+        let writer = take_state(&paths)?;
         let store = Store::open(&paths.database())?;
         let identity = Identity::load(&paths)?;
         let revocations = std::fs::read_to_string(paths.revocations())
@@ -186,6 +225,8 @@ impl Agent {
             local_bound: AtomicBool::new(false),
             confirmed: AtomicBool::new(false),
             installing: tokio::sync::Mutex::new(()),
+            enroll_asker: tokio::sync::Mutex::new(()),
+            enroll_kick: tokio::sync::Notify::new(),
             update_ready: tokio::sync::Notify::new(),
             rollback_order: crate::startup::rollback_order(),
             update_key: crate::update::BUILTIN_UPDATE_KEY
@@ -198,14 +239,38 @@ impl Agent {
             peers: RwLock::new(None),
             settings: RwLock::new(settings),
             next_note: AtomicU64::new(1),
+            _writer: writer,
             cfg,
             paths,
             store,
         });
+        // Taken as read, not saved again: opening must never write (a `status` run next to
+        // the service would put back what it read over what the service saved since, review
+        // P-02), and a record an older version wrote stays as it was until the next real
+        // change (an automatic rollback finds its own layout, review P-05).
         if let Some(id) = identity {
-            agent.set_identity(id);
+            agent.activate_identity(id);
         }
         Ok(agent)
+    }
+
+    /// `open` for the service: while another process still keeps the state (a previous
+    /// run stopping, a tool working without the service), wait for it instead of giving up,
+    /// so the service never runs next to another writer and never exits over it.
+    pub async fn open_service(cfg: AgentConfig) -> anyhow::Result<Arc<Self>> {
+        let mut told = false;
+        loop {
+            match Self::open(cfg.clone()) {
+                Err(e) if e.downcast_ref::<StateInUse>().is_some() => {
+                    if !told {
+                        tracing::warn!("waiting for another process to release the state");
+                        told = true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                other => return other,
+            }
+        }
     }
 
     pub fn identity(&self) -> Option<Identity> {

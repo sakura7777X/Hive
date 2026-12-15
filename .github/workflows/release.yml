@@ -4,8 +4,10 @@
 # One-time setup (see deploy/README.md):
 #   - secret   HIVE_UPDATE_SEED        private seed from `hive-release keygen`
 #   - variable HIVE_UPDATE_PUBKEY      its public key (compiled into every agent)
-#   - variable HIVE_RELEASE_BASE_URL   where devices download the files; leave unset to use
-#                                      this release's GitHub download URL (needs a public repo)
+#   - variable HIVE_RELEASE_BASE_URL   root URL where release folders live (e.g.
+#                                      https://<domain>/releases); CI appends /<tag>
+#                                      automatically. Leave unset to use this release's
+#                                      GitHub download URL (needs a public repo)
 name: Release
 
 on:
@@ -20,7 +22,23 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  # The manifest takes its version from the tag, the programs report Cargo.toml's: a tag
+  # that does not match would make every device report the old version after updating
+  # (and the desk would treat that as a failed update). Found while preparing the trial run.
+  version:
+    name: Tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          test "${GITHUB_REF_NAME#v}" = "$cargo_version" || {
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_version"; exit 1; }
+
   agent:
+    needs: [version]
     name: Programs (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -78,6 +96,7 @@ jobs:
           if-no-files-found: error
 
   desktop:
+    needs: [version]
     name: Desktop app (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -132,7 +151,11 @@ jobs:
           set -euo pipefail
           test -n "$HIVE_UPDATE_SEED" || { echo "set the repository secret HIVE_UPDATE_SEED"; exit 1; }
           version="${GITHUB_REF_NAME#v}"
-          base="${BASE_URL:-https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}}"
+          if [ -n "$BASE_URL" ]; then
+            base="${BASE_URL%/}/${GITHUB_REF_NAME}"
+          else
+            base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          fi
           args=()
           for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin; do
             ext=""; [ "$t" = "x86_64-pc-windows-msvc" ] && ext=".exe"

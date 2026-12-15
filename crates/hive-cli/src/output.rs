@@ -13,6 +13,33 @@ fn text(v: &Value) -> String {
     }
 }
 
+const DEVICE_STATUS: &[(&str, &str)] = &[
+    ("pending", "待批准"),
+    ("active", "在用"),
+    ("disconnected", "道路已断开"),
+    ("revoked", "已吊销"),
+];
+const INBOX_STATE: &[(&str, &str)] = &[
+    ("pending", "待处理"),
+    ("approved", "已批准"),
+    ("denied", "已拒绝"),
+    ("expired", "已过期"),
+];
+
+/// The list with one status word per row shown in Chinese (unknown words stay as they are;
+/// `--json` output is never translated).
+fn localized(list: &Value, field: &str, words: &[(&str, &str)]) -> Value {
+    let mut list = list.clone();
+    for item in list.as_array_mut().into_iter().flatten() {
+        if let Some(v) = item.pointer_mut(field)
+            && let Some((_, zh)) = words.iter().find(|(en, _)| v.as_str() == Some(en))
+        {
+            *v = Value::String((*zh).into());
+        }
+    }
+    list
+}
+
 fn rows(list: &Value, fields: &[&str]) -> Result<()> {
     let items = list.as_array().context("管家没有返回列表")?;
     if items.is_empty() {
@@ -32,6 +59,18 @@ fn rows(list: &Value, fields: &[&str]) -> Result<()> {
         println!("{}", columns.join("  "));
     }
     Ok(())
+}
+
+fn wait_text(secs: u64) -> String {
+    if secs.is_multiple_of(86_400) {
+        format!("{} 天", secs / 86_400)
+    } else if secs.is_multiple_of(3_600) {
+        format!("{} 小时", secs / 3_600)
+    } else if secs.is_multiple_of(60) {
+        format!("{} 分钟", secs / 60)
+    } else {
+        format!("{secs} 秒")
+    }
 }
 
 /// Why the last enrollment ended without a badge, from a `LocalStatus`.
@@ -82,7 +121,10 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
         ),
         Devices => {
             println!("设备编号  名称  状态或缓存地址");
-            rows(v, &["/device_id", "/meta/name|/name", "/status|/ipv4"])?;
+            rows(
+                &localized(v, "/status", DEVICE_STATUS),
+                &["/device_id", "/meta/name|/name", "/status|/ipv4"],
+            )?;
         }
         Ps { .. } => {
             println!("PID  进程名  CPU(%)  内存(字节)");
@@ -98,7 +140,7 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
         Inbox => {
             println!("编号  状态  申请方  接收方  文字或权限  时长(秒)  原因");
             rows(
-                v,
+                &localized(v, "/state", INBOX_STATE),
                 &[
                     "/id",
                     "/state",
@@ -136,7 +178,10 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
             }
         }
         Web(crate::Web::Invite { .. }) => {
-            println!("{}", v["key"].as_str().context("缺少登录密钥")?)
+            println!("{}", v["key"].as_str().context("缺少登录密钥")?);
+            if let Some(url) = v["entry_url"].as_str() {
+                println!("网页入口：{url}");
+            }
         }
         Invite { .. } | C(Line::Add { .. }) | AppointRequest { .. } => {
             println!("{}", v["code"].as_str().context("缺少返回码")?)
@@ -162,7 +207,45 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
                 );
             }
         }
-        DisconnectAll | ReconnectAll => println!("已发出通知"),
+        // The desk tells every other device; this one's road is left as it is (review of the
+        // real-network test: "disconnect-all" did not stop A's own road).
+        DisconnectAll => println!(
+            "已通知其他设备断开道路（和前台的联系保留，可用 hive reconnect-all 恢复）；本机道路没动，要断开本机请再执行 hive road stop"
+        ),
+        ReconnectAll => println!("已通知其他设备恢复道路"),
+        Update(crate::Update::Push { canary, wait, .. }) => {
+            let version = text(&v["version"]);
+            let ids = |key: &str| {
+                v[key]
+                    .as_array()
+                    .map(|a| a.iter().map(text).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            };
+            println!(
+                "已开始推送 {version}：先给 {} 台金丝雀；每批健康 {}后，再推 25% 的主网设备，最后推全部（你自己的设备只在最后一批收到提示）",
+                canary.len(),
+                wait_text(*wait)
+            );
+            let lines = ids("lines");
+            if !lines.is_empty() {
+                println!(
+                    "最后一批计划交给 {} 台专线设备的上级转交（上级离线或还没报上这条专线时，等它报上来再转交）：{}",
+                    lines.len(),
+                    lines.join("、")
+                );
+            }
+            let left_out = ids("lines_without_package");
+            if !left_out.is_empty() {
+                println!(
+                    "注意：清单里没有精简版，{} 台专线设备这次不会更新：{}",
+                    left_out.len(),
+                    left_out.join("、")
+                );
+            }
+            for w in v["warnings"].as_array().into_iter().flatten() {
+                println!("注意：{}", text(w));
+            }
+        }
         // Accepted is not done: the rekey runs in the background (review G-08).
         Rekey { .. } => match v["result"]["held_id"].as_u64() {
             Some(id) => println!(

@@ -95,6 +95,12 @@ impl Config {
     pub fn path(&self) -> PathBuf {
         self.data_dir.join("hive.db")
     }
+    /// The hidden web entry, `<public_url>/_p/<entry_token>/` (what a new browser opens).
+    pub fn entry_url(&self) -> Result<Url> {
+        Ok(self
+            .public_url
+            .join(&format!("/_p/{}/", self.web.entry_token))?)
+    }
     fn validate(&self) -> Result<()> {
         ensure!(self.listen.ip().is_loopback() && self.road.rpc_portal.ip().is_loopback());
         ensure!(self.public_url.scheme() == "https" && self.public_url.host().is_some());

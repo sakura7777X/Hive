@@ -49,6 +49,10 @@ impl Paths {
     pub fn identity(&self) -> PathBuf {
         self.state.join("identity.json")
     }
+    /// Locked by the one process that keeps this state folder (see `Agent::open`).
+    pub fn writer_lock(&self) -> PathBuf {
+        self.state.join("agent.lock")
+    }
     pub fn chain(&self) -> PathBuf {
         self.state.join("chain.json")
     }
@@ -94,6 +98,9 @@ impl Paths {
             std::fs::create_dir_all(d)?;
         }
         harden_dir(&self.state);
+        // EasyTier writes its configs and pass cards (credentials.json) here with its own
+        // umask; keep the directory owner-only as a second fence (0755 on the real servers).
+        harden_dir(&self.et_work());
         Ok(())
     }
 }
@@ -207,8 +214,14 @@ fn windows_is_elevated() -> bool {
 
 /// Write a file atomically with owner-only permissions.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension("tmp-write");
-    std::fs::write(&tmp, data)?;
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(data)?;
+    // On disk before it takes the old file's place: after a power cut the name holds the
+    // old contents or the new ones, never a half-written or empty file.
+    file.sync_all()?;
+    drop(file);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

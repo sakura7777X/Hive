@@ -261,20 +261,12 @@ async fn handle_inner(
     match env.action {
         Action::StatusGet => {
             check(agent, opened, id, me, Capability::View)?;
-            let metrics = agent
-                .last_metrics
-                .lock()
-                .ok()
-                .and_then(|m| m.clone())
-                .unwrap_or_default();
-            let hb = agent.heartbeat(metrics).await;
-            Ok((serde_json::to_value(hb).unwrap_or_default(), None))
+            Ok((crate::ops::own_status(agent).await, None))
         }
         Action::PsList => {
             check(agent, opened, id, me, Capability::View)?;
             let p: PsParams = params(&env.params).unwrap_or(PsParams { limit: None });
-            let limit = p.limit.unwrap_or(50).min(500) as usize;
-            let list = tokio::task::spawn_blocking(move || crate::exec::process_list(limit))
+            let list = crate::ops::own_processes(p.limit)
                 .await
                 .map_err(|_| err(ErrorCode::Internal, "process list failed"))?;
             Ok((serde_json::to_value(list).unwrap_or_default(), None))

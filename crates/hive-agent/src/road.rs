@@ -676,12 +676,20 @@ mod tests {
         assert_eq!(audit[0].kind, AuditKind::RoadPorts);
         assert_eq!(audit[0].actor.as_ref(), Some(&id));
         assert_eq!(audit[0].summary, "road ports: tcp 3389,8080 udp 3389");
-        let reopened = crate::agent::Agent::open(agent.cfg.clone()).unwrap();
-        assert_eq!(reopened.road.open_ports(), saved.road_open);
+        // What the next start reads back, as `Agent::open` does (a second agent cannot
+        // open the state while this one keeps it): the same ports, and none once the
+        // local port moves onto one of them.
+        let stored: LocalSettings =
+            serde_json::from_str(&agent.store.kv_get("settings").unwrap().unwrap()).unwrap();
+        let reopened = normalize_ports(&agent.cfg, &stored.road_open).unwrap_or_default();
+        assert_eq!(reopened, saved.road_open);
         let mut moved = agent.cfg.clone();
         moved.local_port = 3389;
-        let moved = crate::agent::Agent::open(moved).unwrap();
-        assert!(moved.road.open_ports().is_empty());
+        assert!(
+            normalize_ports(&moved, &stored.road_open)
+                .unwrap_or_default()
+                .is_empty()
+        );
 
         road.stop().await;
         let mut clear = saved;

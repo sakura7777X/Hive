@@ -34,6 +34,7 @@ mod lifecycle_tests;
 #[cfg(feature = "manage")]
 pub mod lines;
 pub mod local_api;
+pub mod logfile;
 pub mod ops;
 pub mod outgoing;
 pub mod paths;

@@ -101,6 +101,10 @@ pub struct DeviceView {
     /// How it joins the road (D-24); `None` before its first assignment.
     #[serde(default)]
     pub road_join: Option<crate::net::RoadJoin>,
+    /// The device's public key from its badge (public, like the badge itself). A needs it
+    /// to sign a revocation for a C, which is not in A's peer directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey: Option<crate::keys::PublicKey>,
     /// Extra ports it opened on the road (its own local settings, D-24).
     #[serde(default)]
     pub open_ports: crate::net::OpenPorts,

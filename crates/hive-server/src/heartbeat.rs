@@ -43,7 +43,7 @@ pub fn store(ctx: &mut Ctx, mut d: Device, h: Heartbeat) -> Result<()> {
     if disk_full(&h.metrics) && !d.hb.as_ref().is_some_and(|v| disk_full(&v.metrics)) {
         ctx.notify(
             "disk",
-            "Disk usage above 90%",
+            "磁盘用量超过 90%",
             Some(d.id()),
             NotifyLevel::Warning,
         )?;
@@ -51,7 +51,7 @@ pub fn store(ctx: &mut Ctx, mut d: Device, h: Heartbeat) -> Result<()> {
     if skew(&h) && !d.hb.as_ref().is_some_and(skew) {
         ctx.notify(
             "clock",
-            "Clock skew exceeds 30 seconds",
+            "时钟误差超过 30 秒",
             Some(d.id()),
             NotifyLevel::Warning,
         )?;
@@ -83,7 +83,7 @@ pub fn alerts(ctx: &mut Ctx) -> Result<()> {
             });
             ctx.notify(
                 "device_red",
-                "No heartbeat for three minutes",
+                "超过 3 分钟没有心跳",
                 Some(d.id()),
                 NotifyLevel::Warning,
             )?;

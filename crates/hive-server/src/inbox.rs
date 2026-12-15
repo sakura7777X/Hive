@@ -74,7 +74,7 @@ pub fn record(ctx: &mut Ctx, o: &OpenedLetter, to: &Device) -> Result<()> {
             ensure!(get::<InboxItem>(ctx.db, "inbox", r.id.as_str())?.is_none());
             ctx.notify(
                 "request",
-                "New access request",
+                "新的权限申请",
                 Some(&r.from),
                 NotifyLevel::Warning,
             )?;

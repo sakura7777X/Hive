@@ -70,7 +70,7 @@ fn newer(candidate: &str) -> bool {
     newer_than(candidate, AGENT_VERSION)
 }
 
-fn newer_than(candidate: &str, current: &str) -> bool {
+pub(crate) fn newer_than(candidate: &str, current: &str) -> bool {
     let (Ok(next), Ok(running)) = (Version::parse(candidate), Version::parse(current)) else {
         return false;
     };

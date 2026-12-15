@@ -164,7 +164,12 @@ pub(crate) fn apply(agent: &Agent, resp: LineSyncResponse) {
             agent.set_identity(id);
         }
     }
+    let named = agent.store.kv_get("manager_name").ok().flatten().as_deref()
+        == Some(resp.manager_name.as_str());
     let _ = agent.store.kv_set("manager_name", &resp.manager_name);
+    if !named {
+        crate::enroll::pin_manager(agent); // show B's name, not its id, in `hive devices`
+    }
     if let Some(offer) = resp.update_offer {
         let _ = crate::update::accept(agent, offer);
     }

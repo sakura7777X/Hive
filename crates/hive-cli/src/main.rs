@@ -5,6 +5,7 @@ mod files;
 mod mcp;
 mod output;
 mod root;
+mod update;
 
 use std::path::{Path, PathBuf};
 
@@ -108,6 +109,9 @@ enum Command {
         #[arg(long)]
         reason: String,
     },
+    /// 推送或管理软件更新
+    #[command(subcommand)]
+    Update(Update),
     /// 通知所有设备断开道路
     DisconnectAll,
     /// 通知所有设备恢复道路
@@ -184,6 +188,24 @@ enum Web {
         ip: Option<std::net::IpAddr>,
         #[arg(long)]
         fingerprint: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Update {
+    /// 推送已签名的更新清单
+    Push {
+        /// manifest.json 本地路径或 https:// 网址
+        manifest: String,
+        /// 先推给哪台金丝雀设备（必填，可多次指定，支持 me）
+        #[arg(long, required = true)]
+        canary: Vec<String>,
+        /// 每一批健康多久后再推下一批（金丝雀 → 25% → 全部），默认 30m
+        #[arg(long, default_value = "30m", value_parser = access::seconds)]
+        wait: u64,
+        /// 替换正在进行的推送（不加时，有推送在进行就拒绝）
+        #[arg(long)]
+        replace: bool,
     },
 }
 
@@ -297,6 +319,12 @@ impl Command {
                 )
                 .await
             }
+            Self::Update(Update::Push {
+                manifest,
+                canary,
+                wait,
+                replace,
+            }) => update::push(api, manifest, canary, *wait, *replace).await,
             Self::DisconnectAll | Self::ReconnectAll => {
                 let action = if matches!(self, Self::DisconnectAll) {
                     Action::NetDisconnect
@@ -491,6 +519,48 @@ mod tests {
         assert!(Cli::try_parse_from(["hive", "held", "release", "1"]).is_ok());
         assert!(Cli::try_parse_from(["hive", "held", "drop", "2"]).is_ok());
         assert!(Cli::try_parse_from(["hive", "held", "release", "abc"]).is_err());
+        // A rollout always starts with a canary.
+        assert!(Cli::try_parse_from(["hive", "update", "push", "manifest.json"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "hive",
+                "update",
+                "push",
+                "manifest.json",
+                "--canary",
+                "b02",
+                "--replace"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hive",
+                "update",
+                "push",
+                "manifest.json",
+                "--canary",
+                "b02",
+                "--canary",
+                "me",
+                "--wait",
+                "2h"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hive",
+                "update",
+                "push",
+                "manifest.json",
+                "--canary",
+                "b02",
+                "--wait",
+                "0m"
+            ])
+            .is_err()
+        );
         assert_eq!(invite_hours("2d").unwrap(), 48);
         assert!(invite_hours("90m").is_err());
     }

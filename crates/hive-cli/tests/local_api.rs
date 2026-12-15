@@ -141,6 +141,36 @@ fn canned(r: &Recorded, refused: &AtomicI64) -> Response {
                 .into_response();
         }
         "/cli/v1/exec" => return exec_stream(&r.json()),
+        "/cli/v1/rollout" => {
+            let req = r.json();
+            let manifest: hive_proto::signed::Signed<hive_proto::release::ReleaseManifest> =
+                serde_json::from_value(req["manifest"].clone()).unwrap();
+            let version = manifest.decode_unverified().unwrap().version;
+            let canary = |name: &str| {
+                req["canary"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|d| d == name))
+            };
+            if canary("busy") && req["replace"] != true {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"code":"conflict",
+                        "message":"Rollout of 0.1.0 (order ord-0) is still in progress; replace it explicitly to start a new one"})),
+                )
+                    .into_response();
+            }
+            let (lines, left_out, warnings) = if canary("nopkg") {
+                (
+                    json!([]),
+                    json!(["c02"]),
+                    json!(["金丝雀 nopkg 的平台未知，请确认清单里有它能用的包"]),
+                )
+            } else {
+                (json!(["c01", "c02"]), json!([]), json!([]))
+            };
+            json!({"order_id": "ord-1", "version": version, "lines": lines,
+                "lines_without_package": left_out, "warnings": warnings, "result": null})
+        }
         "/cli/v1/desk" if r.json()["action"] == "road.rekey" => {
             match r.json()["params"]["admission"].as_str() {
                 Some("shared") => json!({"ok":false,"error":{"code":"conflict",
@@ -166,6 +196,14 @@ fn exec_stream(request: &Value) -> Response {
     let exit = json!({"t":"exit","result":result});
     match request["target"].as_str().unwrap() {
         "error" => return "{\"t\":\"error\",\"message\":\"failed\"}\n".into_response(),
+        "denied" => {
+            return "{\"t\":\"error\",\"code\":\"needs_grant\",\"message\":\"secret-ish\"}\n"
+                .into_response();
+        }
+        "forbidden" => {
+            return "{\"t\":\"error\",\"code\":\"forbidden\",\"message\":\"secret-ish\"}\n"
+                .into_response();
+        }
         "short" => return "{\"t\":\"started\",\"pid\":12}\n".into_response(),
         "relay" => return exit.to_string().into_response(),
         _ => (),
@@ -257,6 +295,49 @@ async fn both_exec_paths_and_stream_failures() {
         let out = api.run(&["exec", dev, "--", "df"], 1).await;
         assert!(out.stdout.is_empty() && !out.stderr.is_empty());
     }
+    // A refusal says what to do next and never echoes the agent's message.
+    let out = api.run(&["exec", "denied", "--", "df"], 1).await;
+    let err = String::from_utf8(out.stderr).unwrap();
+    let expected_hint = "hive request denied --exec --ttl 1h --reason \"<原因>\"";
+    assert!(err.contains("没有在 denied 上执行命令的权限"), "{err}");
+    assert!(err.contains(expected_hint), "{err}");
+    assert!(!err.contains("secret-ish"), "{err}");
+
+    // A policy prohibition does not suggest requesting a grant.
+    let out = api.run(&["exec", "forbidden", "--", "df"], 1).await;
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("没有在 forbidden 上执行命令的权限"), "{err}");
+    assert!(!err.contains("hive request"), "{err}");
+    assert!(!err.contains("secret-ish"), "{err}");
+}
+
+#[tokio::test]
+async fn exec_needs_grant_hint_is_accepted_by_request_validation() {
+    let mut api = Fake::start().await;
+    let out = api.run(&["exec", "denied", "--", "df"], 1).await;
+    api.take(Method::POST, "/cli/v1/exec");
+    let err = String::from_utf8(out.stderr).unwrap();
+    let start = err
+        .find("hive request ")
+        .expect("needs_grant error must include a request example");
+    let after = &err[start + "hive ".len()..];
+    let end = after
+        .find(" 申请")
+        .expect("needs_grant example should end before ' 申请'");
+    let args: Vec<String> = after[..end]
+        .split_whitespace()
+        .map(|s| s.trim_matches('"').to_owned())
+        .collect();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    api.run(&arg_refs, 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/ui/v1/requests").json(),
+        json!({
+            "to": "denied",
+            "kind": { "kind": "access", "scopes": ["exec"], "ttl_secs": 3600 },
+            "reason": "<原因>"
+        })
+    );
 }
 
 #[tokio::test]
@@ -299,6 +380,16 @@ async fn approval_checks_prefix_and_scope_before_posting() {
             "to":"b02","kind":{"kind":"access","scopes":["exec","files.read"],"ttl_secs":7200},"reason":"test"
         })
     );
+    // Tables say the state in Chinese; --json keeps the wire words.
+    let table = String::from_utf8(api.run(&["inbox"], 0).await.stdout).unwrap();
+    assert!(table.contains("abc1full  待处理  b03  b02"), "{table}");
+    let raw = api.run(&["--json", "inbox"], 0).await.stdout;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).unwrap()[0]["state"],
+        "pending"
+    );
+    api.take(Method::GET, "/ui/v1/inbox");
+    api.take(Method::GET, "/ui/v1/inbox");
     for args in [
         &["approve", "abc"][..],
         &["approve", "abc1", "--scopes", "shell"],
@@ -577,4 +668,131 @@ async fn held_list_release_drop_and_refusal() {
     let out = api.run(&["held", "release", "9"], 1).await;
     api.take(Method::POST, "/ui/v1/holds/9");
     assert!(String::from_utf8(out.stderr).unwrap().contains("b02"));
+}
+
+#[tokio::test]
+async fn update_push_handles_local_manifest_canary_wait_replace_json_and_non_https() {
+    let mut api = Fake::start().await;
+    let key = hive_crypto::DeviceKey::generate();
+    let manifest = key.sign(&hive_proto::release::ReleaseManifest {
+        v: 1,
+        version: "0.1.1".into(),
+        published_at: 1_700_000_000,
+        easytier_version: "2.6.4".into(),
+        notes: "bugfix".into(),
+        artifacts: vec![],
+    });
+    let manifest_json = serde_json::to_value(&manifest).unwrap();
+    std::fs::write(
+        api.dir.path().join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // No canary, no rollout: clap refuses before the agent is asked.
+    let out = api.run(&["update", "push", "manifest.json"], 2).await;
+    assert!(String::from_utf8(out.stderr).unwrap().contains("--canary"));
+    assert!(api.calls.is_empty());
+
+    // Canaries (including `me`) and a custom `--wait`; the C devices ride in the last batch.
+    let out = api
+        .run(
+            &[
+                "update",
+                "push",
+                "manifest.json",
+                "--canary",
+                "b02",
+                "--canary",
+                "me",
+                "--wait",
+                "10m",
+            ],
+            0,
+        )
+        .await;
+    api.take(Method::GET, "/ui/v1/local");
+    assert_eq!(
+        api.take(Method::POST, "/cli/v1/rollout").json(),
+        json!({"manifest": manifest_json, "canary": ["b02", "x01"], "wait_secs": 600, "replace": false})
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        "已开始推送 0.1.1：先给 2 台金丝雀；每批健康 10 分钟后，再推 25% 的主网设备，最后推全部（你自己的设备只在最后一批收到提示）\n\
+         最后一批计划交给 2 台专线设备的上级转交（上级离线或还没报上这条专线时，等它报上来再转交）：c01、c02"
+    );
+
+    // Missing compact package and an unknown platform are said out loud.
+    let out = api
+        .run(&["update", "push", "manifest.json", "--canary", "nopkg"], 0)
+        .await;
+    api.take(Method::POST, "/cli/v1/rollout");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("清单里没有精简版，1 台专线设备这次不会更新"),
+        "{text}"
+    );
+    assert!(text.contains("注意：金丝雀 nopkg 的平台未知"), "{text}");
+
+    // A rollout in progress is kept unless `--replace` is given.
+    let out = api
+        .run(&["update", "push", "manifest.json", "--canary", "busy"], 1)
+        .await;
+    api.take(Method::POST, "/cli/v1/rollout");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("still in progress"), "{err}");
+    api.run(
+        &[
+            "update",
+            "push",
+            "manifest.json",
+            "--canary",
+            "busy",
+            "--replace",
+        ],
+        0,
+    )
+    .await;
+    assert_eq!(
+        api.take(Method::POST, "/cli/v1/rollout").json()["replace"],
+        true
+    );
+
+    // `--json` outputs raw JSON on stdout without extra text.
+    let out = api
+        .run(
+            &[
+                "--json",
+                "update",
+                "push",
+                "manifest.json",
+                "--canary",
+                "b02",
+            ],
+            0,
+        )
+        .await;
+    assert!(out.stderr.is_empty());
+    api.take(Method::POST, "/cli/v1/rollout");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["lines"],
+        json!(["c01", "c02"])
+    );
+
+    // Non-HTTPS URLs are refused locally before contacting the agent.
+    for url in [
+        "http://example.invalid/manifest.json",
+        "ftp://example.invalid/manifest.json",
+        "file:///tmp/manifest.json",
+    ] {
+        let out = api
+            .run(&["update", "push", url, "--canary", "b02"], 1)
+            .await;
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8(out.stderr).unwrap().contains("https://"),
+            "{url}"
+        );
+        assert!(api.calls.is_empty());
+    }
 }

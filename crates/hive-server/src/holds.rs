@@ -30,6 +30,8 @@ pub enum Outcome {
     Applied,
     Held(u64),
     Incompatible(Vec<String>),
+    /// Refused because of the current state; the text is safe to show (no secrets).
+    Conflict(String),
 }
 
 /// Pending holds, oldest first, projected into `HeldItem` (no signed docs, signatures or secrets).
@@ -102,11 +104,11 @@ pub fn hold_rekey(
     )?;
     let id = ctx.db.last_insert_rowid() as u64;
     let action = match params.admission {
-        None => "Road rekey",
-        Some(RoadAdmission::Credential) => "Rekey with pass cards",
-        Some(RoadAdmission::Shared) => "Rekey with shared password",
+        None => "换锁",
+        Some(RoadAdmission::Credential) => "换锁并改用过路卡",
+        Some(RoadAdmission::Shared) => "换锁并改用共享密码",
     };
-    let title = format!("{action} held #{id}");
+    let title = format!("{action}已拦下，等本人放行（#{id}）");
     ctx.notify("held", &title, None, NotifyLevel::Critical)?;
     ctx.audit(AuditKind::Rekey, Some(actor), None, &title)?;
     Ok(Outcome::Held(id))

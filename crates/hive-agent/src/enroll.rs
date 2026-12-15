@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use hive_crypto::{RevocationSet, verify_by, verify_chain};
 use hive_proto::badge::BadgeChain;
+use hive_proto::envelope::{ErrorBody, ErrorCode};
 use hive_proto::ids::{DeviceId, Nonce, Platform, Role};
 use hive_proto::invite::{
     APPOINT_REQUEST_PREFIX, AppointRequest, BADGE_CODE_PREFIX, BadgeCode, C_INVITE_CODE_PREFIX,
@@ -54,27 +55,66 @@ pub async fn standalone(
     }
 }
 
+/// `hive-agent appoint-request`: made by the running service when there is one, the one
+/// process that keeps the identity, so a separate process never saves over what the
+/// service holds (review P-02). Without a service, made here.
+pub async fn standalone_appoint(
+    cfg: crate::config::AgentConfig,
+    name: String,
+) -> anyhow::Result<String> {
+    let addr = (std::net::Ipv4Addr::LOCALHOST, cfg.local_port);
+    match tokio::net::TcpStream::connect(addr).await {
+        Ok(io) => {
+            let token = std::fs::read_to_string(crate::paths::Paths::resolve(&cfg).local_token())?;
+            let body = serde_json::to_vec(&serde_json::json!({ "name": name }))?;
+            let answer = local_post(io, token.trim(), "/cli/v1/appoint-request", body)
+                .await
+                .map_err(|_| anyhow::anyhow!("the running service could not make the request"))?;
+            let answer: serde_json::Value = serde_json::from_slice(&answer)?;
+            answer["code"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("invalid service response"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            appoint_request(&Agent::open(cfg)?, &name)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// POST `body` (JSON) to the running service's local API and return the answer's body.
+async fn local_post(
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    token: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> anyhow::Result<bytes::Bytes> {
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+    tokio::spawn(connection);
+    let req = http::Request::post(path)
+        .header(http::header::HOST, "127.0.0.1")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Full::new(bytes::Bytes::from(body)))?;
+    let resp = sender.send_request(req).await?;
+    anyhow::ensure!(resp.status().is_success(), "request rejected");
+    Ok(Limited::new(resp.into_body(), 2 << 20)
+        .collect()
+        .await
+        .map_err(|_| anyhow::anyhow!("invalid service response"))?
+        .to_bytes())
+}
+
 pub(crate) async fn live(
     io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     token: &str,
     code: String,
 ) -> anyhow::Result<EnrollOutcome> {
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
-    tokio::spawn(connection);
-    let req = http::Request::post("/ui/v1/local/enroll")
-        .header(http::header::HOST, "127.0.0.1")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Full::new(bytes::Bytes::from(serde_json::to_vec(
-            &LocalEnrollBody { code },
-        )?)))?;
-    let resp = sender.send_request(req).await?;
-    anyhow::ensure!(resp.status().is_success(), "enrollment rejected");
-    let bytes = Limited::new(resp.into_body(), 2 << 20)
-        .collect()
+    let body = serde_json::to_vec(&LocalEnrollBody { code })?;
+    let bytes = local_post(io, token, "/ui/v1/local/enroll", body)
         .await
-        .map_err(|_| anyhow::anyhow!("invalid service response"))?
-        .to_bytes();
+        .map_err(|e| e.context("enrollment rejected"))?;
     let status: LocalStatus = serde_json::from_slice(&bytes)?;
     Ok(if status.enrolled {
         EnrollOutcome::Done
@@ -238,7 +278,8 @@ fn install_unless_joined(agent: &Agent, id: Identity) -> anyhow::Result<()> {
 }
 
 fn waiting_for(id: &Identity, invite_id: &Nonce) -> bool {
-    matches!(&id.pending, Some(Pending::Main { invite_id: i, .. }) if i == invite_id)
+    matches!(&id.pending,
+        Some(Pending::Main { invite_id: i, .. } | Pending::Line { invite_id: i, .. }) if i == invite_id)
 }
 
 /// Where an enrollment stands for a poll that is no longer the one waiting: joined, ended
@@ -282,8 +323,9 @@ fn end_enrollment(
     settled(&id)
 }
 
-/// Install the badge, but only while this request is still the one waiting: a late answer
-/// about a replaced code must not overwrite the newer one.
+/// Install the badge (main network, or a C's line with no `assignments`), but only while
+/// this request is still the one waiting: a late answer about a replaced code must not
+/// overwrite the newer one.
 async fn finish_main(
     agent: &Arc<Agent>,
     invite_id: &Nonce,
@@ -295,6 +337,10 @@ async fn finish_main(
         .read()
         .map(|s| s.clone())
         .unwrap_or_default();
+    let lapsed = chain
+        .leaf()
+        .and_then(|b| b.decode_unverified().ok())
+        .is_some_and(|b| b.valid_until < crate::now());
     let mut refused = None;
     let installed = agent.update_identity(|cur| {
         let mut next = cur.filter(|c| waiting_for(c, invite_id))?.clone();
@@ -307,7 +353,22 @@ async fn finish_main(
         }
     })?;
     if let Some(e) = refused {
-        return Err(e);
+        // A badge dated in the future (this clock is behind) installs once the clock is
+        // right: keep waiting. Anything else will never install: end it and say why, so
+        // nothing is left waiting with no one asking (review R-05). Never loosen the check.
+        if matches!(
+            e.downcast_ref::<hive_crypto::CryptoError>(),
+            Some(hive_crypto::CryptoError::NotYetValid)
+        ) {
+            return Err(e.context("the badge is not valid yet; check this device's clock"));
+        }
+        tracing::warn!("the issued badge cannot be installed: {e}");
+        let reason = if lapsed {
+            EnrollFailReason::Expired
+        } else {
+            EnrollFailReason::Rejected
+        };
+        return end_enrollment(agent, invite_id, reason);
     }
     let id = agent
         .identity()
@@ -354,31 +415,54 @@ pub fn appoint_request(agent: &Arc<Agent>, name: &str) -> anyhow::Result<String>
         since: crate::now(),
     });
     id.enroll_failed = None;
+    // A chief agent has no B, and its root and desk come with the appointment code: what
+    // an earlier request left must not travel along (reviews P-03, Q-02).
+    id.manager_link = None;
+    id.root = None;
+    id.server = None;
     install_unless_joined(agent, id)?;
     Ok(encode_code(APPOINT_REQUEST_PREFIX, &req))
 }
 
-/// Install a finished badge (from the owner's root tool).
+/// Install a finished badge (from the owner's root tool): for the appointment this device
+/// waits for, or a new badge for the chief agent it already is.
 async fn install_badge_code(agent: &Arc<Agent>, code: BadgeCode) -> anyhow::Result<EnrollOutcome> {
-    let mut id = agent
-        .identity()
-        .or_else(|| {
-            Identity::load(&agent.paths)
-                .ok()
-                .flatten()
-                .filter(|id| matches!(id.pending, Some(Pending::Appoint { .. })))
-        })
-        .ok_or_else(|| anyhow::anyhow!("run `hive-agent appoint-request` on this machine first"))?;
-    id.root = Some(code.root.clone());
-    id.server = Some(code.server.trim_end_matches('/').to_string());
     let set = agent
         .revocations
         .read()
         .map(|s| s.clone())
         .unwrap_or_default();
-    id.install_chain(code.chain, &set, crate::now())?;
-    agent.set_identity(id);
-    Ok(EnrollOutcome::Done)
+    let mut outcome = Err(anyhow::anyhow!(
+        "this device is not waiting for an appointment; run `hive-agent appoint-request` first"
+    ));
+    // Checked and installed under the identity lock, on what is current then: a newer
+    // request entered meanwhile is never overwritten by this one (review P-04). Saved
+    // before it counts: "joined" is never reported for a badge the disk lacks. The
+    // request is always in memory: the process that keeps the state read it when it
+    // opened it, and nothing else writes it meanwhile (review Q-01).
+    agent.update_identity(|cur| {
+        let mut id = cur
+            .filter(|c| {
+                matches!(c.pending, Some(Pending::Appoint { .. }))
+                    || (c.is_ready() && c.role() == Some(Role::A))
+            })?
+            .clone();
+        id.root = Some(code.root.clone());
+        id.server = Some(code.server.trim_end_matches('/').to_string());
+        // A chief agent has no B, whatever an older version kept (review Q-05).
+        id.manager_link = None;
+        match id.install_chain(code.chain.clone(), &set, crate::now()) {
+            Ok(()) => {
+                outcome = Ok(EnrollOutcome::Done);
+                Some(id)
+            }
+            Err(e) => {
+                outcome = Err(e);
+                None
+            }
+        }
+    })?;
+    outcome
 }
 
 /// A C joins its B's private line and asks the B directly (D-12: never the desk).
@@ -399,90 +483,249 @@ async fn line_invite(agent: &Arc<Agent>, code: CInviteCode) -> anyhow::Result<En
         "invalid private line; ask the managing device for a new code"
     );
 
-    let mut id = Identity::create(&agent.paths, code.device_id.clone(), code.name.clone())?;
-    id.root = Some(code.root.clone());
-    id.server = None;
-    id.manager_link = Some(ManagerLink {
-        b: b.device_id().clone(),
-        b_pubkey: b.pubkey().clone(),
-        b_ip: code.b_line_ip.clone(),
-        b_port: code.b_peer_port,
+    // The same code again (`hive enroll` re-run while it waits): keep the key the request
+    // was made with; a new key would be refused once B has answered the first (R-04).
+    let again = agent.identity().is_some_and(|i| {
+        matches!(&i.pending, Some(Pending::Line { invite_id, .. }) if invite_id == &code.invite_id)
     });
-    let proof = hive_crypto::proofs::enroll_proof(
-        &code.secret,
-        &code.invite_id,
-        &id.key.public(),
-        &id.enc.public(),
-    )
-    .ok_or_else(|| anyhow::anyhow!("damaged code"))?;
-    id.pending = Some(Pending::Line {
-        invite_id: code.invite_id.clone(),
-        proof: proof.clone(),
-        since: now,
-    });
-    let device = id.device_id.clone();
-    install_unless_joined(agent, id)?;
+    if !again {
+        let mut id = Identity::create(&agent.paths, code.device_id.clone(), code.name.clone())?;
+        id.root = Some(code.root.clone());
+        id.server = None;
+        id.manager_link = Some(ManagerLink {
+            b: b.device_id().clone(),
+            b_pubkey: b.pubkey().clone(),
+            b_ip: code.b_line_ip.clone(),
+            b_port: code.b_peer_port,
+        });
+        let proof = hive_crypto::proofs::enroll_proof(
+            &code.secret,
+            &code.invite_id,
+            &id.key.public(),
+            &id.enc.public(),
+        )
+        .ok_or_else(|| anyhow::anyhow!("damaged code"))?;
+        id.pending = Some(Pending::Line {
+            invite_id: code.invite_id.clone(),
+            proof,
+            since: now,
+        });
+        install_unless_joined(agent, id)?;
+    }
+    // Always (re)apply the line from the code: if an earlier attempt saved the wait but not
+    // the line (a failed write, a restart in between), entering the same code again
+    // repairs it. Applying the same line twice changes nothing (review N-02).
     pin_manager(agent);
     agent
         .road
-        .apply(device.as_str(), vec![code.line.clone()])
+        .apply(code.device_id.as_str(), vec![code.line.clone()])
         .await?;
+    // One background task asks B (R-04); this call only waits for the answer about this
+    // code, for a fixed time (R-13). The line may take a while to come up (hole punching,
+    // relay) and B may be asleep: after that the task keeps asking, and this says "waiting".
+    tokio::spawn(resume(agent.clone()));
+    agent.enroll_kick.notify_one();
+    wait_for_answer(agent, &code.invite_id, LINE_FOREGROUND_WAIT).await
+}
 
+/// How long `hive enroll` with a line code waits in the foreground.
+const LINE_FOREGROUND_WAIT: Duration = Duration::from_secs(300);
+
+/// Wait until the request for `invite_id` is answered (or replaced), for at most `limit`.
+async fn wait_for_answer(
+    agent: &Arc<Agent>,
+    invite_id: &Nonce,
+    limit: Duration,
+) -> anyhow::Result<EnrollOutcome> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let id = agent
+            .identity()
+            .ok_or_else(|| anyhow::anyhow!("not set up"))?;
+        if !waiting_for(&id, invite_id) {
+            return settled(&id);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(EnrollOutcome::Pending);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The request a waiting C sends its B, rebuilt from what the identity keeps (so it
+/// survives restarts): B's line address, the invite and its proof.
+fn line_request(id: &Identity) -> Option<(std::net::IpAddr, u16, Nonce, EnrollRequest)> {
+    let Some(Pending::Line {
+        invite_id, proof, ..
+    }) = &id.pending
+    else {
+        return None;
+    };
+    let link = id.manager_link.as_ref()?;
     let req = EnrollRequest {
         v: hive_proto::PROTO_VERSION,
-        invite_id: code.invite_id,
-        device_id: code.device_id,
-        pubkey: agent
-            .identity()
-            .map(|i| i.key.public())
-            .ok_or_else(|| anyhow::anyhow!("identity lost"))?,
-        enc_pubkey: agent
-            .identity()
-            .map(|i| i.enc.public())
-            .ok_or_else(|| anyhow::anyhow!("identity lost"))?,
-        proof,
+        invite_id: invite_id.clone(),
+        device_id: id.device_id.clone(),
+        pubkey: id.key.public(),
+        enc_pubkey: id.enc.public(),
+        proof: proof.clone(),
         hostname: crate::heartbeat::hostname(),
         platform: Platform::current(),
         agent_version: AGENT_VERSION.into(),
     };
-    let ip: std::net::IpAddr = code.b_line_ip.parse()?;
-    // The line may take a while to come up (hole punching / relay).
-    let mut last = None;
-    for _ in 0..60 {
-        let Some(pc) = agent.peers() else { break };
-        match pc
-            .line_post::<_, BadgeChain>(ip, code.b_peer_port, "/peer/v1/line/enroll", &req)
-            .await
-        {
-            Ok(chain) => {
-                let mut id = agent
-                    .identity()
-                    .ok_or_else(|| anyhow::anyhow!("identity lost"))?;
-                let set = agent
-                    .revocations
-                    .read()
-                    .map(|s| s.clone())
-                    .unwrap_or_default();
-                id.install_chain(chain, &set, crate::now())?;
-                agent.set_identity(id);
-                return Ok(EnrollOutcome::Done);
-            }
-            Err(e) => last = Some(e),
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+    Some((link.b_ip.parse().ok()?, link.b_port, invite_id.clone(), req))
+}
+
+enum LineAnswer {
+    Badge(BadgeChain),
+    /// B said no for good (unknown, used or expired code, removed line).
+    Ended(EnrollFailReason),
+    /// No answer, or B is starting / busy: ask again later.
+    Later(anyhow::Error),
+}
+
+fn line_answer(answer: anyhow::Result<BadgeChain>) -> LineAnswer {
+    match answer {
+        Ok(chain) => LineAnswer::Badge(chain),
+        Err(e) => match e.downcast_ref::<ErrorBody>().map(|b| b.code) {
+            // B failed while answering (e.g. its database was busy): ask again (R-05).
+            None
+            | Some(
+                ErrorCode::Unavailable | ErrorCode::Busy | ErrorCode::Timeout | ErrorCode::Internal,
+            ) => LineAnswer::Later(e),
+            Some(ErrorCode::Expired) => LineAnswer::Ended(EnrollFailReason::Expired),
+            Some(_) => LineAnswer::Ended(EnrollFailReason::Rejected),
+        },
     }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("could not reach the managing device")))
+}
+
+/// Pauses between a C's questions to its B: short at first, then growing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Backoff {
+    pub first: Duration,
+    pub max: Duration,
+}
+
+const LINE_BACKOFF: Backoff = Backoff {
+    first: Duration::from_secs(5),
+    max: Duration::from_secs(60),
+};
+
+/// Sleep, unless a new code wakes us first.
+async fn pause(agent: &Agent, d: Duration) {
+    tokio::select! {
+        _ = tokio::time::sleep(d) => {}
+        _ = agent.enroll_kick.notified() => {}
+    }
+}
+
+/// A C asks its B about the line request that is waiting **now**, until B gives a definite
+/// answer or no line request waits any more. A newer code starts again with a short pause;
+/// an answer about a replaced code installs nothing (`finish_main`/`end_enrollment` check).
+async fn ask_line<F, Fut>(
+    agent: &Arc<Agent>,
+    backoff: Backoff,
+    ask: &F,
+) -> anyhow::Result<EnrollOutcome>
+where
+    F: Fn(std::net::IpAddr, u16, EnrollRequest) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<BadgeChain>>,
+{
+    let mut wait = backoff.first;
+    let mut asking: Option<Nonce> = None;
+    loop {
+        let id = agent
+            .identity()
+            .ok_or_else(|| anyhow::anyhow!("not set up"))?;
+        let Some((ip, port, invite_id, req)) = line_request(&id) else {
+            return settled(&id);
+        };
+        if asking.as_ref() != Some(&invite_id) {
+            wait = backoff.first;
+            asking = Some(invite_id.clone());
+        }
+        match line_answer(ask(ip, port, req).await) {
+            LineAnswer::Badge(chain) => {
+                return finish_main(agent, &invite_id, chain, vec![]).await;
+            }
+            LineAnswer::Ended(reason) => return end_enrollment(agent, &invite_id, reason),
+            LineAnswer::Later(e) => {
+                tracing::info!("the managing device has not answered yet: {e}");
+            }
+        }
+        pause(agent, wait).await;
+        wait = (wait * 2).min(backoff.max);
+    }
+}
+
+/// The background task (one per device, review R-04): keeps asking about whatever
+/// enrollment is waiting — a main one at the desk, a C's at its B — until none is. Every
+/// start of the agent and every `hive enroll` calls it; a second call returns at once
+/// while the first runs, and the running one follows a newer code by itself.
+pub async fn resume(agent: Arc<Agent>) {
+    let ask = |ip, port, req: EnrollRequest| {
+        let agent = agent.clone();
+        async move {
+            let pc = agent
+                .peers()
+                .ok_or_else(|| anyhow::anyhow!("peer connections are not ready yet"))?;
+            pc.line_post::<_, BadgeChain>(ip, port, "/peer/v1/line/enroll", &req)
+                .await
+        }
+    };
+    serve_pending(&agent, LINE_BACKOFF, ask).await;
+}
+
+pub(crate) async fn serve_pending<F, Fut>(agent: &Arc<Agent>, backoff: Backoff, ask: F)
+where
+    F: Fn(std::net::IpAddr, u16, EnrollRequest) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<BadgeChain>>,
+{
+    let Ok(_only) = agent.enroll_asker.try_lock() else {
+        return;
+    };
+    let mut served: Option<Nonce> = None;
+    loop {
+        let Some(id) = agent.identity() else { return };
+        let waiting = match &id.pending {
+            Some(Pending::Main { invite_id, .. } | Pending::Line { invite_id, .. }) => {
+                invite_id.clone()
+            }
+            _ => return,
+        };
+        // The same request again right after an answer means it could not be settled
+        // (e.g. a badge dated in the future, a disk error): do not spin.
+        if served.as_ref() == Some(&waiting) {
+            pause(agent, backoff.max).await;
+        }
+        served = Some(waiting);
+        let result = match &id.pending {
+            Some(Pending::Main { .. }) => poll_pending(agent, None).await,
+            _ => ask_line(agent, backoff, &ask).await,
+        };
+        if let Err(e) = result {
+            tracing::warn!("enrollment: {e}");
+        }
+    }
 }
 
 /// C: pin our B's key at its line address (so TLS to it is checked).
 pub fn pin_manager(agent: &Agent) {
     let Some(id) = agent.identity() else { return };
     let Some(link) = id.manager_link else { return };
+    // The name B told us at the last sync (its id until then).
+    let name = agent
+        .store
+        .kv_get("manager_name")
+        .ok()
+        .flatten()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| link.b.to_string());
     agent.directory.set_lines(vec![PeerEntry {
         device_id: link.b.clone(),
         role: Role::B,
         manager: None,
-        name: link.b.to_string(),
+        name,
         pubkey: link.b_pubkey,
         enc_pubkey: None,
         ipv4: Some(link.b_ip),
@@ -491,18 +734,84 @@ pub fn pin_manager(agent: &Agent) {
     }]);
 }
 
-/// Resume an unfinished main enrollment in the background (daemon start).
-pub async fn resume(agent: Arc<Agent>) {
-    if agent
-        .identity()
-        .is_some_and(|i| matches!(i.pending, Some(Pending::Main { .. })))
-        && let Err(e) = poll_pending(&agent, None).await
-    {
-        tracing::warn!("enrollment: {e}");
-    }
-}
-
 /// Used by tests and the root tool: make a device id from a name.
 pub fn id_from_name(name: &str) -> DeviceId {
     hive_crypto::rand::device_id_from_hint(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(code: ErrorCode) -> anyhow::Result<BadgeChain> {
+        Err(ErrorBody {
+            code,
+            message: String::new(),
+        }
+        .into())
+    }
+
+    #[test]
+    fn only_a_definite_answer_from_b_ends_a_c_enrollment() {
+        assert!(matches!(
+            line_answer(Ok(BadgeChain(vec![]))),
+            LineAnswer::Badge(_)
+        ));
+        for later in [
+            Err(anyhow::anyhow!("connection refused")),
+            refused(ErrorCode::Unavailable),
+            refused(ErrorCode::Busy),
+            refused(ErrorCode::Timeout),
+            refused(ErrorCode::Internal),
+        ] {
+            assert!(matches!(line_answer(later), LineAnswer::Later(_)));
+        }
+        assert!(matches!(
+            line_answer(refused(ErrorCode::Expired)),
+            LineAnswer::Ended(EnrollFailReason::Expired)
+        ));
+        assert!(matches!(
+            line_answer(refused(ErrorCode::Forbidden)),
+            LineAnswer::Ended(EnrollFailReason::Rejected)
+        ));
+    }
+
+    #[test]
+    fn a_waiting_c_can_rebuild_its_request_after_a_restart() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let paths = crate::paths::Paths::resolve(&crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            ..Default::default()
+        });
+        paths.prepare().unwrap();
+        let mut id = Identity::create(&paths, "child".parse().unwrap(), "child".into()).unwrap();
+        assert!(line_request(&id).is_none());
+        let invite = hive_crypto::new_nonce();
+        id.manager_link = Some(ManagerLink {
+            b: "manager".parse().unwrap(),
+            b_pubkey: id.key.public(),
+            b_ip: "10.89.4.1".into(),
+            b_port: 7443,
+        });
+        id.pending = Some(Pending::Line {
+            invite_id: invite.clone(),
+            proof: "p".into(),
+            since: 1,
+        });
+        let (ip, port, waiting, req) = line_request(&id).unwrap();
+        assert_eq!(
+            (ip.to_string(), port, &waiting),
+            ("10.89.4.1".into(), 7443, &invite)
+        );
+        assert_eq!(
+            (req.invite_id, req.device_id, req.pubkey, req.proof),
+            (
+                invite.clone(),
+                id.device_id.clone(),
+                id.key.public(),
+                "p".into()
+            )
+        );
+        assert!(waiting_for(&id, &invite));
+    }
 }

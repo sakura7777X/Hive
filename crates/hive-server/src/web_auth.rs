@@ -87,7 +87,7 @@ fn failed(ctx: &mut Ctx, address: &str, other: &str, max: u32) -> Result<()> {
             }
         }
         ctx.audit(AuditKind::Ban, None, None, "Web login blocked")?;
-        ctx.notify("ban", "Web login blocked", None, NotifyLevel::Critical)?;
+        ctx.notify("ban", "网页登录已封禁", None, NotifyLevel::Critical)?;
     }
     Ok(())
 }
@@ -267,7 +267,7 @@ pub async fn enroll_browser(
         enroll::push(ctx, &e.issuer)?;
         ctx.notify(
             "web_enroll",
-            "Browser awaiting approval",
+            "新浏览器等待批准",
             Some(&e.device),
             NotifyLevel::Warning,
         )?;

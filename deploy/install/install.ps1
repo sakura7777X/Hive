@@ -40,6 +40,27 @@ function Assert-Hash($path, $want) {
   $got = (Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()
   if ($got -ne $want.ToLowerInvariant()) { throw "Checksum mismatch for $(Split-Path -Leaf $path): refusing to install." }
 }
+function Test-HiveEasyTierPath($processPath, $installPrefix) {
+  if ([string]::IsNullOrWhiteSpace($processPath) -or [string]::IsNullOrWhiteSpace($installPrefix)) {
+    return $false
+  }
+  try {
+    $normProc = [IO.Path]::GetFullPath($processPath)
+    $targets = @(
+      [IO.Path]::GetFullPath((Join-Path $installPrefix "easytier\easytier-core.exe")),
+      [IO.Path]::GetFullPath((Join-Path $installPrefix "easytier\easytier-cli.exe"))
+    )
+  }
+  catch {
+    return $false
+  }
+  foreach ($t in $targets) {
+    if ([string]::Equals($normProc, $t, [StringComparison]::OrdinalIgnoreCase)) {
+      return $true
+    }
+  }
+  return $false
+}
 
 try {
   Write-Host "Downloading Hive for $target ..."
@@ -58,6 +79,26 @@ try {
   Expand-Archive -Path (Join-Path $tmp $etZip) -DestinationPath (Join-Path $tmp "et") -Force
 
   Write-Host "Installing into $prefix ..."
+  # Installing again (an upgrade or repair by hand): a running agent and its EasyTier keep
+  # their program files locked, so stop them before copying.
+  $existing = Get-Service -Name "HiveAgent" -ErrorAction SilentlyContinue
+  if ($existing -and $existing.Status -ne "Stopped") {
+    Write-Host "Stopping the running Hive agent ..."
+    Stop-Service -Name "HiveAgent" -Force
+    $existing.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
+  }
+  $etProcs = @(Get-Process -Name "easytier-core", "easytier-cli" -ErrorAction SilentlyContinue | Where-Object { $_ })
+  foreach ($p in $etProcs) {
+    $pPath = $null
+    try { $pPath = $p.Path } catch { $pPath = $null }
+    if ([string]::IsNullOrWhiteSpace($pPath)) {
+      Write-Host "Skipping $($p.ProcessName) (PID $($p.Id)): could not read executable path."
+      continue
+    }
+    if (Test-HiveEasyTierPath $pPath $prefix) {
+      Stop-Process -Id $p.Id -Force
+    }
+  }
   New-Item -ItemType Directory -Force (Join-Path $prefix "easytier") | Out-Null
   Copy-Item (Join-Path $tmp $agent) (Join-Path $prefix "hive-agent.exe") -Force
   Copy-Item (Join-Path $tmp "hive-$target.exe") (Join-Path $prefix "hive.exe") -Force
@@ -73,10 +114,21 @@ try {
   }
 
   & (Join-Path $prefix "hive-agent.exe") install
-  if ($LASTEXITCODE -ne 0) { throw "Registering the service failed." }
+  if ($LASTEXITCODE -ne 0) { throw "Registering or starting the service did not finish (see the message above)." }
   Write-Host ""
   Write-Host "Done. The Hive agent runs as a Windows service."
-  Write-Host "Next (new terminal): hive enroll <the invite code you were given>"
+  # Running the installer again upgrades: an enrolled device keeps its identity.
+  $status = $null
+  try { $status = & (Join-Path $prefix "hive.exe") --json status 2>$null | Out-String | ConvertFrom-Json } catch { }
+  if ($null -eq $status) {
+    Write-Host "Could not read the agent's status yet; check with: hive status"
+  } elseif ($status.enrolled -eq $true) {
+    Write-Host "This device was already enrolled and keeps its identity; nothing else to do."
+  } elseif ($null -ne $status.pending_since) {
+    Write-Host "This device is still waiting for its enrollment to be approved; check with: hive status"
+  } else {
+    Write-Host "Next (new terminal): hive enroll <the invite code you were given>"
+  }
 }
 finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

@@ -118,6 +118,7 @@ pub fn router(agent: Arc<Agent>) -> Router {
     let cli = cli
         .route("/invite", post(invite))
         .route("/web-invite", post(web_invite))
+        .route("/rollout", post(rollout))
         .route("/revoke", post(revoke))
         .route("/c", get(lines_list))
         .route("/c/add", post(lines_add))
@@ -337,6 +338,7 @@ fn cached_view(viewer: Option<&(DeviceId, Role)>, p: &hive_proto::ws::PeerEntry)
         viewer_capabilities: capabilities,
         road_join: None,
         open_ports: Default::default(),
+        pubkey: Some(p.pubkey.clone()),
     }
 }
 
@@ -514,11 +516,9 @@ async fn ps(
     let to = resolve_id(&agent, &id)?;
     let limit = body.and_then(|b| b.limit);
     if Some(&to) == agent.identity().map(|i| i.device_id).as_ref() {
-        let list = tokio::task::spawn_blocking(move || {
-            crate::exec::process_list(limit.unwrap_or(50) as usize)
-        })
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let list = crate::ops::own_processes(limit)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         return Ok(Json(list).into_response());
     }
     Ok(Json(crate::ops::ps(&agent, &to, limit).await?).into_response())
@@ -564,15 +564,51 @@ async fn file_get(
     let to = resolve_id(&agent, &id)?;
     let busy = agent.busy.transfer().await;
     let data = crate::ops::get_during(&agent, &to, folder_of(&q)?, q.path.clone(), &busy).await?;
-    let name = q.path.rsplit('/').next().unwrap_or("file").replace('"', "");
+    let name = q.path.rsplit('/').next().unwrap_or("file");
     Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{name}\""),
-        )
+        .header(header::CONTENT_DISPOSITION, attachment(name))
         .body(busy.until_sent(Body::from(data)))
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// `Content-Disposition` for a download. Header values must be visible ASCII, so a name like
+/// `报告.txt` goes in `filename*` (RFC 6266 / 5987, UTF-8, percent-encoded) with an ASCII
+/// stand-in in `filename` for old clients. (A raw non-ASCII name made every download of such
+/// a file fail with 500 after the whole transfer; found on the real network.)
+fn attachment(name: &str) -> HeaderValue {
+    let plain: String = name
+        .chars()
+        .map(|c| match c {
+            ' ' | '!' | '#'..='[' | ']'..='~' => c,
+            _ => '_',
+        })
+        .collect();
+    let mut encoded = String::new();
+    for b in name.bytes() {
+        match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'!'
+            | b'#'
+            | b'$'
+            | b'&'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~' => encoded.push(b as char),
+            _ => encoded.push_str(&format!("%{b:02X}")),
+        }
+    }
+    HeaderValue::from_str(&format!(
+        "attachment; filename=\"{plain}\"; filename*=UTF-8''{encoded}"
+    ))
+    .unwrap_or(HeaderValue::from_static("attachment"))
 }
 
 async fn file_put(
@@ -801,8 +837,12 @@ async fn exec(State(agent): State<AppState>, Json(b): Json<ExecBody>) -> ApiResu
         })
         .await;
         if let Err(e) = res {
-            let _ =
-                tx.send(serde_json::json!({ "t": "error", "message": e.to_string() }).to_string());
+            // The typed code (if any) lets the CLI say why without echoing the message.
+            let code = e.downcast_ref::<ErrorBody>().map(|b| b.code);
+            let _ = tx.send(
+                serde_json::json!({ "t": "error", "code": code, "message": e.to_string() })
+                    .to_string(),
+            );
         }
     });
     let stream = futures::stream::unfold(rx, |mut rx| async move {
@@ -916,6 +956,16 @@ async fn broadcast(
         .desk
         .letter(letter, None, Duration::from_secs(30))
         .await?;
+    // The desk may refuse the broadcast (e.g. a full queue): that is a failure, not "sent"
+    // (review M-05).
+    if let crate::desk::DeskAnswer::Desk(d) = &a
+        && !d.ok
+    {
+        let refused = d.error.clone().unwrap_or_else(|| {
+            crate::dispatch::err(ErrorCode::Conflict, "the front desk refused the broadcast")
+        });
+        return Err(anyhow::Error::from(refused).into());
+    }
     Ok(Json(
         serde_json::json!({ "sent": true, "answer": format!("{a:?}").chars().take(200).collect::<String>() }),
     ))
@@ -946,8 +996,39 @@ async fn web_invite(
     State(agent): State<AppState>,
     Json(b): Json<NameBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let key = crate::issuer::create_web_invite(&agent, &b.name, 24 * 3600).await?;
-    Ok(Json(serde_json::json!({ "key": key })))
+    let w = crate::issuer::create_web_invite(&agent, &b.name, 24 * 3600).await?;
+    Ok(Json(
+        serde_json::json!({ "key": w.key, "entry_url": w.entry_url }),
+    ))
+}
+
+#[cfg(feature = "manage")]
+#[derive(Deserialize)]
+struct RolloutBody {
+    manifest: hive_proto::signed::Signed<hive_proto::release::ReleaseManifest>,
+    #[serde(default)]
+    canary: Vec<DeviceId>,
+    #[serde(default)]
+    wait_secs: Option<u64>,
+    /// Supersede a rollout that is still in progress.
+    #[serde(default)]
+    replace: bool,
+}
+
+#[cfg(feature = "manage")]
+async fn rollout(
+    State(agent): State<AppState>,
+    Json(b): Json<RolloutBody>,
+) -> ApiResult<Json<crate::issuer::RolloutStarted>> {
+    let started = crate::issuer::start_rollout(
+        &agent,
+        b.manifest,
+        b.canary,
+        b.wait_secs.unwrap_or(1800),
+        b.replace,
+    )
+    .await?;
+    Ok(Json(started))
 }
 
 #[cfg(feature = "manage")]
@@ -1015,6 +1096,21 @@ pub async fn serve(agent: Arc<Agent>) -> anyhow::Result<()> {
 mod contract_tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[test]
+    fn download_names_with_any_characters_make_a_valid_header() {
+        let h = attachment("中文 报告\"v2\".txt");
+        let v = h.to_str().unwrap();
+        assert_eq!(
+            v,
+            "attachment; filename=\"__ ___v2_.txt\"; \
+             filename*=UTF-8''%E4%B8%AD%E6%96%87%20%E6%8A%A5%E5%91%8A%22v2%22.txt"
+        );
+        assert_eq!(
+            attachment("plain.txt").to_str().unwrap(),
+            "attachment; filename=\"plain.txt\"; filename*=UTF-8''plain.txt"
+        );
+    }
 
     #[tokio::test]
     async fn holds_routes_need_the_local_token_and_the_desk() {
@@ -1169,5 +1265,164 @@ mod contract_tests {
         let e: ApiError = anyhow::anyhow!("connection refused").into();
         assert_eq!(e.code(), ErrorCode::Unavailable);
         assert_eq!(bad_request("x").code(), ErrorCode::Invalid);
+    }
+
+    #[cfg(feature = "manage")]
+    #[tokio::test]
+    async fn rollout_route_requires_token_and_rejects_bad_manifest_signature() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut agent = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let update_key = hive_crypto::DeviceKey::generate();
+        let wrong_key = hive_crypto::DeviceKey::generate();
+        Arc::get_mut(&mut agent).unwrap().update_key = Some(update_key.public());
+        let root = hive_crypto::RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+        let mut id =
+            crate::identity::Identity::create(&agent.paths, "a01".parse().unwrap(), "A".into())
+                .unwrap();
+        id.root = Some(root.public());
+        let chain = hive_crypto::issue::issue_badge(
+            hive_crypto::issue::IssuerKey::Root(&root),
+            hive_proto::badge::BadgeBody {
+                v: 1,
+                device_id: id.device_id.clone(),
+                name: id.name.clone(),
+                role: Role::A,
+                manager: None,
+                holder: hive_proto::badge::HolderKind::Agent,
+                pubkey: id.key.public(),
+                enc_pubkey: Some(id.enc.public()),
+                issuer: hive_proto::badge::Issuer::Root,
+                issued_at: crate::now(),
+                valid_until: crate::now() + 86_400,
+                serial: hive_crypto::new_serial(),
+            },
+        )
+        .unwrap();
+        id.install_chain(chain, &Default::default(), crate::now())
+            .unwrap();
+        agent.set_identity(id);
+
+        let bad_manifest = wrong_key.sign(&hive_proto::release::ReleaseManifest {
+            v: 1,
+            version: "0.2.0".into(),
+            published_at: crate::now(),
+            easytier_version: "2.6.4".into(),
+            notes: String::new(),
+            artifacts: vec![],
+        });
+        let body = serde_json::to_vec(&serde_json::json!({ "manifest": bad_manifest })).unwrap();
+        let post = |authorized: bool| {
+            let mut req =
+                Request::post("/cli/v1/rollout").header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                );
+            }
+            router(agent.clone()).oneshot(req.body(Body::from(body.clone())).unwrap())
+        };
+        assert_eq!(
+            post(false).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(true).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[tokio::test]
+    async fn ps_route_for_me_and_own_id_uses_own_processes_and_enforces_cap() {
+        use axum::body::to_bytes;
+        use hive_proto::exec::ProcessInfo;
+
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let post_ps = |target: &str, body: &str| {
+            let req = Request::post(format!("/ui/v1/devices/{target}/ps"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                )
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            router(agent.clone()).oneshot(req)
+        };
+
+        // Before setup, `me` still returns 409 Conflict.
+        assert_eq!(
+            post_ps("me", r#"{"limit":600}"#).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+
+        // Even before a badge is installed, an existing local identity still answers
+        // local `ps` requests via `ops::own_processes` (preserving unenrolled behavior).
+        let mut id =
+            crate::identity::Identity::create(&agent.paths, "b01".parse().unwrap(), "B".into())
+                .unwrap();
+        let own_id = id.device_id.to_string();
+        agent.set_identity(id.clone());
+
+        for target in ["me", own_id.as_str()] {
+            let resp = post_ps(target, r#"{"limit":1000}"#).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+            let list: Vec<ProcessInfo> = serde_json::from_slice(&bytes).unwrap();
+            assert!(!list.is_empty() && list.len() <= crate::ops::PS_LIMIT_MAX as usize);
+        }
+
+        // Install a badge (enrolled state) and verify both `me` and the real device id
+        // stay capped at 500 when given a limit > 500, and honor smaller limits too.
+        let root = hive_crypto::RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+        id.root = Some(root.public());
+        let chain = hive_crypto::issue::issue_badge(
+            hive_crypto::issue::IssuerKey::Root(&root),
+            hive_proto::badge::BadgeBody {
+                v: 1,
+                device_id: id.device_id.clone(),
+                name: id.name.clone(),
+                role: Role::B,
+                manager: None,
+                holder: hive_proto::badge::HolderKind::Agent,
+                pubkey: id.key.public(),
+                enc_pubkey: Some(id.enc.public()),
+                issuer: hive_proto::badge::Issuer::Root,
+                issued_at: crate::now(),
+                valid_until: crate::now() + 86_400,
+                serial: hive_crypto::new_serial(),
+            },
+        )
+        .unwrap();
+        id.install_chain(chain, &Default::default(), crate::now())
+            .unwrap();
+        agent.set_identity(id);
+
+        assert_eq!(crate::ops::clamp_ps_limit(Some(1000)), 500);
+        assert_eq!(crate::ops::clamp_ps_limit(None), 50);
+
+        for target in ["me", own_id.as_str()] {
+            let resp = post_ps(target, r#"{"limit":1000}"#).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+            let list: Vec<ProcessInfo> = serde_json::from_slice(&bytes).unwrap();
+            assert!(!list.is_empty() && list.len() <= 500);
+
+            let small = post_ps(target, r#"{"limit":3}"#).await.unwrap();
+            assert_eq!(small.status(), StatusCode::OK);
+            let bytes = to_bytes(small.into_body(), 1024 * 1024).await.unwrap();
+            let list: Vec<ProcessInfo> = serde_json::from_slice(&bytes).unwrap();
+            assert!(!list.is_empty() && list.len() <= 3);
+        }
     }
 }

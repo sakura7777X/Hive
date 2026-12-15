@@ -660,7 +660,10 @@ mod tests {
                 &serde_json::to_vec(&[main_road(1)]).unwrap(),
             )
             .unwrap();
-            let agent = Agent::open(saved.cfg.clone()).unwrap();
+            // A restart: the process that saved it is gone before the next one opens it.
+            let cfg = saved.cfg.clone();
+            drop(saved);
+            let agent = Agent::open(cfg).unwrap();
             let id = agent.identity().unwrap();
             let fallback = tokio::spawn(crate::boot_fallback(agent.clone(), id.device_id.clone()));
             boots.push((agent, fallback));
@@ -707,7 +710,9 @@ mod tests {
             &serde_json::to_vec(&[main_road(1)]).unwrap(),
         )
         .unwrap();
-        let agent = Agent::open(saved.cfg.clone()).unwrap();
+        let cfg = saved.cfg.clone();
+        drop(saved);
+        let agent = Agent::open(cfg).unwrap();
         let id = agent.identity().unwrap().device_id;
         let fallback = tokio::spawn(crate::boot_fallback(agent.clone(), id.clone()));
         tokio::task::yield_now().await;
