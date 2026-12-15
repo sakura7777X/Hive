@@ -15,7 +15,7 @@ use std::sync::RwLock;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hive_et::config::{NodeOptions, SecureKey, credential_file_name, instance_name_for};
-use hive_et::status::{PathHints, net_status};
+use hive_et::status::{PathHints, has_public_relay_hop, net_status};
 use hive_et::supervisor::{Supervisor, SupervisorConfig};
 use hive_proto::heartbeat::{NetStatus, RoadMode, RoadStatus};
 use hive_proto::net::{NetKind, NetworkAssignment, OpenPorts};
@@ -518,7 +518,6 @@ impl Road {
         } else {
             RoadMode::Tun
         };
-        let hints = PathHints { vps_hostname };
         let mut nets = Vec::new();
         let mut version = None;
         for a in self.assignments() {
@@ -551,15 +550,19 @@ impl Road {
                 version = cli.node_info().await.ok().map(|n| n.version);
             }
             let running = peers.is_ok();
-            let mut st = net_status(
-                &a.id,
-                running,
-                my_ip,
-                &peers.unwrap_or_default(),
-                &routes.unwrap_or_default(),
-                &connectors.unwrap_or_default(),
-                &hints,
-            );
+            let peers = peers.unwrap_or_default();
+            let routes = routes.unwrap_or_default();
+            let connectors = connectors.unwrap_or_default();
+            let peer_remotes = if has_public_relay_hop(&routes, vps_hostname.as_deref()) {
+                cli.peer_remotes().await.unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+            let hints = PathHints {
+                vps_hostname: vps_hostname.clone(),
+                peer_remotes,
+            };
+            let mut st = net_status(&a.id, running, my_ip, &peers, &routes, &connectors, &hints);
             st.generation = Some(a.generation);
             nets.push(st);
         }

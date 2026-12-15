@@ -4,6 +4,7 @@
 //! are strings (`"-"` when unknown); `route list` `ipv4` has a prefix, `peer list` `ipv4`
 //! does not; `credential list` on a non-admin node prints plain text.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -232,6 +233,18 @@ impl EtCli {
         })
     }
 
+    /// Map each peer's EasyTier hostname to the `remote_addr` URLs of its open tunnels.
+    ///
+    /// Uses a separate `-v peer list` call because v2.6.4 `-v` switches the JSON schema from
+    /// flat rows to raw RPC `{route, peer}` objects (missing the local row and summary fields).
+    pub async fn peer_remotes(&self) -> Result<HashMap<String, Vec<String>>, EtError> {
+        let v = self.run_json(&["-v", "peer", "list"]).await?;
+        parse_peer_remotes(&v).ok_or_else(|| EtError::Parse {
+            cmd: "-v peer list".into(),
+            detail: "expected array".into(),
+        })
+    }
+
     pub async fn routes(&self) -> Result<Vec<RouteRow>, EtError> {
         let v = self.run_json(&["route", "list"]).await?;
         parse_routes(&v).ok_or_else(|| EtError::Parse {
@@ -380,6 +393,43 @@ pub(crate) fn parse_peers(v: &Value) -> Option<Vec<PeerRow>> {
     )
 }
 
+pub(crate) fn parse_peer_remotes(v: &Value) -> Option<HashMap<String, Vec<String>>> {
+    let arr = v.as_array()?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for item in arr {
+        let Some(hostname) = item.get("route").and_then(|r| s(r, "hostname")) else {
+            continue;
+        };
+        let Some(conns) = item
+            .get("peer")
+            .and_then(|p| p.get("conns"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for conn in conns {
+            if conn.get("is_closed").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let url = conn
+                .get("tunnel")
+                .and_then(|t| t.get("remote_addr"))
+                .and_then(|a| match a {
+                    Value::String(u) => Some(u.as_str()),
+                    o => o.get("url").and_then(Value::as_str),
+                })
+                .filter(|u| !u.is_empty());
+            if let Some(url) = url {
+                let entry = map.entry(hostname.clone()).or_default();
+                if !entry.iter().any(|u| u == url) {
+                    entry.push(url.to_string());
+                }
+            }
+        }
+    }
+    Some(map)
+}
+
 pub(crate) fn parse_routes(v: &Value) -> Option<Vec<RouteRow>> {
     let arr = v.as_array()?;
     Some(
@@ -504,6 +554,57 @@ mod tests {
         let cl = parse_credential_list(r#"{"credentials":[{"credential_id":"9099","groups":["g"],"allow_relay":true,"expiry_unix":1797169838,"allowed_proxy_cidrs":[],"reusable":false}]}"#).unwrap();
         assert_eq!(cl[0].credential_id, "9099");
         assert!(cl[0].allow_relay);
+    }
+
+    #[test]
+    fn parses_verbose_peer_remotes() {
+        // Anonymized EasyTier v2.6.4 `easytier-cli -o json -v peer list` shape.
+        let verbose = json!([
+            {
+                "route": {
+                    "peer_id": 3408859545u64,
+                    "ipv4_addr": null,
+                    "cost": 1,
+                    "hostname": "PublicServer_relay-east_server"
+                },
+                "peer": {
+                    "peer_id": 3408859545u64,
+                    "conns": [
+                        {
+                            "tunnel": {
+                                "tunnel_type": "tcp",
+                                "local_addr": { "url": "tcp://192.0.2.10:40953" },
+                                "remote_addr": { "url": "tcp://relay-east.example:11010" },
+                                "resolved_remote_addr": { "url": "tcp://198.51.100.10:11010" }
+                            },
+                            "is_client": true,
+                            "is_closed": false
+                        },
+                        {
+                            "tunnel": {
+                                "tunnel_type": "tcp",
+                                "remote_addr": { "url": "tcp://closed.example:11010" }
+                            },
+                            "is_client": true,
+                            "is_closed": true
+                        }
+                    ]
+                }
+            },
+            {
+                "route": {
+                    "peer_id": 111,
+                    "hostname": "PublicServer_relay-far"
+                },
+                "peer": null
+            }
+        ]);
+        let remotes = parse_peer_remotes(&verbose).unwrap();
+        assert_eq!(
+            remotes.get("PublicServer_relay-east_server"),
+            Some(&vec!["tcp://relay-east.example:11010".to_string()])
+        );
+        assert!(!remotes.contains_key("PublicServer_relay-far"));
     }
 
     #[test]
