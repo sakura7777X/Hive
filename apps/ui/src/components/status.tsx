@@ -1,6 +1,6 @@
 /** Small status pieces: traffic lights, metric bars, path chips, device avatars. */
 import { Cloud, HardDrive, Laptop, type LucideIcon, Monitor, Server, Smartphone } from "lucide-react";
-import { useState } from "react";
+import { type CSSProperties, useState } from "react";
 import type { DeviceKind, DeviceView, Light, PathKind, Platform } from "../api/types";
 import { cn, hueOf, initials } from "../lib/utils";
 
@@ -24,10 +24,11 @@ export function StatusDot({ light, className }: { light: Light; className?: stri
     <span
       aria-hidden
       className={cn(
-        "inline-block size-2 shrink-0 rounded-full",
+        "relative inline-block size-2 shrink-0 rounded-full",
         LIGHT_COLOR[light],
-        light === "green" && "animate-breathe",
-        light === "yellow" && "animate-breathe-fast",
+        (light === "green" || light === "yellow") && "after:absolute after:inset-0 after:rounded-full after:bg-current after:content-['']",
+        light === "green" && "after:animate-breathe",
+        light === "yellow" && "after:animate-breathe-fast",
         className,
       )}
     />
@@ -39,23 +40,32 @@ export function StatusLabel({ light, reason, className }: { light: Light; reason
   return (
     <span className={cn("inline-flex min-w-0 items-center gap-1.5 text-xs text-fg-2", className)} title={text}>
       <StatusDot light={light} />
-      <span className={cn("truncate", light === "red" && "text-bad", light === "yellow" && "text-warn")}>{text}</span>
+      <span className={cn("truncate", light === "red" && "text-bad-ink", light === "yellow" && "text-warn-ink")}>{text}</span>
     </span>
   );
 }
 
-/** Thin labelled bar for CPU / memory / disk. Colour shifts only when it matters (≥ 90 %). */
-export function MetricBar({ label, value, detail }: { label: string; value: number | null; detail?: string }) {
+/**
+ * Thin labelled bar for CPU / memory / disk. Satin metal, so that colour appears only when it
+ * matters (≥ 90 %). `stale`: the last value before the device went offline.
+ */
+export function MetricBar({ label, value, detail, stale }: { label: string; value: number | null; detail?: string; stale?: boolean }) {
   const v = value == null ? null : Math.max(0, Math.min(100, value));
-  const tone = v == null ? "bg-fg-4" : v >= 90 ? "bg-warn" : "bg-accent";
+  const high = v != null && v >= 90 && !stale;
   return (
-    <div className="min-w-0">
-      <div className="mb-1 flex items-baseline justify-between gap-2 text-[11px]">
+    <div className="min-w-0" title={stale ? `${label}：离线前最后一次的数值` : undefined}>
+      <div className="mb-1.5 flex items-baseline justify-between gap-2 text-[11px] leading-4">
         <span className="text-fg-3">{label}</span>
-        <span className="tnum truncate text-fg-2">{v == null ? "—" : `${Math.round(v)}%`}{detail ? <span className="ml-1 text-fg-4">{detail}</span> : null}</span>
+        <span className={cn("tnum truncate font-medium", high ? "text-warn-ink" : stale ? "text-fg-3" : "text-fg-1")}>
+          {v == null ? "—" : `${Math.round(v)}%`}
+          {detail ? <span className="ml-1.5 font-normal text-fg-3">{detail}</span> : null}
+        </span>
       </div>
-      <div className="h-1 overflow-hidden rounded-full bg-surface-4">
-        <div className={cn("h-full rounded-full transition-[width] duration-500 [transition-timing-function:var(--ease-out)]", tone)} style={{ width: `${v ?? 0}%` }} />
+      <div className="h-[5px] overflow-hidden rounded-full bg-surface-4/80 shadow-[inset_0_1px_1px_var(--shade-1)]">
+        <div
+          className={cn("h-full w-full origin-left rounded-full transition-transform duration-500 ease-out", high ? "bg-warn" : stale ? "bg-fg-4/60" : "bg-[linear-gradient(90deg,var(--meter-lo),var(--meter-hi))]")}
+          style={{ transform: `translateX(${(v ?? 0) - 100}%)` }}
+        />
       </div>
     </div>
   );
@@ -67,7 +77,7 @@ export function pathText(p: PathKind | null | undefined, nameOf?: (id: string) =
     case "direct":
       return "直连";
     case "member":
-      return p.via ? `经 ${nameOf ? nameOf(p.via) : p.via} 中转` : "经成员中转";
+      return p.via ? `经 ${nameOf ? nameOf(p.via) : p.via}` : "经自己的设备";
     case "public_relay":
       return "公益中继";
     case "fallback":
@@ -77,13 +87,20 @@ export function pathText(p: PathKind | null | undefined, nameOf?: (id: string) =
   }
 }
 
-export function PathChip({ path, nameOf, deskOnly }: { path: PathKind | null | undefined; nameOf?: (id: string) => string; deskOnly?: boolean }) {
-  const kind = path?.kind ?? "unknown";
-  const tone =
-    kind === "direct" ? "text-ok bg-ok/10" : kind === "member" ? "text-accent-text bg-accent-soft" : kind === "unreachable" ? "text-bad bg-bad/10" : kind === "unknown" ? "text-fg-3 bg-surface-3" : "text-warn bg-warn/10";
+export function PathChip({ path, nameOf, deskOnly, className }: { path: PathKind | null | undefined; nameOf?: (id: string) => string; deskOnly?: boolean; className?: string }) {
+  const kind = deskOnly ? "desk" : (path?.kind ?? "unknown");
+  const tone = {
+    direct: "text-ok-ink bg-ok/12",
+    member: "text-cool-ink bg-cool/14",
+    public_relay: "text-warn-ink bg-warn/12",
+    fallback: "text-warn-ink bg-warn/20",
+    unreachable: "text-bad-ink bg-bad/12",
+    desk: "text-fg-2 bg-surface-4/70",
+    unknown: "text-fg-3 bg-surface-4/50",
+  }[kind];
   const text = deskOnly ? "经前台" : pathText(path, nameOf);
   return (
-    <span className={cn("inline-flex h-5 max-w-full items-center rounded-full px-2 text-[11px] font-medium", tone)} title={text}>
+    <span className={cn("inline-flex h-5 max-w-full min-w-0 items-center rounded-full px-2 text-[11px] font-medium", tone, className)} title={path?.kind === "public_relay" ? `经 ${path.node} 中转` : path?.kind === "member" ? `${text} 中转` : text}>
       <span className="truncate">{text}</span>
     </span>
   );
@@ -102,7 +119,7 @@ export function kindIcon(kind: DeviceKind, platform?: Platform): LucideIcon {
   return KIND_ICON[kind] ?? Laptop;
 }
 
-/** Avatar: the uploaded image, or initials on a soft deterministic tint. */
+/** Avatar: the uploaded image, or initials on enamel in a hue of the device's own. */
 export function DeviceAvatar({ device, size = 36, className }: { device: Pick<DeviceView, "device_id" | "meta" | "kind" | "platform">; size?: number; className?: string }) {
   const name = device.meta.name || device.device_id;
   // A picture that cannot be shown falls back to initials, never a broken-image icon.
@@ -111,18 +128,11 @@ export function DeviceAvatar({ device, size = 36, className }: { device: Pick<De
     const src = device.meta.avatar;
     return <img src={src} alt="" width={size} height={size} onError={() => setBroken(src)} className={cn("shrink-0 rounded-[10px] object-cover hairline", className)} style={{ width: size, height: size }} />;
   }
-  const hue = hueOf(device.device_id);
   return (
     <span
       aria-hidden
-      className={cn("grid shrink-0 place-items-center rounded-[10px] text-[13px] font-semibold", className)}
-      style={{
-        width: size,
-        height: size,
-        background: `linear-gradient(145deg, oklch(0.42 0.06 ${hue}) , oklch(0.3 0.05 ${hue}))`,
-        color: `oklch(0.92 0.04 ${hue})`,
-        boxShadow: "inset 0 0 0 1px rgb(255 255 255 / 0.08)",
-      }}
+      className={cn("enamel grid shrink-0 place-items-center rounded-[10px] text-[13px] font-semibold", className)}
+      style={{ width: size, height: size, "--hue": hueOf(device.device_id) } as CSSProperties}
     >
       {initials(name)}
     </span>

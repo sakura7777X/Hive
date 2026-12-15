@@ -2,13 +2,14 @@
  * App frame: sidebar on wide screens, bottom tab bar on phones (safe areas respected),
  * a quiet top status strip. Navigation items come from the viewer's features only.
  */
-import { Activity, Bell, FolderOpen, Inbox, KeyRound, LayoutGrid, Link2, type LucideIcon, Moon, Send, Settings, ShieldAlert, Sun } from "lucide-react";
+import { Activity, Bell, FolderOpen, Inbox, KeyRound, LayoutGrid, Link2, type LucideIcon, Send, Settings, ShieldAlert } from "lucide-react";
 import { type ReactNode, useId } from "react";
 import { Link, useLocation } from "wouter";
 import { useDeviceName, useSummary, useViewer } from "../api/hooks";
 import type { Feature } from "../api/types";
+import { fallbackReason } from "../lib/network";
 import { cn, timeAgo } from "../lib/utils";
-import { useTheme } from "../lib/theme";
+import { EclipseToggle } from "./eclipse-toggle";
 import { Badge, Button, Popover, PopoverContent, PopoverTrigger, Tip } from "./ui/primitives";
 
 interface NavItem {
@@ -37,14 +38,14 @@ function Logo({ compact }: { compact?: boolean }) {
       <svg viewBox="0 0 32 32" className="size-7 shrink-0" aria-hidden>
         <defs>
           <linearGradient id={gradient} x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stopColor="var(--accent)" />
-            <stop offset="1" stopColor="color-mix(in oklab, var(--accent) 55%, #6366f1)" />
+            <stop offset="0" stopColor="color-mix(in srgb, var(--accent) 70%, var(--metal-hi))" />
+            <stop offset="1" stopColor="color-mix(in srgb, var(--accent) 80%, var(--metal-lo))" />
           </linearGradient>
         </defs>
         <path d="M16 2.8 27.4 9.4v13.2L16 29.2 4.6 22.6V9.4z" fill="none" stroke={`url(#${gradient})`} strokeWidth="2" strokeLinejoin="round" />
         <path d="M16 10.2 21 13.1v5.8L16 21.8l-5-2.9v-5.8z" fill={`url(#${gradient})`} opacity="0.9" />
       </svg>
-      {compact ? null : <span className="text-[15px] font-semibold tracking-[0.02em] text-fg-1">Hive</span>}
+      {compact ? null : <span className="text-base font-semibold tracking-[-0.005em] text-fg-1">Hive</span>}
     </div>
   );
 }
@@ -76,7 +77,7 @@ function Sidebar() {
               href={it.href}
               className={cn(
                 "pressable group flex h-9 items-center gap-2.5 rounded-[10px] px-2.5 text-[13px] font-medium",
-                active ? "bg-surface-3 text-fg-1" : "text-fg-3 hover:bg-surface-3/60 hover:text-fg-1",
+                active ? "raised text-fg-1" : "text-fg-2 hover:bg-surface-3/70 hover:text-fg-1",
               )}
             >
               <it.icon className={cn("size-4", active ? "text-accent" : "text-fg-4 group-hover:text-fg-2")} />
@@ -88,8 +89,8 @@ function Sidebar() {
           );
         })}
       </nav>
-      <div className="mt-auto rounded-[12px] bg-surface-2 p-3 hairline">
-        <p className="text-[11px] text-fg-4">当前设备</p>
+      <div className="satin mt-auto rounded-[14px] p-3">
+        <p className="text-[11px] text-fg-3">当前设备</p>
         <p className="mt-0.5 truncate text-[13px] font-medium text-fg-1">{me?.name ?? "—"}</p>
         <p className="truncate text-[11px] text-fg-3">{me?.via === "browser" ? "网页入口" : "本机"}</p>
       </div>
@@ -99,20 +100,20 @@ function Sidebar() {
 
 function MobileTabBar() {
   const [location] = useLocation();
-  const items = useNav().slice(0, 5);
+  const items = useNav();
   const { data: summary } = useSummary();
   const pending = summary?.pending_inbox ?? 0;
   return (
-    <nav className="safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-line bg-surface-1/92 backdrop-blur-xl lg:hidden">
-      <div className="mx-auto flex max-w-md justify-around px-2 pt-1.5">
+    <nav className="glass safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-line lg:hidden">
+      <div className="mx-auto flex max-w-md px-1.5 pt-1.5">
         {items.map((it) => {
           const active = isActive(location, it.href);
           return (
-            <Link key={it.href} href={it.href} className={cn("pressable flex min-w-14 flex-col items-center gap-0.5 rounded-[10px] px-2 py-1 text-[10px] font-medium", active ? "text-accent-text" : "text-fg-3")}>
+            <Link key={it.href} href={it.href} className={cn("pressable flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-[10px] py-1 text-[10px] font-medium", active ? "text-accent-text" : "text-fg-3")}>
               <span className="relative">
                 <it.icon className="size-5" />
                 {it.feature === "inbox" && pending > 0 ? (
-                  <span className="absolute -right-1.5 -top-1 grid h-3.5 min-w-3.5 place-items-center rounded-full bg-accent px-1 text-[9px] font-semibold leading-none text-accent-fg">
+                  <span className="absolute -right-1.5 -top-1 grid h-3.5 min-w-3.5 place-items-center metal rounded-full px-1 text-[9px] font-semibold leading-none tnum">
                     {pending > 9 ? "9+" : pending}
                   </span>
                 ) : null}
@@ -123,18 +124,6 @@ function MobileTabBar() {
         })}
       </div>
     </nav>
-  );
-}
-
-function ThemeToggle() {
-  const { theme, setTheme } = useTheme();
-  const dark = theme === "dark";
-  return (
-    <Tip content={dark ? "浅色" : "深色"}>
-      <Button variant="ghost" size="icon" aria-label="切换主题" onClick={() => setTheme(dark ? "light" : "dark")}>
-        {dark ? <Sun /> : <Moon />}
-      </Button>
-    </Tip>
   );
 }
 
@@ -150,7 +139,7 @@ function Alerts() {
           {alerts.length > 0 ? <span className="absolute top-2 right-2 size-1.5 rounded-full bg-warn" /> : null}
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-80 p-0">
+      <PopoverContent className="w-80 overflow-hidden p-0">
         <div className="border-b border-line px-4 py-3 text-[13px] font-semibold">最近提醒</div>
         <div className="max-h-80 overflow-y-auto">
           {alerts.length === 0 ? (
@@ -158,7 +147,7 @@ function Alerts() {
           ) : (
             alerts.map((a) => (
               <div key={a.id} className="border-b border-line px-4 py-3 last:border-0">
-                <p className={cn("text-[13px] font-medium", a.level === "critical" ? "text-bad" : a.level === "warning" ? "text-warn" : "text-fg-1")}>{a.title}</p>
+                <p className={cn("text-[13px] font-medium", a.level === "critical" ? "text-bad-ink" : a.level === "warning" ? "text-warn-ink" : "text-fg-1")}>{a.title}</p>
                 {a.body ? <p className="mt-0.5 text-xs text-fg-2">{a.body}</p> : null}
                 <p className="mt-0.5 text-xs text-fg-3 [overflow-wrap:anywhere]">
                   {a.device ? `${nameOf(a.device)} · ` : ""}
@@ -183,10 +172,12 @@ export function StatusStrip() {
         在线 {s.online}/{s.total}
       </Badge>
       {s.fallback.enabled ? (
-        <Tip content={s.fallback.reason ?? "公益中继和直连都不通时，由你的服务器临时中转"}>
-          <Badge tone="warn" className="h-6 px-2.5">
-            <ShieldAlert className="size-3" />兜底中继已启用
-          </Badge>
+        <Tip content={fallbackReason(s.fallback) ?? "直连和公益中继都不通时，由你的服务器临时中转"}>
+          <Link href="/network">
+            <Badge tone="warn" className="h-6 px-2.5">
+              <ShieldAlert className="size-3" />兜底中继已启用
+            </Badge>
+          </Link>
         </Tip>
       ) : null}
       {s.road?.rekey ? (
@@ -216,8 +207,8 @@ export function PageHeader({ title, subtitle, actions }: { title: ReactNode; sub
   return (
     <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
       <div className="min-w-0">
-        <h1 className="text-[22px] font-semibold tracking-[-0.01em] text-fg-1">{title}</h1>
-        {subtitle ? <div className="mt-1 text-[13px] text-fg-3">{subtitle}</div> : null}
+        <h1 className="text-[26px] leading-tight font-semibold tracking-[-0.02em] text-fg-1">{title}</h1>
+        {subtitle ? <div className="mt-1.5 text-[13px] leading-relaxed text-fg-2">{subtitle}</div> : null}
       </div>
       {actions ? <div className="flex items-center gap-2">{actions}</div> : null}
     </div>
@@ -226,22 +217,24 @@ export function PageHeader({ title, subtitle, actions }: { title: ReactNode; sub
 
 export function AppShell({ children }: { children: ReactNode }) {
   return (
-    <div className="flex min-h-dvh bg-surface-0">
+    <div className="sky flex min-h-dvh">
       <Sidebar />
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="safe-top sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-line bg-surface-0/80 px-4 backdrop-blur-xl sm:px-6">
-          <div className="lg:hidden">
-            <Logo />
-          </div>
-          <div className="hidden lg:block">
-            <StatusStrip />
-          </div>
-          <div className="flex items-center gap-1">
-            <Alerts />
-            <ThemeToggle />
+        <header className="glass safe-top sticky top-0 z-30 border-b border-line">
+          <div className="flex h-14 items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
+            <div className="lg:hidden">
+              <Logo />
+            </div>
+            <div className="hidden lg:block">
+              <StatusStrip />
+            </div>
+            <div className="flex items-center gap-2.5">
+              <Alerts />
+              <EclipseToggle />
+            </div>
           </div>
         </header>
-        <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 pt-6 pb-28 sm:px-6 lg:px-8 lg:pb-10">{children}</main>
+        <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 pt-7 pb-28 sm:px-6 lg:px-8 lg:pb-10">{children}</main>
       </div>
       <MobileTabBar />
     </div>

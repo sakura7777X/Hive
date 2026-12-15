@@ -5,7 +5,7 @@ import { useBackend, useDeviceName, useDevices } from "../api/hooks";
 import type { AuditEvent, AuditKind } from "../api/types";
 import { type ActivityEmpty, ActivityList, KIND_LABEL } from "../components/activity-list";
 import { PageHeader } from "../components/shell";
-import { Button, Card, Empty, Skeleton } from "../components/ui/primitives";
+import { Button, Card, Empty, Select, Skeleton } from "../components/ui/primitives";
 import { cn } from "../lib/utils";
 
 const PAGE_SIZE = 50;
@@ -82,7 +82,7 @@ export function ActivityPage() {
   return (
     <>
       <PageHeader title="活动" subtitle="谁对谁做了什么。每条记录都带上一条的指纹，删改看得出来。" />
-      <div className="mb-4 flex flex-wrap items-center gap-2">
+      <div className="mb-4 flex flex-wrap items-center gap-1.5">
         {FILTERS.map((f, i) => (
           <button
             key={f.label}
@@ -90,32 +90,31 @@ export function ActivityPage() {
             aria-pressed={filter === i}
             onClick={() => setFilter(i)}
             className={cn(
-              "pressable min-h-8 shrink-0 whitespace-nowrap rounded-[10px] px-3 py-1 text-[13px]",
-              filter === i ? "bg-accent-soft text-accent-text" : "bg-surface-2 text-fg-2 hairline hover:bg-surface-3",
+              "pressable min-h-8 shrink-0 rounded-[10px] px-3 py-1 text-[13px] font-medium whitespace-nowrap",
+              filter === i ? "raised text-fg-1" : "text-fg-2 hover:bg-surface-3 hover:text-fg-1",
             )}
           >
             {f.label}
           </button>
         ))}
-        <select
-          value={device}
-          onChange={(e) => setDevice(e.target.value)}
-          title={selectedDeviceLabel}
-          className="h-8 w-full min-w-0 max-w-full truncate rounded-[10px] bg-surface-2 px-2.5 text-[13px] text-fg-2 hairline focus:outline-none sm:ml-auto sm:w-auto sm:max-w-60"
-          aria-label="按设备筛选"
-        >
+        <Select value={device} onChange={(e) => setDevice(e.target.value)} title={selectedDeviceLabel} className="w-full sm:ml-auto sm:w-auto sm:max-w-60" aria-label="按设备筛选">
           <option value="">所有设备</option>
           {(devices ?? []).map((d) => (
             <option key={d.device_id} value={d.device_id}>
               {d.meta.name || d.device_id}
             </option>
           ))}
-        </select>
+        </Select>
       </div>
       <Card>
         {isLoading ? (
-          <div className="p-5">
-            <Skeleton className="h-64" />
+          <div className="space-y-5 p-5">
+            {Array.from({ length: 6 }, (_, i) => (
+              <div key={i} className="flex gap-3">
+                <Skeleton className="size-7" />
+                <Skeleton className="h-7 flex-1" />
+              </div>
+            ))}
           </div>
         ) : isError && allEvents.length === 0 ? (
           <Empty
@@ -148,7 +147,7 @@ export function ActivityPage() {
           </>
         )}
       </Card>
-      <p className="mt-3 text-[11px] leading-relaxed text-fg-3">类型：{Object.values(KIND_LABEL).join("、")}</p>
+      <p className="mt-4 text-xs leading-relaxed text-fg-3">类型：{Object.values(KIND_LABEL).join("、")}</p>
     </>
   );
 }

@@ -3,17 +3,15 @@
  * a new PIN; later = this browser's key + PIN. The page never says which part was wrong.
  */
 import { KeyRound, Loader2, LockKeyhole, ShieldAlert } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { ApiError } from "../api/backend";
 import type { DeskBackend } from "../api/desk";
-import { Button, Input, Label } from "../components/ui/primitives";
-import { cn } from "../lib/utils";
+import { Button, Input, Label, Textarea } from "../components/ui/primitives";
 
 function Frame({ children }: { children: React.ReactNode }) {
   return (
-    <div className="dot-grid relative grid min-h-dvh place-items-center overflow-hidden bg-surface-0 px-5 py-10">
-      <div className="pointer-events-none absolute -top-40 left-1/2 h-[480px] w-[720px] -translate-x-1/2 rounded-full bg-[radial-gradient(closest-side,var(--accent-soft),transparent)]" />
-      <div className="relative w-full max-w-[400px] animate-fade-up">{children}</div>
+    <div className="sky-center grid min-h-dvh place-items-center px-5 py-10">
+      <div className="w-full max-w-[400px] animate-fade-up">{children}</div>
     </div>
   );
 }
@@ -69,7 +67,6 @@ export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: (
   const [pin2, setPin2] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const keyRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     // Storage refused (some private windows): say so before the one-time key is spent.
@@ -116,11 +113,11 @@ export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: (
   if (mode === "blocked") {
     return (
       <Frame>
-        <div className="rounded-[18px] bg-surface-2/90 p-7 shadow-pop backdrop-blur-xl hairline">
-          <span className="grid size-10 place-items-center rounded-[12px] bg-warn/15 text-warn">
+        <div className="satin rounded-[22px] p-7 shadow-pop">
+          <span className="grid size-11 place-items-center rounded-[13px] bg-warn/15 text-warn-ink">
             <ShieldAlert className="size-5" />
           </span>
-          <h1 className="mt-4 text-[17px] font-semibold text-balance">这个浏览器窗口存不了登录钥匙</h1>
+          <h1 className="mt-4 text-[19px] leading-snug font-semibold tracking-[-0.01em] text-balance">这个浏览器窗口存不了登录钥匙</h1>
           <p className="mt-2 text-[13px] leading-relaxed text-fg-2">
             登录要在浏览器里存一把导不出来的钥匙，这个窗口不允许（常见于无痕或隐私模式，或者关掉了网站数据）。请换一个普通窗口再打开这个网址。
           </p>
@@ -132,49 +129,45 @@ export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: (
 
   return (
     <Frame>
-      <form onSubmit={submit} className="rounded-[18px] bg-surface-2/90 p-7 shadow-pop backdrop-blur-xl hairline">
-        <div className="mb-6 flex items-center gap-3">
-          <span className="grid size-10 place-items-center rounded-[12px] bg-accent-soft text-accent-text">{mode === "first" ? <KeyRound className="size-5" /> : <LockKeyhole className="size-5" />}</span>
+      <form onSubmit={submit} className="satin rounded-[22px] p-7 shadow-pop">
+        <div className="mb-6 flex items-center gap-3.5">
+          <span className="raised grid size-11 shrink-0 place-items-center rounded-[13px] text-accent-text">{mode === "first" ? <KeyRound className="size-5" /> : <LockKeyhole className="size-5" />}</span>
           <div>
-            <h1 className="text-[17px] font-semibold">{mode === "first" ? "首次登录这台浏览器" : "欢迎回来"}</h1>
-            <p className="text-xs text-fg-3">{mode === "first" ? "输入管理员给你的 64 位密钥，并设置 PIN" : "输入 PIN 解锁"}</p>
+            <h1 className="text-[19px] leading-snug font-semibold tracking-[-0.01em]">{mode === "first" ? "首次登录这台浏览器" : "欢迎回来"}</h1>
+            <p className="mt-0.5 text-xs text-fg-2">{mode === "first" ? "输入管理员给你的 64 位密钥，并设置 PIN" : "输入 PIN 解锁"}</p>
           </div>
         </div>
         <div className="space-y-4">
           {mode === "first" ? (
             <div>
               <Label htmlFor="key">64 位密钥</Label>
-              <textarea
+              <Textarea
                 id="key"
-                ref={keyRef}
                 autoFocus
                 spellCheck={false}
                 autoComplete="off"
                 value={key}
                 onChange={(e) => setKey(e.target.value)}
                 rows={3}
-                className={cn(
-                  "w-full resize-none rounded-[10px] bg-surface-1 px-3 py-2.5 font-mono text-[13px] leading-relaxed tracking-wide text-fg-1 hairline",
-                  "focus:border-accent/60 focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none",
-                )}
+                className="resize-none font-mono text-[13px] tracking-wide break-all placeholder:font-sans placeholder:tracking-normal"
                 placeholder="粘贴密钥"
               />
-              <p className="tnum mt-1 text-right text-[11px] text-fg-4">{cleanKey.length} / 64</p>
+              <p className="tnum mt-1.5 text-right text-xs text-fg-3">{cleanKey.length} / 64</p>
             </div>
           ) : null}
           <PinInput label={mode === "first" ? "设置 PIN（4–12 位数字）" : "PIN"} value={pin} onChange={setPin} autoFocus={mode === "pin"} />
           {mode === "first" ? <PinInput label="再输一次 PIN" value={pin2} onChange={setPin2} /> : null}
-          {error ? <p className="rounded-[10px] bg-bad/10 px-3 py-2 text-[13px] text-bad">{error}</p> : null}
+          {error ? <p className="rounded-[10px] bg-bad/10 px-3 py-2 text-[13px] text-bad-ink">{error}</p> : null}
           <Button type="submit" variant="primary" size="lg" className="w-full" disabled={busy}>
             {busy ? <Loader2 className="animate-spin-fast" /> : null}
             {mode === "first" ? "登记这台浏览器" : "解锁"}
           </Button>
         </div>
-        <p className="mt-5 text-center text-[11px] leading-relaxed text-fg-4">
+        <p className="mt-5 text-center text-xs leading-relaxed text-balance text-fg-3">
           {mode === "first" ? "密钥只能用一次。登记后，这台浏览器会保存一把导不出来的钥匙，以后只需 PIN。" : "连续输错会被暂时锁定。"}
         </p>
         {mode === "pin" ? (
-          <button type="button" className="mt-3 w-full text-center text-[11px] text-fg-3 hover:text-fg-1" onClick={() => setMode("first")}>
+          <button type="button" className="mt-3 w-full rounded-[6px] py-1 text-center text-xs text-fg-2 hover:text-fg-1" onClick={() => setMode("first")}>
             用新的 64 位密钥重新登记
           </button>
         ) : null}

@@ -1,7 +1,8 @@
 /**
- * Base components in the shadcn/ui style (source we own, Radix underneath), themed for
- * the deep-space console. Motion follows docs/frontend.md §4: press feedback 140 ms,
- * popovers/tooltips scale from their trigger, nothing animates on keyboard actions.
+ * Base components in the shadcn/ui style (source we own, Radix underneath), in Hive's materials
+ * (globals.css: satin cards, raised metal, recessed wells). Motion follows docs/frontend.md §4:
+ * press feedback 140 ms, popovers/tooltips scale from their trigger and leave faster than they
+ * come, nothing animates on keyboard actions.
  */
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import * as DropdownPrimitive from "@radix-ui/react-dropdown-menu";
@@ -11,22 +12,22 @@ import * as SwitchPrimitive from "@radix-ui/react-switch";
 import * as TabsPrimitive from "@radix-ui/react-tabs";
 import * as TooltipPrimitive from "@radix-ui/react-tooltip";
 import { type VariantProps, cva } from "class-variance-authority";
-import { X } from "lucide-react";
+import { ChevronDown, X } from "lucide-react";
 import { type ComponentProps, type ReactNode, forwardRef } from "react";
 import { cn } from "../../lib/utils";
 
 // ---------------------------------------------------------------- Button
 
 const buttonVariants = cva(
-  "pressable inline-flex select-none items-center justify-center gap-2 whitespace-nowrap rounded-[10px] font-medium disabled:pointer-events-none disabled:opacity-45 [&_svg]:shrink-0",
+  "pressable inline-flex shrink-0 select-none items-center justify-center gap-2 whitespace-nowrap rounded-[10px] font-medium disabled:pointer-events-none disabled:opacity-45 [&_svg]:shrink-0",
   {
     variants: {
       variant: {
-        primary: "bg-accent text-accent-fg hover:brightness-110 shadow-[0_0_0_1px_rgb(255_255_255/0.06)_inset]",
-        secondary: "bg-surface-3 text-fg-1 hairline hover:bg-surface-4",
+        primary: "metal font-semibold hover:brightness-[1.06] active:brightness-95",
+        secondary: "raised text-fg-1 hover:brightness-[1.04] active:brightness-95",
         ghost: "text-fg-2 hover:bg-surface-3 hover:text-fg-1",
-        outline: "hairline text-fg-1 hover:bg-surface-3",
-        danger: "bg-bad/12 text-bad hover:bg-bad/18",
+        outline: "border border-line-strong text-fg-1 hover:bg-surface-3",
+        danger: "bg-bad/12 text-bad-ink hover:bg-bad/18",
       },
       size: {
         sm: "h-8 px-3 text-[13px] [&_svg]:size-3.5",
@@ -53,15 +54,15 @@ Button.displayName = "Button";
 // ---------------------------------------------------------------- Card
 
 export function Card({ className, ...props }: ComponentProps<"div">) {
-  return <div className={cn("rounded-[14px] bg-surface-2 hairline shadow-card", className)} {...props} />;
+  return <div className={cn("satin rounded-card", className)} {...props} />;
 }
 
 export function CardHeader({ title, hint, action, className }: { title: ReactNode; hint?: ReactNode; action?: ReactNode; className?: string }) {
   return (
     <div className={cn("flex items-start justify-between gap-3 px-5 pt-4 pb-3", className)}>
       <div className="min-w-0">
-        <h3 className="truncate text-[13px] font-semibold tracking-[0.01em] text-fg-1">{title}</h3>
-        {hint ? <p className="mt-0.5 text-xs text-fg-3">{hint}</p> : null}
+        <h3 className="truncate text-sm font-semibold text-fg-1">{title}</h3>
+        {hint ? <p className="mt-0.5 text-xs leading-relaxed text-fg-3">{hint}</p> : null}
       </div>
       {action}
     </div>
@@ -70,14 +71,14 @@ export function CardHeader({ title, hint, action, className }: { title: ReactNod
 
 // ---------------------------------------------------------------- Badge
 
-const badgeVariants = cva("inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-4 tnum", {
+const badgeVariants = cva("inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium leading-4 tnum", {
   variants: {
     tone: {
-      neutral: "bg-surface-3 text-fg-2",
+      neutral: "bg-surface-4/70 text-fg-2",
       accent: "bg-accent-soft text-accent-text",
-      ok: "bg-ok/12 text-ok",
-      warn: "bg-warn/12 text-warn",
-      bad: "bg-bad/12 text-bad",
+      ok: "bg-ok/12 text-ok-ink",
+      warn: "bg-warn/12 text-warn-ink",
+      bad: "bg-bad/12 text-bad-ink",
     },
   },
   defaultVariants: { tone: "neutral" },
@@ -87,14 +88,19 @@ export function Badge({ className, tone, ...props }: ComponentProps<"span"> & Va
   return <span className={cn(badgeVariants({ tone }), className)} {...props} />;
 }
 
-// ---------------------------------------------------------------- Input
+// ---------------------------------------------------------------- Fields
+
+/** Recessed, and lit around the edge while it has the focus. */
+const field =
+  "rounded-[10px] border border-line-strong bg-surface-1 text-fg-1 shadow-[inset_0_1px_2px_var(--shade-1)] placeholder:text-fg-4 " +
+  "tinted focus:border-accent/70 focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none";
 
 export const Input = forwardRef<HTMLInputElement, ComponentProps<"input">>(({ className, ...props }, ref) => (
   <input
     ref={ref}
     className={cn(
-      "h-10 w-full rounded-[10px] bg-surface-1 px-3 text-sm text-fg-1 hairline placeholder:text-fg-4",
-      "transition-[border-color,box-shadow] duration-150 focus:border-accent/60 focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none",
+      "h-10 w-full px-3 text-sm",
+      field,
       className,
     )}
     {...props}
@@ -106,8 +112,8 @@ export const Textarea = forwardRef<HTMLTextAreaElement, ComponentProps<"textarea
   <textarea
     ref={ref}
     className={cn(
-      "min-h-24 w-full rounded-[10px] bg-surface-1 px-3 py-2.5 text-sm text-fg-1 hairline placeholder:text-fg-4",
-      "transition-[border-color,box-shadow] duration-150 focus:border-accent/60 focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none",
+      "min-h-24 w-full px-3 py-2.5 text-sm leading-relaxed",
+      field,
       className,
     )}
     {...props}
@@ -115,22 +121,38 @@ export const Textarea = forwardRef<HTMLTextAreaElement, ComponentProps<"textarea
 ));
 Textarea.displayName = "Textarea";
 
+/** The system's own list (best on phones, reads well with screen readers) in our clothes. */
+export function Select({ className, children, ...props }: ComponentProps<"select">) {
+  return (
+    <span className={cn("relative inline-flex min-w-0", className)}>
+      <select
+        className="raised pressable h-8 w-full min-w-0 appearance-none truncate rounded-[10px] pr-8 pl-3 text-[13px] text-fg-1 [&>option]:bg-surface-2 [&>option]:text-fg-1"
+        {...props}
+      >
+        {children}
+      </select>
+      <ChevronDown aria-hidden className="pointer-events-none absolute top-1/2 right-2.5 size-3.5 -translate-y-1/2 text-fg-3" />
+    </span>
+  );
+}
+
 // ---------------------------------------------------------------- Switch
 
 export function Switch({ className, ...props }: ComponentProps<typeof SwitchPrimitive.Root>) {
   return (
     <SwitchPrimitive.Root
       className={cn(
-        "relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full bg-surface-4 hairline",
-        "transition-colors duration-200 data-[state=checked]:border-transparent data-[state=checked]:bg-accent disabled:opacity-45",
+        "relative inline-flex h-[24px] w-[42px] shrink-0 items-center rounded-full bg-surface-4 shadow-[inset_0_1px_3px_var(--shade-2),inset_0_0_0_1px_var(--line)]",
+        "data-[state=checked]:bg-[linear-gradient(180deg,var(--metal-hi),var(--metal-lo))] disabled:opacity-45",
+        "after:absolute after:-inset-2.5 after:content-['']",
         className,
       )}
       {...props}
     >
       <SwitchPrimitive.Thumb
         className={cn(
-          "pointer-events-none block size-[16px] translate-x-[2px] rounded-full bg-fg-1 shadow-sm",
-          "transition-transform duration-200 [transition-timing-function:var(--ease-out)] data-[state=checked]:translate-x-[18px] data-[state=checked]:bg-accent-fg",
+          "pointer-events-none block size-[18px] translate-x-[3px] rounded-full bg-[linear-gradient(180deg,#fffdf9,#e6ded3)] shadow-[0_1px_3px_rgb(0_0_0/0.35)] data-[state=checked]:bg-metal-fg data-[state=checked]:bg-none",
+          "transition-transform duration-200 [transition-timing-function:var(--ease-out)] data-[state=checked]:translate-x-[21px]",
         )}
       />
     </SwitchPrimitive.Root>
@@ -150,8 +172,8 @@ export function Tip({ content, children, side = "top" }: { content: ReactNode; c
           side={side}
           sideOffset={6}
           className={cn(
-            "z-50 max-w-72 rounded-[8px] bg-surface-4 px-2.5 py-1.5 text-xs text-fg-1 shadow-pop",
-            "origin-[var(--radix-tooltip-content-transform-origin)] data-[state=delayed-open]:animate-[fade-up_140ms_var(--ease-out)]",
+            "satin z-50 max-w-72 rounded-[9px] px-2.5 py-1.5 text-xs leading-relaxed text-fg-1 shadow-pop",
+            "origin-[var(--radix-tooltip-content-transform-origin)] data-[state=delayed-open]:animate-[pop-in_140ms_var(--ease-out)]",
           )}
         >
           {content}
@@ -170,17 +192,17 @@ export const DialogClose = DialogPrimitive.Close;
 export function DialogContent({ title, description, children, className }: { title: ReactNode; description?: ReactNode; children: ReactNode; className?: string }) {
   return (
     <DialogPrimitive.Portal>
-      <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] data-[state=open]:animate-[fade-up_180ms_var(--ease-out)]" />
+      <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-[rgb(18_12_7/0.5)] backdrop-blur-[3px] data-[state=closed]:animate-[fade-out_140ms_ease-out_forwards] data-[state=open]:animate-[fade-in_180ms_ease-out]" />
       <DialogPrimitive.Content
         className={cn(
-          "fixed top-1/2 left-1/2 z-50 w-[min(92vw,480px)] -translate-x-1/2 -translate-y-1/2 rounded-[16px] bg-surface-2 p-6 shadow-pop hairline",
-          "data-[state=open]:animate-[dialog-in_220ms_var(--ease-out)]",
+          "satin fixed top-1/2 left-1/2 z-50 outline-none max-h-[88dvh] w-[min(92vw,480px)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-[20px] p-6 shadow-pop",
+          "data-[state=closed]:animate-[dialog-out_140ms_var(--ease-out)_forwards] data-[state=open]:animate-[dialog-in_220ms_var(--ease-out)]",
           className,
         )}
       >
         <div className="mb-4 pr-8">
-          <DialogPrimitive.Title className="text-base font-semibold text-fg-1">{title}</DialogPrimitive.Title>
-          {description ? <DialogPrimitive.Description className="mt-1 text-[13px] leading-relaxed text-fg-3">{description}</DialogPrimitive.Description> : null}
+          <DialogPrimitive.Title className="text-[17px] leading-snug font-semibold tracking-[-0.01em] text-fg-1">{title}</DialogPrimitive.Title>
+          {description ? <DialogPrimitive.Description className="mt-1.5 text-[13px] leading-relaxed text-fg-2">{description}</DialogPrimitive.Description> : null}
         </div>
         {children}
         <DialogPrimitive.Close asChild>
@@ -205,8 +227,8 @@ export function PopoverContent({ className, align = "end", ...props }: Component
         align={align}
         sideOffset={8}
         className={cn(
-          "z-50 w-72 rounded-[12px] bg-surface-2 p-3 shadow-pop hairline",
-          "origin-[var(--radix-popover-content-transform-origin)] data-[state=open]:animate-[pop-in_160ms_var(--ease-out)]",
+          "satin z-50 w-72 max-w-[calc(100vw-1.5rem)] outline-none rounded-[14px] p-3 shadow-pop",
+          "origin-[var(--radix-popover-content-transform-origin)] data-[state=closed]:animate-[pop-out_100ms_ease-out_forwards] data-[state=open]:animate-[pop-in_160ms_var(--ease-out)]",
           className,
         )}
         {...props}
@@ -225,8 +247,8 @@ export function DropdownContent({ className, align = "end", ...props }: Componen
         align={align}
         sideOffset={6}
         className={cn(
-          "z-50 min-w-44 rounded-[12px] bg-surface-2 p-1 shadow-pop hairline",
-          "origin-[var(--radix-dropdown-menu-content-transform-origin)] data-[state=open]:animate-[pop-in_150ms_var(--ease-out)]",
+          "satin z-50 min-w-44 rounded-[14px] p-1 shadow-pop",
+          "origin-[var(--radix-dropdown-menu-content-transform-origin)] data-[state=closed]:animate-[pop-out_100ms_ease-out_forwards] data-[state=open]:animate-[pop-in_150ms_var(--ease-out)]",
           className,
         )}
         {...props}
@@ -240,7 +262,7 @@ export function DropdownItem({ className, danger, ...props }: ComponentProps<typ
     <DropdownPrimitive.Item
       className={cn(
         "flex cursor-default select-none items-center gap-2 rounded-[8px] px-2.5 py-2 text-[13px] outline-none [&_svg]:size-4",
-        danger ? "text-bad data-[highlighted]:bg-bad/10" : "text-fg-2 data-[highlighted]:bg-surface-3 data-[highlighted]:text-fg-1",
+        danger ? "text-bad-ink data-[highlighted]:bg-bad/10" : "text-fg-2 data-[highlighted]:bg-surface-3 data-[highlighted]:text-fg-1",
         className,
       )}
       {...props}
@@ -250,21 +272,21 @@ export function DropdownItem({ className, danger, ...props }: ComponentProps<typ
 
 export const DropdownSeparator = () => <DropdownPrimitive.Separator className="my-1 h-px bg-line" />;
 
-// ---------------------------------------------------------------- Tabs (underline that slides)
+// ---------------------------------------------------------------- Tabs
 
 export const Tabs = TabsPrimitive.Root;
 export const TabsContent = TabsPrimitive.Content;
 
 export function TabsList({ items, className }: { items: { value: string; label: ReactNode }[]; className?: string }) {
   return (
-    <TabsPrimitive.List className={cn("flex gap-1 border-b border-line", className)}>
+    <TabsPrimitive.List className={cn("flex gap-5 overflow-x-auto border-b border-line [scrollbar-width:none]", className)}>
       {items.map((it) => (
         <TabsPrimitive.Trigger
           key={it.value}
           value={it.value}
           className={cn(
-            "relative -mb-px px-3 py-2.5 text-[13px] font-medium text-fg-3 transition-colors duration-150 hover:text-fg-1",
-            "after:absolute after:inset-x-3 after:bottom-0 after:h-[2px] after:rounded-full after:bg-accent after:opacity-0 after:transition-opacity after:duration-150",
+            "relative shrink-0 rounded-[6px] py-2.5 text-[13px] font-medium whitespace-nowrap tinted text-fg-3 hover:text-fg-1 focus-visible:bg-accent-soft focus-visible:outline-none",
+            "after:absolute after:inset-x-0 after:bottom-0 after:h-[2px] after:rounded-full after:bg-accent after:opacity-0 after:transition-opacity after:duration-150",
             "data-[state=active]:text-fg-1 data-[state=active]:after:opacity-100",
           )}
         >
@@ -277,9 +299,9 @@ export function TabsList({ items, className }: { items: { value: string; label: 
 
 // ---------------------------------------------------------------- Segmented control
 
-export function Segmented<T extends string>({ value, onChange, items, className }: { value: T; onChange: (v: T) => void; items: { value: T; label: ReactNode; icon?: ReactNode }[]; className?: string }) {
+export function Segmented<T extends string>({ value, onChange, items, label, disabled, className }: { value: T; onChange: (v: T) => void; items: { value: T; label: ReactNode; icon?: ReactNode }[]; label: string; disabled?: boolean; className?: string }) {
   return (
-    <div role="radiogroup" className={cn("inline-flex rounded-[10px] bg-surface-3 p-0.5 hairline", className)}>
+    <div role="radiogroup" aria-label={label} className={cn("well inline-flex rounded-[11px] p-[3px]", className)}>
       {items.map((it) => {
         const active = it.value === value;
         return (
@@ -287,10 +309,11 @@ export function Segmented<T extends string>({ value, onChange, items, className 
             key={it.value}
             role="radio"
             aria-checked={active}
+            disabled={disabled}
             onClick={() => onChange(it.value)}
             className={cn(
-              "pressable inline-flex h-7 items-center gap-1.5 rounded-[8px] px-2.5 text-[12px] font-medium [&_svg]:size-3.5",
-              active ? "bg-surface-1 text-fg-1 shadow-sm" : "text-fg-3 hover:text-fg-1",
+              "pressable inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-[8px] px-3 text-[12px] font-medium whitespace-nowrap disabled:opacity-60 [&_svg]:size-3.5",
+              active ? "raised text-fg-1" : "text-fg-3 hover:text-fg-1",
             )}
           >
             {it.icon}
@@ -305,16 +328,24 @@ export function Segmented<T extends string>({ value, onChange, items, className 
 // ---------------------------------------------------------------- Skeleton & empty state
 
 export function Skeleton({ className }: { className?: string }) {
-  return <div className={cn("animate-pulse rounded-[8px] bg-surface-3", className)} />;
+  return (
+    <div
+      className={cn(
+        "relative overflow-hidden rounded-[8px] bg-surface-3",
+        "after:absolute after:inset-0 after:-translate-x-full after:animate-[glint_1.6s_ease-in-out_infinite] after:bg-[linear-gradient(100deg,transparent_20%,var(--sheen)_50%,transparent_80%)] after:opacity-60 after:content-['']",
+        className,
+      )}
+    />
+  );
 }
 
 export function Empty({ icon, title, hint, action }: { icon: ReactNode; title: ReactNode; hint?: ReactNode; action?: ReactNode }) {
   return (
     <div className="flex flex-col items-center justify-center gap-3 px-6 py-14 text-center">
-      <div className="grid size-11 place-items-center rounded-[12px] bg-surface-3 text-fg-3 hairline [&_svg]:size-5">{icon}</div>
+      <div className="raised grid size-12 place-items-center rounded-[14px] text-fg-3 [&_svg]:size-5">{icon}</div>
       <div>
         <p className="text-sm font-medium text-fg-1">{title}</p>
-        {hint ? <p className="mt-1 max-w-80 text-[13px] leading-relaxed text-fg-3">{hint}</p> : null}
+        {hint ? <p className="mx-auto mt-1 max-w-80 text-[13px] leading-relaxed text-balance text-fg-3">{hint}</p> : null}
       </div>
       {action}
     </div>

@@ -88,7 +88,7 @@ function ActivitySummary({ text, expanded, onToggle }: { text: string; expanded:
       <p
         ref={ref}
         className={cn(
-          "font-mono text-[11px] leading-relaxed wrap-anywhere",
+          "font-mono text-xs leading-relaxed wrap-anywhere",
           expanded ? "whitespace-pre-wrap text-fg-2" : "line-clamp-2 whitespace-pre-line text-fg-3",
         )}
         title={expanded ? undefined : text}
@@ -100,7 +100,7 @@ function ActivitySummary({ text, expanded, onToggle }: { text: string; expanded:
           type="button"
           onClick={onToggle}
           aria-expanded={expanded}
-          className="mt-0.5 text-[11px] text-accent-text hover:underline"
+          className="mt-0.5 rounded-[4px] text-xs text-accent-text hover:underline"
         >
           {expanded ? "收起" : "展开完整内容"}
         </button>
@@ -154,8 +154,8 @@ export function ActivityList({
         const summary = e.summary.trim();
         const isExpanded = expanded.has(rowKey);
         return (
-          <li key={rowKey} className="flex items-start gap-3 px-4 py-3 sm:px-5">
-            <span className={cn("mt-0.5 grid size-7 shrink-0 place-items-center rounded-[8px] bg-surface-3", risky ? "text-warn" : "text-fg-3")}>
+          <li key={rowKey} className="flex items-start gap-3 px-4 py-3.5 sm:px-5">
+            <span className={cn("mt-0.5 grid size-8 shrink-0 place-items-center rounded-[10px]", risky ? "bg-warn/12 text-warn-ink" : "bg-surface-3 text-fg-2")}>
               <Icon className="size-3.5" />
             </span>
             <div className="min-w-0 flex-1">
@@ -190,7 +190,7 @@ export function ActivityList({
                 <time
                   dateTime={validTime ? new Date(e.at * 1000).toISOString() : undefined}
                   title={timeTitle}
-                  className={cn("tnum shrink-0 whitespace-nowrap text-[11px]", ahead ? "text-warn" : "text-fg-3")}
+                  className={cn("tnum shrink-0 text-xs whitespace-nowrap", ahead ? "text-warn-ink" : "text-fg-3")}
                 >
                   {formatClock(e.at, nowMs)}
                   {ahead ? " · 偏快" : ""}
