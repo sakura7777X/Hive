@@ -28,7 +28,15 @@ struct Progress {
     #[serde(default)]
     sent_stage: BTreeMap<DeviceId, usize>,
     healthy_since: Option<i64>,
+    /// When each device was last handed the update (dispatch, reconnect, line report).
+    #[serde(default)]
+    handed: BTreeMap<DeviceId, i64>,
 }
+
+/// A line report this soon after a hand-over does not hand over again: a B reports all
+/// its lines right after it reconnects, and the reconnect just handed them all over
+/// (review Q-04).
+const HANDED_QUIET_SECS: i64 = 30;
 fn verify(ctx: &Ctx, a: &BadgeBody, p: &RolloutStartParams) -> Result<RolloutOrder> {
     let m = verify_by(
         &p.manifest,
@@ -120,6 +128,7 @@ pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result
             sent: BTreeSet::new(),
             sent_stage: BTreeMap::new(),
             healthy_since: Some(now()),
+            handed: BTreeMap::new(),
         },
     )?;
     ctx.notify(
@@ -242,12 +251,19 @@ fn frame(p: &Progress, a: &Device, stage: usize, target: &DeviceId) -> ServerFra
 /// `via` (a B for its C devices, or the device itself): every such device behind `via`, or
 /// only those in `only`.
 fn redeliver(ctx: &mut Ctx, via: &DeviceId, only: Option<&[DeviceId]>) -> Result<()> {
-    let Some((p, order, a)) = running(ctx)? else {
+    let Some((mut p, order, a)) = running(ctx)? else {
         return Ok(());
     };
+    let t = now();
+    let mut handed = vec![];
     for d in Device::all(ctx.db)?.iter().filter(|d| {
         p.sent.contains(d.id())
-            && only.is_none_or(|ids| ids.contains(d.id()))
+            && only.is_none_or(|ids| {
+                ids.contains(d.id())
+                    && p.handed
+                        .get(d.id())
+                        .is_none_or(|h| t - h >= HANDED_QUIET_SECS)
+            })
             && !d.revoked
             && d.update.as_ref() == Some(&order.version)
             && d.version.as_ref() != Some(&order.version)
@@ -262,9 +278,28 @@ fn redeliver(ctx: &mut Ctx, via: &DeviceId, only: Option<&[DeviceId]>) -> Result
         });
         if let Some(stage) = stage {
             ctx.send(via, frame(&p, &a, stage, d.id()));
+            handed.push(d.id().clone());
         }
     }
-    Ok(())
+    if handed.is_empty() {
+        return Ok(());
+    }
+    for id in handed {
+        p.handed.insert(id, t);
+    }
+    put(ctx.db, "system", "rollout", &p)
+}
+
+/// Move every recorded hand-over `secs` into the past.
+#[cfg(test)]
+pub(crate) fn age_hand_overs(ctx: &Ctx, secs: i64) -> Result<()> {
+    let Some(mut p) = get::<Progress>(ctx.db, "system", "rollout")? else {
+        return Ok(());
+    };
+    for t in p.handed.values_mut() {
+        *t -= secs;
+    }
+    put(ctx.db, "system", "rollout", &p)
 }
 
 /// A B reported its lines: the C devices on them that were named while their line was
@@ -316,6 +351,7 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
             if i < count || stage.devices.contains(d.id()) {
                 p.sent.insert(d.id().clone());
                 p.sent_stage.insert(d.id().clone(), p.stage);
+                p.handed.insert(d.id().clone(), now());
                 d.update = Some(order.version.clone());
                 d.save(ctx)?;
                 ctx.send(

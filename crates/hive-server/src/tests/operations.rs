@@ -458,6 +458,11 @@ async fn a_line_reported_after_its_batch_is_handed_the_update_again() {
         .unwrap();
     l.app.tx(|ctx| rollout::tick(ctx, None)).await.unwrap();
     until(&mut ws, to(&c)).await;
+    // The report comes some time after the hand-over (one right after it is skipped).
+    l.app
+        .tx(|ctx| rollout::age_hand_overs(ctx, 60))
+        .await
+        .unwrap();
     let line = hive_proto::ws::CLineReport {
         c: c.id().clone(),
         network_name: "hv-late".into(),
@@ -490,6 +495,11 @@ async fn a_line_report_hands_over_only_the_lines_it_reports() {
         }
         let order = plan(&a, &update, vec![batch(&[&b, &first, &second], 0)]);
         rollout::start(ctx, &a.b, order)?;
+        // Right after a hand-over (a B reports all its lines as it reconnects) nothing is
+        // queued again (review Q-04)...
+        rollout::lines_reported(ctx, b.id(), &[first.id().clone()])?;
+        // ...later, only what the report names.
+        rollout::age_hand_overs(ctx, 60)?;
         rollout::lines_reported(ctx, b.id(), &[first.id().clone()])
     })
     .await
