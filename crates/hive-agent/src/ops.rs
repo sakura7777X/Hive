@@ -61,9 +61,16 @@ pub async fn own_status(agent: &Agent) -> serde_json::Value {
     serde_json::to_value(agent.heartbeat(metrics).await).unwrap_or_default()
 }
 
+/// Maximum number of processes returned for a single `ps` query.
+pub(crate) const PS_LIMIT_MAX: u32 = 500;
+
+pub(crate) fn clamp_ps_limit(limit: Option<u32>) -> usize {
+    limit.unwrap_or(50).min(PS_LIMIT_MAX) as usize
+}
+
 /// This device's own process list: the answer a `ps.list` letter gets.
 pub async fn own_processes(limit: Option<u32>) -> anyhow::Result<Vec<ProcessInfo>> {
-    let limit = limit.unwrap_or(50).min(500) as usize;
+    let limit = clamp_ps_limit(limit);
     Ok(tokio::task::spawn_blocking(move || crate::exec::process_list(limit)).await?)
 }
 
