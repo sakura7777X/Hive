@@ -218,6 +218,7 @@ async fn exec(
         let p: ExecParams = serde_json::from_value(opened.envelope.params.clone())
             .map_err(|_| err(ErrorCode::Invalid, "bad parameters"))?;
         let c = dispatch::check(&agent, opened, id, me, Capability::Exec)?;
+        dispatch::never_twice(&agent, &c)?;
         Ok((c, p))
     }
     .await;

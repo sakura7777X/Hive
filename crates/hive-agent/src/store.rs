@@ -180,6 +180,23 @@ impl Store {
         })
     }
 
+    /// Note that the command in letter `id` starts now. `false`: it already did, perhaps
+    /// before a restart that also wiped the replay cache. Notes are kept longer than any
+    /// letter can live.
+    pub fn command_starts(&self, id: &str, now: i64) -> anyhow::Result<bool> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM kv WHERE key LIKE 'command:%' AND CAST(value AS INTEGER) < ?1",
+                params![now - 2 * hive_proto::limits::ENVELOPE_MAX_TTL_SECS],
+            )?;
+            c.execute(
+                "INSERT INTO kv (key, value) VALUES ('command:' || ?1, ?2) ON CONFLICT(key) DO NOTHING",
+                params![id, now.to_string()],
+            )
+            .map(|n| n == 1)
+        })
+    }
+
     pub fn kv_remove_if(&self, key: &str, value: &str) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute(
@@ -205,6 +222,17 @@ mod tests {
         store.kv_set("k", "v").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_started_command_is_remembered_until_its_letter_cannot_arrive_any_more() {
+        let s = Store::open_in_memory().unwrap();
+        s.kv_set("settings", "5").unwrap();
+        assert!(s.command_starts("one", 1000).unwrap());
+        assert!(!s.command_starts("one", 1900).unwrap());
+        assert!(s.command_starts("two", 5000).unwrap());
+        assert!(s.command_starts("one", 5000).unwrap(), "cleaned up by now");
+        assert_eq!(s.kv_get("settings").unwrap().as_deref(), Some("5"));
     }
 
     #[test]

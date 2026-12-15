@@ -80,6 +80,9 @@ impl Exec {
                     ),
                     Some("forbidden") => format!("没有在 {dev} 上执行命令的权限"),
                     Some("unavailable" | "timeout") => format!("连不上 {dev}，请检查它是否在线"),
+                    Some("replay") => format!(
+                        "命令可能只跑了一半：中途 {dev} 重启了，或者连接断了。没有自动重跑，请先看看做到哪一步，再决定要不要重来"
+                    ),
                     Some("not_found") => format!("找不到设备 {dev} 或要执行的程序"),
                     _ => "exec 失败，请检查设备连接、程序和执行权限".to_owned(),
                 });
