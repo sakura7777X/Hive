@@ -207,7 +207,12 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
                 );
             }
         }
-        DisconnectAll | ReconnectAll => println!("已发出通知"),
+        // The desk tells every other device; this one's road is left as it is (review of the
+        // real-network test: "disconnect-all" did not stop A's own road).
+        DisconnectAll => println!(
+            "已通知其他设备断开道路（和前台的联系保留，可用 hive reconnect-all 恢复）；本机道路没动，要断开本机请再执行 hive road stop"
+        ),
+        ReconnectAll => println!("已通知其他设备恢复道路"),
         Update(crate::Update::Push { canary, wait, .. }) => {
             let version = text(&v["version"]);
             let ids = |key: &str| {
