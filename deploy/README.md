@@ -41,6 +41,19 @@ Cloudflare 令牌只给“这个域名的 DNS 编辑”权限。令牌只放在 
 - `relay_port`：备用中继端口，默认 11020。
 - `cli_bin`：EasyTier 命令行的路径（VPS 上由第 3 步装好）。
 
+### 2.1 设备地图的离线 IP 库（可选）
+
+前台会在设备连上来时，用本地的离线 IP 库查出大致城市和坐标（只存结果，不存也不记录 IP），缺库时自动跳过，本人也可以在界面里手动修改位置。默认读取 `<data_dir>/geo.mmdb`（可在 `hive-server.toml` 顶层用 `geo_db = "/path/to/geo.mmdb"` 指定），文件更新后前台自动热加载，不用重启。
+
+```sh
+sudo install -m 0755 deploy/geo/update-geo-db.sh /usr/local/bin/hive-geo-update
+sudo install -m 0644 deploy/geo/hive-geo.service deploy/geo/hive-geo.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now hive-geo.timer
+sudo systemctl start hive-geo.service   # 立即下载一次
+```
+
+> 离线 IP 数据来源：[IP Geolocation by DB-IP](https://db-ip.com)（DB-IP City Lite，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可分发）。
+
 ## 3. VPS 上的管家（角色 S）
 
 VPS 自己也是一台设备：它的管家运行“介绍人”（常开，只帮设备互相认识、从不搬数据）和需要时的“备用中继”（D-07）。

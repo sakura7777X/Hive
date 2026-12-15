@@ -210,6 +210,68 @@ async fn exercise(dir: &Path) {
     assert_eq!(result.exit_code, Some(0));
     assert_eq!(result.stdout.trim(), "hi");
 
+    // Local denial on target notifies the desk (inbox becomes Denied, pending_inbox == 0).
+    let req_deny = requests::submit_request(
+        &b,
+        &a_id,
+        RequestKind::Access {
+            scopes: vec![Capability::Exec],
+            ttl_secs: 300,
+        },
+        "deny online test".into(),
+        600,
+    )
+    .await
+    .unwrap();
+    wait_for("queued deny request delivery", || {
+        requests::inbox(&a)
+            .iter()
+            .any(|i| i.request == req_deny && i.state == InboxState::Pending)
+    })
+    .await;
+    let (status, summary) = a.desk.ui_query("/ui/v1/summary").await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(summary["pending_inbox"], 1);
+    requests::decide_local(
+        &a,
+        &req_deny.id,
+        ApprovalDecision::Deny { note: "no".into() },
+    )
+    .await
+    .unwrap();
+    let (status, inbox) = a.desk.ui_query("/ui/v1/inbox").await.unwrap();
+    assert_eq!(status, 200);
+    let denied_item = inbox
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == req_deny.id.as_str())
+        .unwrap();
+    assert_eq!(denied_item["state"], "denied");
+    let (status, summary) = a.desk.ui_query("/ui/v1/summary").await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(summary["pending_inbox"], 0);
+
+    // Queue another request, shut the desk down, and confirm local denial still succeeds offline.
+    let req_offline = requests::submit_request(
+        &b,
+        &a_id,
+        RequestKind::Access {
+            scopes: vec![Capability::Exec],
+            ttl_secs: 300,
+        },
+        "deny offline test".into(),
+        600,
+    )
+    .await
+    .unwrap();
+    wait_for("queued offline deny request delivery", || {
+        requests::inbox(&a)
+            .iter()
+            .any(|i| i.request == req_offline && i.state == InboxState::Pending)
+    })
+    .await;
+
     issuer::revoke(&a, &b_id, "test").await.unwrap();
     wait_for("desk revocation", || {
         !b.desk.is_connected()
@@ -222,6 +284,24 @@ async fn exercise(dir: &Path) {
     worker.abort();
     admin.abort();
     desk.abort();
+    let _ = worker.await;
+    let _ = admin.await;
+    let _ = desk.await;
+    // Local denial still succeeds even after the desk is gone.
+    requests::decide_local(
+        &a,
+        &req_offline.id,
+        ApprovalDecision::Deny {
+            note: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        requests::inbox(&a)
+            .iter()
+            .any(|i| i.request == req_offline && i.state == InboxState::Denied)
+    );
 }
 
 #[test]

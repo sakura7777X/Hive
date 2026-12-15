@@ -78,6 +78,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 
 # --- storage / system ---
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+maxminddb = "0.34"
 sysinfo = "0.40"
 libc = "0.2"
 windows-service = "0.8"

@@ -2,6 +2,7 @@ mod devices;
 mod operations;
 mod rekey;
 mod storage;
+mod v016;
 mod web;
 
 use crate::{
@@ -151,7 +152,9 @@ impl Lab {
         let mut c = Config::load(&tmp.path().join("hive-server.toml")).unwrap();
         c.update_pubkey = Some(update.public());
         let mut app = AppState::new(c, road).await.unwrap();
-        Arc::get_mut(&mut app).unwrap().test_dir = Some(tmp);
+        let state = Arc::get_mut(&mut app).unwrap();
+        state.geo = Arc::new(crate::geo::NoopLookup);
+        state.test_dir = Some(tmp);
         app
     }
 

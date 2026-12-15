@@ -4,7 +4,7 @@
 
 use crate::{
     fallback::{self, net, peer},
-    now,
+    now, relay_nodes, road,
     roster::Device,
     state::Ctx,
 };
@@ -12,10 +12,10 @@ use anyhow::Result;
 use hive_proto::{
     Role,
     limits::GREEN_WITHIN_SECS,
-    net::PathKind,
+    net::{PathKind, RoadAdmission},
     ui::{NetworkLink, NetworkView, RelayNode, RelayNodeKind, RelaySeen},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use url::Url;
 
 pub fn view(ctx: &Ctx) -> Result<NetworkView> {
@@ -30,7 +30,7 @@ pub fn view(ctx: &Ctx) -> Result<NetworkView> {
     Ok(NetworkView {
         fallback_retry_at: controller.retry_at(),
         fallback: controller.state,
-        nodes: nodes(ctx, &online),
+        nodes: nodes(ctx, &online)?,
         links: links(&online),
     })
 }
@@ -63,7 +63,8 @@ fn links(online: &[&Device]) -> Vec<NetworkLink> {
                 continue;
             };
             let sides = [peer(a, b, &id), peer(b, a, &id)];
-            let path = if a.desk_only() || b.desk_only() {
+            let via_desk = a.desk_only() || b.desk_only() || a.prefer_desk || b.prefer_desk;
+            let path = if via_desk {
                 None
             } else if net(a, &id).is_none() || net(b, &id).is_none() {
                 continue; // a stopped or broken road says nothing about the way between them
@@ -80,8 +81,12 @@ fn links(online: &[&Device]) -> Vec<NetworkLink> {
                 a: a.id().clone(),
                 b: b.id().clone(),
                 path,
-                latency_ms: known().filter_map(|p| p.latency_ms).min(),
-                loss_pct: known().filter_map(|p| p.loss_pct).reduce(f32::max),
+                latency_ms: (!via_desk)
+                    .then(|| known().filter_map(|p| p.latency_ms).min())
+                    .flatten(),
+                loss_pct: (!via_desk)
+                    .then(|| known().filter_map(|p| p.loss_pct).reduce(f32::max))
+                    .flatten(),
             });
         }
     }
@@ -99,34 +104,62 @@ pub fn rank(p: &PathKind) -> u8 {
     }
 }
 
-fn nodes(ctx: &Ctx, online: &[&Device]) -> Vec<RelayNode> {
-    let road = &ctx.app.config.road;
+fn node_name(uri: &str, url: Option<&Url>) -> String {
+    url.and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port()?)))
+        .unwrap_or_else(|| uri.to_string())
+}
+
+fn nodes(ctx: &Ctx, online: &[&Device]) -> Result<Vec<RelayNode>> {
+    let road_cfg = &ctx.app.config.road;
     let host = ctx.app.config.public_url.host_str();
+    let secure_mode = road::admission(ctx.db)? == RoadAdmission::Credential;
+    let configured = relay_nodes::load(ctx)?;
     let vps = online.iter().find(|d| d.badge.role == Role::S);
     let mut found: BTreeMap<String, RelayNode> = BTreeMap::new();
+    let mut inactive: HashSet<String> = HashSet::new();
+    for cfg in &configured {
+        let url = Url::parse(&cfg.uri).ok();
+        if !cfg.enabled || (secure_mode && !cfg.secure) {
+            inactive.insert(cfg.uri.clone());
+        }
+        found.insert(
+            cfg.uri.clone(),
+            RelayNode {
+                kind: RelayNodeKind::Public,
+                name: node_name(&cfg.uri, url.as_ref()),
+                uri: cfg.uri.clone(),
+                enabled: cfg.enabled,
+                secure: cfg.secure,
+                note: cfg.note.clone(),
+                connected: 0,
+                expected: 0,
+                seen: vec![],
+            },
+        );
+    }
     for d in online {
         let Some(n) = net(d, &own_net(d)) else {
             continue;
         };
         for node in &n.nodes {
+            if inactive.contains(&node.uri) {
+                continue;
+            }
             let url = Url::parse(&node.uri).ok();
             let ours = host.is_some() && url.as_ref().and_then(|u| u.host_str()) == host;
             let port = url.as_ref().and_then(Url::port);
             let kind = match ours {
-                true if port == Some(road.relay_port) => RelayNodeKind::Standby,
+                true if port == Some(road_cfg.relay_port) => RelayNodeKind::Standby,
                 true => RelayNodeKind::Introducer,
                 false => RelayNodeKind::Public,
             };
             let entry = found.entry(node.uri.clone()).or_insert_with(|| RelayNode {
                 kind,
-                name: url
-                    .as_ref()
-                    .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port()?)))
-                    .unwrap_or_else(|| node.uri.clone()),
+                name: node_name(&node.uri, url.as_ref()),
                 uri: node.uri.clone(),
                 enabled: true,
                 secure: kind != RelayNodeKind::Public
-                    || road.peers.iter().any(|p| p.uri == node.uri && p.secure),
+                    || configured.iter().any(|p| p.uri == node.uri && p.secure),
                 note: String::new(),
                 connected: 0,
                 expected: 0,
@@ -149,5 +182,5 @@ fn nodes(ctx: &Ctx, online: &[&Device]) -> Vec<RelayNode> {
     }
     let mut list: Vec<RelayNode> = found.into_values().collect();
     list.sort_by_key(|n| (n.kind as u8, n.name.clone()));
-    list
+    Ok(list)
 }

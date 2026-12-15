@@ -24,6 +24,10 @@ pub struct Config {
     pub road: Road,
     pub telegram: Option<Telegram>,
     pub update_pubkey: Option<PublicKey>,
+    /// Offline MaxMind/DB-IP City database for rough device map locations.
+    /// Defaults to `<data_dir>/geo.mmdb` when omitted.
+    #[serde(default)]
+    pub geo_db: Option<PathBuf>,
 }
 fn listen() -> SocketAddr {
     ([127, 0, 0, 1], 8080).into()
@@ -95,6 +99,11 @@ impl Config {
     pub fn path(&self) -> PathBuf {
         self.data_dir.join("hive.db")
     }
+    pub fn geo_db_path(&self) -> PathBuf {
+        self.geo_db
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("geo.mmdb"))
+    }
     /// The hidden web entry, `<public_url>/_p/<entry_token>/` (what a new browser opens).
     pub fn entry_url(&self) -> Result<Url> {
         Ok(self
@@ -139,6 +148,7 @@ impl Config {
             road: Road::default(),
             telegram: None,
             update_pubkey: None,
+            geo_db: None,
         };
         c.validate()?;
         let text = toml::to_string_pretty(&c)?;

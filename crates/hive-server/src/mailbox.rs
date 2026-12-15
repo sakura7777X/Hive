@@ -121,7 +121,11 @@ pub fn open(ctx: &Ctx, b: &BadgeBody, letter: &Letter) -> Result<OpenedLetter> {
             && o.sender.role() == b.role
             && o.sender.pubkey() == &b.pubkey
     );
-    ensure!(e.action.is_server_action() == matches!(e.to, Recipient::Server));
+    let to_server = matches!(e.to, Recipient::Server);
+    ensure!(
+        e.action.is_server_action() == to_server
+            || (to_server && e.action == Action::RequestDecide)
+    );
     ensure!(
         ctx.db.execute(
             "INSERT OR IGNORE INTO replay VALUES(?,?,?)",
