@@ -59,8 +59,8 @@ export function Card({ className, ...props }: ComponentProps<"div">) {
 
 export function CardHeader({ title, hint, action, className }: { title: ReactNode; hint?: ReactNode; action?: ReactNode; className?: string }) {
   return (
-    <div className={cn("flex items-start justify-between gap-3 px-5 pt-4 pb-3", className)}>
-      <div className="min-w-0">
+    <div className={cn("flex flex-wrap items-start justify-between gap-3 px-5 pt-4 pb-3", className)}>
+      <div className="min-w-0 flex-1 basis-24">
         <h3 className="truncate text-sm font-semibold text-fg-1">{title}</h3>
         {hint ? <p className="mt-0.5 text-xs leading-relaxed text-fg-3">{hint}</p> : null}
       </div>

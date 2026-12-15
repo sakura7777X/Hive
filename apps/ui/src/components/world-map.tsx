@@ -131,11 +131,11 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
                 onPointerEnter={() => setFocus(d.device_id)}
                 onPointerLeave={() => setFocus((f) => (f === d.device_id ? null : f))}
               >
+                <title>{d.meta.name || d.device_id}</title>
                 <circle r={14} fill="url(#dot-glow)" />
                 <circle r={4} fill={LIGHT_FILL[d.light]} stroke="var(--surface-2)" strokeWidth={1.5} />
-                <text x={label.dx} y={label.dy} textAnchor={label.anchor} className="fill-fg-1 text-[11px] font-medium" style={{ paintOrder: "stroke", stroke: "var(--surface-2)", strokeWidth: 3 }}>
+                <text x={label.dx} y={label.dy} textAnchor={label.anchor} className={cn("pointer-events-none fill-fg-1 text-[11px] font-medium", label.hidden && focus !== d.device_id && "opacity-0")} style={{ paintOrder: "stroke", stroke: "var(--surface-2)", strokeWidth: 3 }}>
                   {label.text}
-                  <title>{d.meta.name || d.device_id}</title>
                 </text>
               </g>
             );
@@ -162,10 +162,13 @@ const SPOTS: { dx: number; dy: number; anchor: Anchor }[] = [
 ];
 const NAME_MAX = 14;
 
-/** Gives every name the first spot where it covers neither another name nor a dot. */
+/**
+ * Gives every name the first spot where it covers neither another name nor a dot. Where many
+ * devices share a city some names find none; those show when the pointer is on their dot.
+ */
 function placeLabels(dots: { id: string; name: string; x: number; y: number }[]) {
   const taken = dots.map((d) => ({ x: d.x - 5, y: d.y - 5, w: 10, h: 10 }));
-  const out = new Map<string, { dx: number; dy: number; anchor: Anchor; text: string }>();
+  const out = new Map<string, { dx: number; dy: number; anchor: Anchor; text: string; hidden: boolean }>();
   for (const d of dots) {
     const chars = [...d.name];
     const text = chars.length > NAME_MAX ? `${chars.slice(0, NAME_MAX - 1).join("")}…` : d.name;
@@ -175,9 +178,8 @@ function placeLabels(dots: { id: string; name: string; x: number; y: number }[])
       const b = boxOf(s);
       return !taken.some((t) => b.x < t.x + t.w && t.x < b.x + b.w && b.y < t.y + t.h && t.y < b.y + b.h);
     });
-    const spot = free ?? SPOTS[0];
-    taken.push(boxOf(spot));
-    out.set(d.id, { ...spot, text });
+    if (free) taken.push(boxOf(free));
+    out.set(d.id, { ...(free ?? SPOTS[0]), text, hidden: !free });
   }
   return out;
 }
