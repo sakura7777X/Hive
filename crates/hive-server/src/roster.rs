@@ -465,6 +465,17 @@ pub fn report(ctx: &mut Ctx, b: &BadgeBody, lines: Vec<CLineReport>) -> Result<V
     let mut seen = HashSet::new();
     let mut registered = Vec::new();
     for line in lines {
+        // An expired badge registers nothing anyway: a client that was switched off long ago
+        // must not hold up the others either.
+        if line
+            .c_chain
+            .leaf()
+            .and_then(|l| l.decode_unverified().ok())
+            .is_some_and(|c| now() > c.valid_until)
+        {
+            tracing::warn!("skipping client {} with an expired badge", line.c);
+            continue;
+        }
         // Verify the chain without revocations first so a forged entry (wrong manager,
         // mismatched id, invalid name) still rejects the entire report even if revoked.
         let v = hive_crypto::verify_chain(

@@ -973,10 +973,22 @@ async fn cline_report_skips_revoked_c_and_registers_healthy_c() {
     assert!(rev.line.is_none());
 
     // Confirm roster::report returns only the registered Cs (what rollout::lines_reported gets).
+    // A C whose badge ran out long ago is left out in the same way.
+    let mut gone = b.child("gone-c", Role::C);
+    gone.b.issued_at = now() - 1000;
+    gone.b.valid_until = now() - 500;
+    let expired_line = CLineReport {
+        c: gone.id().clone(),
+        network_name: "hv-gone".into(),
+        c_chain: b.issue(gone.b.clone()),
+        b_line_ip: "10.89.3.1".into(),
+        c_line_ip: "10.89.3.2".into(),
+    };
     let b_badge = b.b.clone();
+    let lines = vec![expired_line, revoked_line, good_line];
     let reported = l
         .app
-        .tx(move |ctx| crate::roster::report(ctx, &b_badge, vec![revoked_line, good_line]))
+        .tx(move |ctx| crate::roster::report(ctx, &b_badge, lines))
         .await
         .unwrap();
     assert_eq!(reported, vec![c_good.id().clone()]);
