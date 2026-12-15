@@ -449,6 +449,10 @@ export interface LocalSettings {
   road_open?: OpenPorts;
 }
 
+export interface WebEntry {
+  fixed_pin: boolean;
+}
+
 export interface SessionInfo {
   device_id: DeviceId;
   expires_at: UnixTime;

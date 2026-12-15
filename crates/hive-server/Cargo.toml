@@ -21,6 +21,7 @@ futures.workspace = true
 ipnet.workspace = true
 maxminddb.workspace = true
 reqwest.workspace = true
+rpassword.workspace = true
 rusqlite = { workspace = true, features = ["fallible_uint"] }
 rustls.workspace = true
 serde.workspace = true
@@ -35,6 +36,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 hive-agent = { path = "../hive-agent" }

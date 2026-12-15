@@ -41,6 +41,8 @@ Cloudflare 令牌只给“这个域名的 DNS 编辑”权限。令牌只放在 
 - `relay_port`：备用中继端口，默认 11020。
 - `cli_bin`：EasyTier 命令行的路径（VPS 上由第 3 步装好）。
 
+网页入口可选设一个**固定 PIN**（4–12 位数字，只存 Argon2id 哈希），设了以后所有新浏览器首次登录除了 64 位密钥还要填这个固定 PIN，已登记的浏览器不受影响。在 VPS 上运行 `sudo -u hive-server hive-server web-pin set --config /var/lib/hive-server/hive-server.toml`（不回显输入两遍）即可设置；把 `set` 换成 `status` 看设没设，换成 `clear` 取消，改完立即生效、不需要重启前台。
+
 ### 2.1 设备地图的离线 IP 库（可选）
 
 前台会在设备连上来时，用本地的离线 IP 库查出大致城市和坐标（只存结果，不存也不记录 IP），缺库时自动跳过，本人也可以在界面里手动修改位置。默认读取 `<data_dir>/geo.mmdb`（可在 `hive-server.toml` 顶层用 `geo_db = "/path/to/geo.mmdb"` 指定），文件更新后前台自动热加载，不用重启。

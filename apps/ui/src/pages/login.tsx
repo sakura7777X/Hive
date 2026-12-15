@@ -16,7 +16,19 @@ function Frame({ children }: { children: React.ReactNode }) {
   );
 }
 
-function PinInput({ value, onChange, autoFocus, label }: { value: string; onChange: (v: string) => void; autoFocus?: boolean; label: string }) {
+function PinInput({
+  value,
+  onChange,
+  autoFocus,
+  label,
+  hint,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  autoFocus?: boolean;
+  label: string;
+  hint?: string;
+}) {
   return (
     <div>
       <Label>{label}</Label>
@@ -31,6 +43,7 @@ function PinInput({ value, onChange, autoFocus, label }: { value: string; onChan
         className="tnum h-11 text-center text-lg tracking-[0.3em] min-[360px]:tracking-[0.5em]"
         placeholder="••••••"
       />
+      {hint ? <p className="mt-1.5 text-xs text-fg-3">{hint}</p> : null}
     </div>
   );
 }
@@ -63,6 +76,9 @@ function errorText(e: unknown): string {
 export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: () => void }) {
   const [mode, setMode] = useState<"loading" | "blocked" | "first" | "pin">("loading");
   const [key, setKey] = useState("");
+  const [fixedPin, setFixedPin] = useState("");
+  const [needFixedPin, setNeedFixedPin] = useState(false);
+  const [entryReady, setEntryReady] = useState(false);
   const [pin, setPin] = useState("");
   const [pin2, setPin2] = useState("");
   const [busy, setBusy] = useState(false);
@@ -76,6 +92,30 @@ export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: (
     );
   }, [backend]);
 
+  useEffect(() => {
+    if (mode !== "first") return;
+    let cancelled = false;
+    setEntryReady(false);
+    void backend.entry().then(
+      (info) => {
+        if (cancelled) return;
+        setNeedFixedPin(info.fixed_pin);
+        setEntryReady(true);
+      },
+      (err) => {
+        if (cancelled) return;
+        setNeedFixedPin(false);
+        if (!(err instanceof ApiError && err.status === 404)) {
+          setError(errorText(err));
+        }
+        setEntryReady(true);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [backend, mode]);
+
   const cleanKey = loginKey(key);
 
   const submit = async (e: React.FormEvent) => {
@@ -83,6 +123,7 @@ export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: (
     setError(null);
     if (mode === "first") {
       if (cleanKey.length !== 64) return setError("密钥应为 64 个字符。");
+      if (needFixedPin && fixedPin.length < 4) return setError("固定 PIN 至少 4 位数字。");
       if (pin.length < 4) return setError("PIN 至少 4 位数字。");
       if (pin !== pin2) return setError("两次输入的 PIN 不一致。");
     } else if (pin.length < 4) {
@@ -90,11 +131,12 @@ export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: (
     }
     setBusy(true);
     try {
-      if (mode === "first") await backend.firstLogin(cleanKey, pin);
+      if (mode === "first") await backend.firstLogin(cleanKey, pin, needFixedPin ? fixedPin : undefined);
       else await backend.login(pin);
       onDone();
     } catch (err) {
       setError(errorText(err));
+      setFixedPin("");
       setPin("");
       setPin2("");
     } finally {
@@ -102,7 +144,7 @@ export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: (
     }
   };
 
-  if (mode === "loading") {
+  if (mode === "loading" || (mode === "first" && !entryReady)) {
     return (
       <Frame>
         <Loader2 className="mx-auto size-5 animate-spin-fast text-fg-3" />
@@ -155,6 +197,14 @@ export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: (
               <p className="tnum mt-1.5 text-right text-xs text-fg-3">{cleanKey.length} / 64</p>
             </div>
           ) : null}
+          {mode === "first" && needFixedPin ? (
+            <PinInput
+              label="固定 PIN"
+              value={fixedPin}
+              onChange={setFixedPin}
+              hint="你在服务器上设的那个，所有新浏览器都要填。"
+            />
+          ) : null}
           <PinInput label={mode === "first" ? "设置 PIN（4–12 位数字）" : "PIN"} value={pin} onChange={setPin} autoFocus={mode === "pin"} />
           {mode === "first" ? <PinInput label="再输一次 PIN" value={pin2} onChange={setPin2} /> : null}
           {error ? <p className="rounded-[10px] bg-bad/10 px-3 py-2 text-[13px] text-bad-ink">{error}</p> : null}
@@ -167,7 +217,17 @@ export function LoginPage({ backend, onDone }: { backend: DeskBackend; onDone: (
           {mode === "first" ? "密钥只能用一次。登记后，这台浏览器会保存一把导不出来的钥匙，以后只需 PIN。" : "连续输错会被暂时锁定。"}
         </p>
         {mode === "pin" ? (
-          <button type="button" className="mt-3 w-full rounded-[6px] py-1 text-center text-xs text-fg-2 hover:text-fg-1" onClick={() => setMode("first")}>
+          <button
+            type="button"
+            className="mt-3 w-full rounded-[6px] py-1 text-center text-xs text-fg-2 hover:text-fg-1"
+            onClick={() => {
+              setError(null);
+              setFixedPin("");
+              setPin("");
+              setPin2("");
+              setMode("first");
+            }}
+          >
             用新的 64 位密钥重新登记
           </button>
         ) : null}

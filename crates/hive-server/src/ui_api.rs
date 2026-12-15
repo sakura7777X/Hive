@@ -47,6 +47,7 @@ fn reads() -> Router<App> {
 
 pub fn routes() -> Router<App> {
     reads()
+        .route("/auth/entry", get(web_auth::entry))
         .route("/auth/enroll", post(web_auth::enroll_browser))
         .route("/auth/challenge", post(web_auth::challenge))
         .route("/auth/login", post(web_auth::login))
