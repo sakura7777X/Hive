@@ -41,6 +41,8 @@ Cloudflare 令牌只给“这个域名的 DNS 编辑”权限。令牌只放在 
 - `relay_port`：备用中继端口，默认 11020。
 - `cli_bin`：EasyTier 命令行的路径（VPS 上由第 3 步装好）。
 
+网页入口可选设一个**固定 PIN**（4–12 位数字，只存 Argon2id 哈希），设了以后所有新浏览器首次登录除了 64 位密钥还要填这个固定 PIN，已登记的浏览器不受影响。在 VPS 上运行 `hive-server web-pin set --config /var/lib/hive-server/hive-server.toml`（不回显输入两遍）即可设置；用 `hive-server web-pin status --config …` 查看是否已设，用 `hive-server web-pin clear --config …` 取消，改完立即生效、不需要重启前台。
+
 ## 3. VPS 上的管家（角色 S）
 
 VPS 自己也是一台设备：它的管家运行“介绍人”（常开，只帮设备互相认识、从不搬数据）和需要时的“备用中继”（D-07）。
