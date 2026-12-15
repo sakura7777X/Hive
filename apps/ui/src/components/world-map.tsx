@@ -11,6 +11,7 @@ import { feature } from "topojson-client";
 import type { GeometryCollection, Topology } from "topojson-specification";
 import landTopo from "world-atlas/land-110m.json";
 import type { DeviceView } from "../api/types";
+import { placeName } from "../lib/places";
 import { cn } from "../lib/utils";
 
 const W = 960;
@@ -131,7 +132,7 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
                 onPointerEnter={() => setFocus(d.device_id)}
                 onPointerLeave={() => setFocus((f) => (f === d.device_id ? null : f))}
               >
-                <title>{d.meta.name || d.device_id}</title>
+                <title>{`${d.meta.name || d.device_id} · ${placeName(d.meta.location!)}`}</title>
                 <circle r={14} fill="url(#dot-glow)" />
                 <circle r={4} fill={LIGHT_FILL[d.light]} stroke="var(--surface-2)" strokeWidth={1.5} />
                 <text x={label.dx} y={label.dy} textAnchor={label.anchor} className={cn("pointer-events-none fill-fg-1 text-[11px] font-medium", label.hidden && focus !== d.device_id && "opacity-0")} style={{ paintOrder: "stroke", stroke: "var(--surface-2)", strokeWidth: 3 }}>
@@ -142,12 +143,17 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
           })}
         </svg>
       </div>
-      {unplaced.length > 0 ? (
-        <div className="border-t border-line px-4 py-2.5 text-xs text-fg-3">
-          位置未知：{unplaced.map((d) => d.meta.name || d.device_id).join("、")}
-          <span className="ml-1 text-fg-3">（在设备详情里可以设置大致位置）</span>
-        </div>
-      ) : null}
+      <div className="flex flex-wrap justify-between gap-x-6 gap-y-1 border-t border-line px-4 py-2.5 text-xs leading-relaxed text-fg-3">
+        {unplaced.length > 0 ? (
+          <span className="wrap-anywhere">
+            不知道在哪：{unplaced.map((d) => d.meta.name || d.device_id).join("、")}。点开设备，用名字旁边的铅笔可以自己选。
+          </span>
+        ) : (
+          <span>位置只到城市，走代理的设备显示代理出口。</span>
+        )}
+        {/* The licence of the data asks for this line (CC BY 4.0). */}
+        {located.some((d) => d.meta.location?.auto) ? <span>IP 位置数据：db-ip.com</span> : null}
+      </div>
     </div>
   );
 }

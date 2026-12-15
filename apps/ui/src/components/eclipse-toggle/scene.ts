@@ -40,12 +40,12 @@ const CSS = `
   radial-gradient(ellipse 34% 70% at 21% 15%,#201e1e 16%,transparent 100%),
   radial-gradient(ellipse 62.6% 160% at 61.7% -5.4%,#100e10 56%,#131112 76%,#1c1918 85%,#322c29 94%,#473f39 100%,#675f57 109%,#6f665e 115%,#554c46 130%)}
 .sat-day{background:
-  repeating-linear-gradient(22deg,#fff8f006,#4d3e3203 .6%,transparent 1.1%),
-  radial-gradient(ellipse 22% 90% at 96% 55%,#f6ede2 0%,#e8dfd69c 45%,transparent 84%),
-  radial-gradient(ellipse 40% 70% at 48% 62%,#cbc6c1 0%,#d3cfca 38%,transparent 85%),
-  radial-gradient(ellipse 30% 60% at 52% 20%,#f7eee5 4%,#efe6dc 32%,transparent 99%),
-  radial-gradient(ellipse 49% 90% at 25% 110%,#a2978b 0%,transparent 74%),
-  linear-gradient(147deg,#d6ccc2 3%,#ebe6e0 35%,#e4dfd9 70%,#efe3d8 86%,#d9d0c6)}
+  repeating-linear-gradient(22deg,#fbfafa06,#5e5b5b03 .6%,transparent 1.1%),
+  radial-gradient(ellipse 22% 90% at 96% 55%,#f2f1f1 0%,#e6e5e59c 45%,transparent 84%),
+  radial-gradient(ellipse 40% 70% at 48% 62%,#cfcfd0 0%,#d7d6d7 38%,transparent 85%),
+  radial-gradient(ellipse 30% 60% at 52% 20%,#f3f2f2 4%,#ecebeb 32%,transparent 99%),
+  radial-gradient(ellipse 49% 90% at 25% 110%,#a9a7a7 0%,transparent 74%),
+  linear-gradient(147deg,#d6d4d5 3%,#ebeaeb 35%,#e5e4e5 70%,#ebe9e9 86%,#d9d8d8)}
 .dust{opacity:0}
 .dust circle{fill:#fff}
 .shade{background:#08080bd6;opacity:0}
@@ -79,15 +79,15 @@ const CSS = `
   radial-gradient(ellipse 66% 52% at 53% 10%,#46413b 0%,#312b25 29%,transparent 71%),
   linear-gradient(165deg,#1c1918 0%,#060506 46%,#060506 70%,#1c1713);
   box-shadow:inset 0 calc(6 * var(--u)) calc(22 * var(--u)) #ffe5c12b,inset 0 calc(-18 * var(--u)) calc(30 * var(--u)) #e8d7cb57,inset calc(-10 * var(--u)) calc(-9 * var(--u)) calc(12 * var(--u)) #895e3047}
-.clear{opacity:1;background:conic-gradient(#eee5da,#84766c 31deg,#837a72 59deg,#ad9f93 90deg,#fff 114deg 172deg,#f5e4d7 190deg,#9b897b 228deg,#c1afa0 272deg,#fff 304deg 344deg,#eee5da)}
+.clear{opacity:1;background:conic-gradient(#ebeaea,#8e8b8c 31deg,#8f8e8e 59deg,#b1aeae 90deg,#ffffff 114deg 172deg,#edeaea 190deg,#9f9c9c 228deg,#c0bdbc 272deg,#ffffff 304deg 344deg,#ebeaea)}
 .clear::before{background:
-  repeating-linear-gradient(22deg,#fff5ea03,#48392e02 .44%,transparent .8%),
-  radial-gradient(ellipse 74% 75% at 22% 80%,#ebded2 0%,transparent 73%),
-  radial-gradient(ellipse 43% 64% at 2% 55%,#c9bbae 0%,transparent 100%),
-  radial-gradient(ellipse 54% 46% at 85% 4%,#cdc2b7 0%,transparent 82%),
-  linear-gradient(150deg,#a89e95,#a39a91 48%,#9b948d 72%,#b9afa5);
-  box-shadow:inset 0 calc(12 * var(--u)) calc(12 * var(--u)) #3c332c80,inset 0 calc(-10 * var(--u)) calc(9 * var(--u)) #806953a1,inset 0 calc(-24 * var(--u)) calc(20 * var(--u)) #ffefe3b8,inset calc(-12 * var(--u)) 0 calc(15 * var(--u)) #54493c47,inset calc(15 * var(--u)) 0 calc(11 * var(--u)) #4c3b2fb8,inset calc(25 * var(--u)) 0 calc(17 * var(--u)) #fbf4eab3}
-.caustic{inset:calc(12 * var(--u));box-shadow:inset 0 0 calc(7 * var(--u)) calc(3 * var(--u)) #47332499,0 0 calc(8 * var(--u)) #fff4d8b8;mask-image:linear-gradient(134deg,#0008,transparent 35% 47%,black 91%);-webkit-mask-image:linear-gradient(134deg,#0008,transparent 35% 47%,black 91%);filter:blur(calc(3 * var(--u)));opacity:.7}
+  repeating-linear-gradient(22deg,#f9f8f803,#5a575702 .44%,transparent .8%),
+  radial-gradient(ellipse 74% 75% at 22% 80%,#e7e4e4 0%,transparent 73%),
+  radial-gradient(ellipse 43% 64% at 2% 55%,#c9c6c6 0%,transparent 100%),
+  radial-gradient(ellipse 54% 46% at 85% 4%,#cecccc 0%,transparent 82%),
+  linear-gradient(150deg,#afadad,#aba9aa 48%,#a5a4a5 72%,#bdbbbc);
+  box-shadow:inset 0 calc(12 * var(--u)) calc(12 * var(--u)) #52515280,inset 0 calc(-10 * var(--u)) calc(9 * var(--u)) #85817fa1,inset 0 calc(-24 * var(--u)) calc(20 * var(--u)) #f6f4f4b8,inset calc(-12 * var(--u)) 0 calc(15 * var(--u)) #66646347,inset calc(15 * var(--u)) 0 calc(11 * var(--u)) #5c5959b8,inset calc(25 * var(--u)) 0 calc(17 * var(--u)) #f7f6f6b3}
+.caustic{inset:calc(12 * var(--u));box-shadow:inset 0 0 calc(7 * var(--u)) calc(3 * var(--u)) #56525299,0 0 calc(8 * var(--u)) #f7f6f3b8;mask-image:linear-gradient(134deg,#24242688,transparent 35% 47%,black 91%);-webkit-mask-image:linear-gradient(134deg,#24242688,transparent 35% 47%,black 91%);filter:blur(calc(3 * var(--u)));opacity:.7}
 .orbit{inset:calc(3 * var(--u));overflow:hidden}
 .orbit svg{position:absolute;inset:0;width:100%;height:100%;display:block}
 .reflection{overflow:hidden;transform-origin:50% 50%}

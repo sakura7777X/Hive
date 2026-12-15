@@ -1,5 +1,6 @@
 /** How a connection runs, in one look: the colours, and the bar and legend that count them. */
-import { type LinkWay, type Tally, WAYS, WAY_TEXT } from "../../lib/network";
+import { useServerName } from "../../api/hooks";
+import { type LinkWay, type Tally, WAYS, wayText } from "../../lib/network";
 import { cn } from "../../lib/utils";
 
 /**
@@ -30,6 +31,7 @@ export function WayBar({ tally, className }: { tally: Tally; className?: string 
 
 /** The legend explains the colours and, when pressed, keeps only that kind. */
 export function WayLegend({ tally, selected, onSelect, className }: { tally: Tally; selected: LinkWay | null; onSelect: (w: LinkWay | null) => void; className?: string }) {
+  const server = useServerName();
   return (
     <ul className={cn("grid gap-1", className)}>
       {WAYS.filter((w) => tally[w] > 0 || w === "direct").map((w) => (
@@ -47,8 +49,8 @@ export function WayLegend({ tally, selected, onSelect, className }: { tally: Tal
           >
             <span className={cn("mt-[5px] size-2.5 shrink-0 rounded-[3px]", WAY_BG[w])} />
             <span className="min-w-0 flex-1">
-              <span className="block text-[13px] font-medium text-fg-1">{WAY_TEXT[w].label}</span>
-              <span className="block text-xs leading-relaxed text-fg-3">{WAY_TEXT[w].hint}</span>
+              <span className="block text-[13px] font-medium text-fg-1">{wayText(w, server).label}</span>
+              <span className="block text-xs leading-relaxed text-fg-3">{wayText(w, server).hint}</span>
             </span>
             <span className="tnum text-[13px] font-semibold text-fg-1">{tally[w].toLocaleString("zh-CN")}</span>
           </button>

@@ -28,14 +28,14 @@ function pathBetween(data: DemoData, a: DeviceView, b: DeviceView, standbyOn: bo
   if (data === "worst") {
     if (h % 41 === 0) return { kind: "unreachable" };
     if (h % 7 === 0) return viaStandby;
-    if (h % 5 === 0) return { kind: "public_relay", node: "WIN-JN6PUF54PQR_server" };
+    if (h % 5 === 0) return { kind: "public_relay", node: "WIN-JN6PUF54PQR_server", uri: "tcp://public-relay-ap-southeast-1.northwind-industries-holdings.example.com:11010" };
     if (h % 11 === 0) return { kind: "member", via: "a1-chief-7f3a" };
     return { kind: "direct" };
   }
   // 写手 sits behind a strict NAT; 研究员 reaches the owner's laptop through 总管.
   if (has("b-writer-03")) {
     if (has("a1-chief-7f3a") || has("s-vps-01")) return { kind: "direct" };
-    return data === "fallback" ? viaStandby : { kind: "public_relay", node: "225284.xyz:11010" };
+    return data === "fallback" ? viaStandby : { kind: "public_relay", node: "WIN-JN6PUF54PQR_server", uri: "tcp://225284.xyz:11010" };
   }
   if (has("b-research-02") && (has("x-laptop-1a2b") || has("d-depot-01"))) return { kind: "member", via: "a1-chief-7f3a" };
   return { kind: "direct" };
@@ -71,7 +71,7 @@ export function demoNetwork(data: DemoData, devices: DeviceView[], fallback: Fal
       const ok = up(d);
       return { device: d.device_id, up: ok, latency_ms: ok ? base + (hueOf(d.device_id + name) % 90) : null };
     });
-    return { kind, name, uri: `tcp://${name}`, connected: seen.filter((s) => s.up).length, expected: seen.length, seen };
+    return { kind, name, uri: `tcp://${name}`, enabled: true, secure: true, note: "", connected: seen.filter((s) => s.up).length, expected: seen.length, seen };
   };
   const relaysDown = data === "fallback";
   const nodes: RelayNode[] = [
@@ -84,6 +84,8 @@ export function demoNetwork(data: DemoData, devices: DeviceView[], fallback: Fal
           ...Array.from({ length: 6 }, (_, i) => node("public", `node-${i + 1}.example.org:11010`, () => i % 4 !== 1, 30 * i)),
         ]
       : []),
+    { kind: "public", name: "183.230.36.171:11010", uri: "tcp://183.230.36.171:11010", enabled: true, secure: false, note: "重庆移动，可中转", connected: 0, expected: 0, seen: [] },
+    { kind: "public", name: "net.vpspersonxu.xyz:11010", uri: "tcp://net.vpspersonxu.xyz:11010", enabled: false, secure: false, note: "杭州阿里云，禁中转", connected: 0, expected: 0, seen: [] },
     node("introducer", "hive.example.com:11010", () => true, 18),
     node("standby", "hive.example.com:11011", () => fallback.enabled, 18),
   ];

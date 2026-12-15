@@ -1,8 +1,9 @@
 /*
  * Hive design system — satin metal, glass, warm light.
  *
- * - Warm graphite (dark) and warm paper (light) in a few quiet layers. Light falls from above:
- *   every raised surface has a bright top edge and a soft shadow below.
+ * - Warm graphite (dark) and plain white (light) in a few quiet layers. Light falls from above:
+ *   every raised surface has a bright top edge and a soft shadow below. On white, cards are told
+ *   apart by their line and shadow; neutral grays carry no tint.
  * - Metal is the accent: pale champagne on dark, dark bronze on light, for primary actions and
  *   the current selection only. It stays low in colour on purpose, because
  * - green / amber / red / gray mean state and nothing else: they are the only vivid colours.
@@ -61,39 +62,39 @@
   --ink: clamp(0%, calc((var(--et-night) - 0.4) * 500%), 100%);
 
   /* Layers: page, sidebar and fields, cards, controls, strong controls. */
-  --surface-0: color-mix(in srgb, #e8e5e1, #0c0a0a var(--n));
-  --surface-1: color-mix(in srgb, #f3f1ee, #110f0f var(--n));
-  --surface-2: color-mix(in srgb, #fbfaf8, #181515 var(--n));
-  --surface-3: color-mix(in srgb, #eeebe7, #221e1e var(--n));
-  --surface-4: color-mix(in srgb, #dcd7d1, #302a29 var(--n));
+  --surface-0: color-mix(in srgb, #ffffff, #0c0a0a var(--n));
+  --surface-1: color-mix(in srgb, #f8f8f9, #110f0f var(--n));
+  --surface-2: color-mix(in srgb, #ffffff, #181515 var(--n));
+  --surface-3: color-mix(in srgb, #f2f2f4, #221e1e var(--n));
+  --surface-4: color-mix(in srgb, #e2e2e6, #302a29 var(--n));
   /* Satin: a card is lit from above, from `-hi` to `-lo`, with a bright top edge. */
   --satin-hi: color-mix(in srgb, #ffffff, #1c1919 var(--n));
-  --satin-lo: color-mix(in srgb, #f8f6f3, #161313 var(--n));
+  --satin-lo: color-mix(in srgb, #fdfdfe, #161313 var(--n));
   --sheen: color-mix(in srgb, rgb(255 255 255 / 0.95), rgb(255 238 218 / 0.07) var(--n));
   --raised-hi: color-mix(in srgb, #ffffff, #3d3634 var(--n));
-  --raised-lo: color-mix(in srgb, #f8f6f3, #322c2b var(--n));
-  --line: color-mix(in srgb, rgb(64 48 32 / 0.1), rgb(255 234 210 / 0.08) var(--n));
-  --line-strong: color-mix(in srgb, rgb(64 48 32 / 0.19), rgb(255 234 210 / 0.17) var(--n));
+  --raised-lo: color-mix(in srgb, #fafafb, #322c2b var(--n));
+  --line: color-mix(in srgb, rgb(24 24 32 / 0.085), rgb(255 234 210 / 0.08) var(--n));
+  --line-strong: color-mix(in srgb, rgb(24 24 32 / 0.17), rgb(255 234 210 / 0.17) var(--n));
   /* Text, from loud to quiet. `--fg-4` is for icons and marks, not for words to read. */
-  --fg-1: color-mix(in srgb, #1f1914, #f5f0e9 var(--ink));
-  --fg-2: color-mix(in srgb, #544a41, #bcb3a9 var(--ink));
-  --fg-3: color-mix(in srgb, #6e6257, #968d84 var(--ink));
-  --fg-4: color-mix(in srgb, #a2968a, #6d655e var(--ink));
+  --fg-1: color-mix(in srgb, #18181b, #f5f0e9 var(--ink));
+  --fg-2: color-mix(in srgb, #4c4c54, #bcb3a9 var(--ink));
+  --fg-3: color-mix(in srgb, #6a6a73, #968d84 var(--ink));
+  --fg-4: color-mix(in srgb, #a0a0aa, #6d655e var(--ink));
   /* Metal. */
   --accent: color-mix(in srgb, #85683f, #dcbf93 var(--n));
   --accent-text: color-mix(in srgb, #6d5230, #e8d3af var(--ink));
   --accent-soft: color-mix(in srgb, rgb(138 106 63 / 0.11), rgb(232 211 175 / 0.11) var(--n));
-  --metal-hi: color-mix(in srgb, #57483a, #f4e8d5 var(--n));
-  --metal-lo: color-mix(in srgb, #33291f, #d8c19c var(--n));
-  --metal-edge: color-mix(in srgb, rgb(255 240 220 / 0.22), rgb(255 255 255 / 0.65) var(--n));
-  --metal-fg: color-mix(in srgb, #fdf8f0, #21180d var(--ink));
-  --meter-hi: color-mix(in srgb, #94836f, #e4dacb var(--n));
-  --meter-lo: color-mix(in srgb, #b5a692, #a1968a var(--n));
+  --metal-hi: color-mix(in srgb, #403c38, #f4e8d5 var(--n));
+  --metal-lo: color-mix(in srgb, #211f1d, #d8c19c var(--n));
+  --metal-edge: color-mix(in srgb, rgb(255 255 255 / 0.2), rgb(255 255 255 / 0.65) var(--n));
+  --metal-fg: color-mix(in srgb, #ffffff, #21180d var(--ink));
+  --meter-hi: color-mix(in srgb, #84848e, #e4dacb var(--n));
+  --meter-lo: color-mix(in srgb, #aaaab3, #a1968a var(--n));
   /* State. */
   --ok: color-mix(in srgb, #23a26d, #3fbf7f var(--n));
   --warn: color-mix(in srgb, #e08408, #f2a32c var(--n));
   --bad: color-mix(in srgb, #d63f2c, #f2604f var(--n));
-  --idle: color-mix(in srgb, #9a8f84, #857c74 var(--n));
+  --idle: color-mix(in srgb, #92929b, #857c74 var(--n));
   --cool: color-mix(in srgb, #4d6db8, #7f9cec var(--n));
   /* The same three as words: darker on light, so that they read. */
   --ok-ink: color-mix(in srgb, #11734a, #62d698 var(--ink));
@@ -104,10 +105,10 @@
   --series-1: color-mix(in srgb, #9c6b1c, #c2913a var(--n));
   --series-2: color-mix(in srgb, #4f6fc0, #7896e6 var(--n));
   /* Light and shadow. */
-  --shade-1: color-mix(in srgb, rgb(74 52 30 / 0.07), rgb(0 0 0 / 0.4) var(--n));
-  --shade-2: color-mix(in srgb, rgb(74 52 30 / 0.14), rgb(0 0 0 / 0.6) var(--n));
-  --shade-3: color-mix(in srgb, rgb(60 42 24 / 0.3), rgb(0 0 0 / 0.85) var(--n));
-  --glow: color-mix(in srgb, rgb(255 246 228 / 0.85), rgb(226 190 140 / 0.07) var(--n));
+  --shade-1: color-mix(in srgb, rgb(20 20 30 / 0.045), rgb(0 0 0 / 0.4) var(--n));
+  --shade-2: color-mix(in srgb, rgb(20 20 30 / 0.1), rgb(0 0 0 / 0.6) var(--n));
+  --shade-3: color-mix(in srgb, rgb(20 20 30 / 0.24), rgb(0 0 0 / 0.85) var(--n));
+  --glow: color-mix(in srgb, rgb(255 255 255 / 0), rgb(226 190 140 / 0.07) var(--n));
   /* Avatars without a picture: enamel in the device's own hue. */
   --enamel-hi: calc(0.9 - 0.48 * var(--et-night));
   --enamel-lo: calc(0.82 - 0.52 * var(--et-night));

@@ -12,6 +12,7 @@ import type {
   FallbackMode,
   FileListing,
   FolderRef,
+  GeoHint,
   GrantList,
   HeldItem,
   InboxItem,
@@ -21,6 +22,7 @@ import type {
   NetworkView,
   ProcessInfo,
   PutResult,
+  RelayConfig,
   RequestKind,
   RoadAdmission,
   Summary,
@@ -43,7 +45,11 @@ export type RekeyAnswer = { held_id?: number } | null;
 export interface MetaPatch {
   name?: string;
   note?: string;
+  /** A data URL; "" takes the picture away. */
   avatar?: string;
+  /** `auto: true` goes by the IP again. */
+  location?: GeoHint;
+  prefer_desk?: boolean;
 }
 
 export interface Decision {
@@ -102,6 +108,8 @@ export interface Backend {
   /** The standby relay: automatic, or held on or off by hand (X or A). "auto" while it is on
    * also means "try to switch off now". */
   setFallback(mode: FallbackMode): Promise<void>;
+  /** Replace the list of public relays (X or A). The roads reconnect within seconds. */
+  setRelays(nodes: RelayConfig[]): Promise<void>;
   /** Live events; returns an unsubscribe function. */
   subscribe(onEvent: (e: UiEvent) => void): () => void;
   local?: LocalApi;

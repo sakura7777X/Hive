@@ -1,7 +1,7 @@
 import { Globe2, LayoutGrid, Search, ServerOff } from "lucide-react";
 import { type ReactNode, lazy, Suspense, useMemo, useState } from "react";
 import { Link, useLocation } from "wouter";
-import { useDevices, useSummary } from "../api/hooks";
+import { useDevices, useServerName, useSummary } from "../api/hooks";
 import type { DeviceView } from "../api/types";
 import { DeviceCard } from "../components/device-card";
 import { PageHeader } from "../components/shell";
@@ -30,6 +30,7 @@ function Stat({ label, value, of, hint }: { label: string; value: string; of?: n
 export function DashboardPage() {
   const { data: devices, isLoading } = useDevices();
   const { data: summary } = useSummary();
+  const server = useServerName();
   const [view, setView] = useState<"cards" | "map">(() => (localStorage.getItem("hive.dash.view") as "cards" | "map") ?? "cards");
   const [q, setQ] = useState("");
   const [, navigate] = useLocation();
@@ -73,7 +74,7 @@ export function DashboardPage() {
         title="看板"
         subtitle={
           summary
-            ? `${summary.total} 台设备 · ${summary.online} 台在线${summary.fallback.enabled ? " · 兜底中继工作中" : ""}${summary.road?.rekey ? " · 正在换锁" : ""}`
+            ? `${summary.total} 台设备 · ${summary.online} 台在线${summary.fallback.enabled ? ` · ${server} 正在转发` : ""}${summary.road?.rekey ? " · 正在换锁" : ""}`
             : "正在载入…"
         }
         actions={
@@ -99,7 +100,7 @@ export function DashboardPage() {
         <Stat label="平均 CPU" value={stats.cpu == null ? "—" : `${Math.round(stats.cpu)}%`} hint="在线设备的平均值" />
         <Stat label="平均内存" value={stats.mem == null ? "—" : `${Math.round(stats.mem)}%`} hint="在线设备的平均值" />
         <Link href="/network" className="tinted hover:bg-surface-3/50 focus-visible:outline-offset-[-3px]">
-          <Stat label="直连的设备" value={stats.on ? stats.direct.toLocaleString("zh-CN") : "—"} of={stats.on || undefined} hint={stats.on === 0 ? "还没有在线设备" : stats.direct < stats.on ? "其余靠中转或前台" : "打洞都成功了"} />
+          <Stat label="直连的设备" value={stats.on ? stats.direct.toLocaleString("zh-CN") : "—"} of={stats.on || undefined} hint={stats.on === 0 ? "还没有在线设备" : stats.direct < stats.on ? `其余靠中转或经 ${server}` : "打洞都成功了"} />
         </Link>
       </Card>
 

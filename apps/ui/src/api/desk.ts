@@ -34,6 +34,7 @@ import type {
   NetworkView,
   ProcessInfo,
   PutResult,
+  RelayConfig,
   RequestKind,
   RoadAdmission,
   SessionInfo,
@@ -202,6 +203,9 @@ export class DeskBackend implements Backend {
   rekey = (admission?: RoadAdmission) => this.call<RekeyAnswer>("server", "road.rekey", admission ? { admission } : {});
   setFallback = async (mode: FallbackMode) => {
     await this.call("server", "relay.fallback", { mode });
+  };
+  setRelays = async (nodes: RelayConfig[]) => {
+    await this.call("server", "relay.nodes", { nodes });
   };
   ps = (device: string, limit = 60) => this.call<ProcessInfo[]>(device, "ps.list", { limit });
   listFiles = (device: string, folder: FolderRef, path = "") => this.call<FileListing>(device, "files.list", { folder: folderParam(folder), path });

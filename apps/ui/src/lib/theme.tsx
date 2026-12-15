@@ -17,7 +17,7 @@ interface ThemeState {
 }
 
 const KEY = "hive.theme";
-const BAR: Record<Theme, string> = { dark: "#0c0a0a", light: "#e8e5e1" };
+const BAR: Record<Theme, string> = { dark: "#0c0a0a", light: "#ffffff" };
 
 const ThemeContext = createContext<ThemeState>({ theme: "dark", setTheme: () => {}, motion: new EclipseMotion(1) });
 

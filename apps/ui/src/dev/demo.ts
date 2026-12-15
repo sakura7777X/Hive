@@ -26,6 +26,8 @@ import type {
   NetworkView,
   ProcessInfo,
   PutResult,
+  RelayConfig,
+  RelayNode,
   RequestKind,
   RoadAdmission,
   RoadOverview,
@@ -89,7 +91,7 @@ function makeDevices(): DeviceView[] {
       device_id: id,
       role,
       kind,
-      meta: { name, note, avatar: null, location: { label: place[0], lat_milli: Math.round(place[1] * 1000), lon_milli: Math.round(place[2] * 1000) } },
+      meta: { name, note, avatar: null, location: { label: place[0], lat_milli: Math.round(place[1] * 1000), lon_milli: Math.round(place[2] * 1000), auto: true } },
       status: "active",
       light,
       light_reason: light === "yellow" ? "只能走中继" : light === "red" ? "超过 3 分钟没有心跳" : null,
@@ -587,7 +589,23 @@ export class DemoBackend implements Backend {
       alerts: [{ id: 1, at: now() - 3600, level: "warning", title: "夜猫子 离线", body: "超过 3 分钟没有心跳", device: "b-sleepy-05", kind: "device_red" }],
       server_time: now(),
     });
-  network = () => this.delay<NetworkView>(demoNetwork(this.data, this.devs, this.fallback, this.retryAt));
+  network = () => {
+    const view = demoNetwork(this.data, this.devs, this.fallback, this.retryAt);
+    if (this.relays) {
+      const known = new Map(view.nodes.map((n) => [n.uri, n]));
+      const idle = { connected: 0, expected: 0, seen: [] };
+      const listed = this.relays.map((r): RelayNode => {
+        const old = known.get(r.uri) ?? { kind: "public", name: r.uri.replace(/^\w+:\/\//, ""), ...idle };
+        return { ...old, ...(r.enabled && r.secure ? {} : idle), ...r };
+      });
+      view.nodes = [...listed, ...view.nodes.filter((n) => n.kind !== "public")];
+    }
+    return this.delay<NetworkView>(view);
+  };
+  private relays: RelayConfig[] | null = null;
+  setRelays = async (nodes: RelayConfig[]) => {
+    this.relays = nodes;
+  };
   devices = () => this.delay(this.devs);
   device = (id: string) => {
     const d = this.devs.find((x) => x.device_id === id);
@@ -658,7 +676,8 @@ export class DemoBackend implements Backend {
   };
 
   setMeta = async (device: string, patch: MetaPatch) => {
-    this.devs = this.devs.map((d) => (d.device_id === device ? { ...d, meta: { ...d.meta, ...patch } } : d));
+    const { prefer_desk, ...meta } = patch;
+    this.devs = this.devs.map((d) => (d.device_id === device ? { ...d, prefer_desk: prefer_desk ?? d.prefer_desk, meta: { ...d.meta, ...meta } } : d));
   };
   ps = () =>
     this.delay<ProcessInfo[]>(

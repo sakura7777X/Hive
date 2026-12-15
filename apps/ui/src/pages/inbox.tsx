@@ -237,7 +237,7 @@ function Request({ item }: { item: InboxItem }) {
           </div>
         ) : (
           <Badge className="self-start" tone={item.state === "approved" ? "ok" : item.state === "denied" ? "bad" : "neutral"}>
-            {{ approved: "已同意", denied: "已拒绝", expired: "已过期", pending: "" }[item.state]}
+            {{ approved: "已同意", denied: "已拒绝", expired: "已失效", pending: "" }[item.state]}
           </Badge>
         )}
       </div>

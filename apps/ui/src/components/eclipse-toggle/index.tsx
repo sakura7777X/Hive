@@ -74,7 +74,7 @@ export function EclipseToggle({ className }: { className?: string }) {
         if (e.detail === 0 || !dragged.current) setTheme(dark ? "light" : "dark");
         dragged.current = false;
       }}
-      className={cn("eclipse-toggle relative block w-[60px] shrink-0 touch-pan-y rounded-full select-none after:absolute after:-inset-x-2 after:-inset-y-3 after:content-['']", className)}
+      className={cn("eclipse-toggle relative block w-[80px] shrink-0 touch-pan-y rounded-full select-none after:absolute after:-inset-x-2 after:-inset-y-3 after:content-['']", className)}
     >
       {canPaint ? (
         <span ref={host} aria-hidden data-pressed={pressed || undefined} />

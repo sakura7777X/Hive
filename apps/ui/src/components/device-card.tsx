@@ -90,7 +90,7 @@ export function DeviceCard({ device, onOpen, nameOf }: { device: DeviceView; onO
           <span>{device.last_seen ? `最后在线 ${timeAgo(device.last_seen)}` : "从未在线"}</span>
         ) : (
           <>
-            <PathChip path={device.path} nameOf={nameOf} deskOnly={device.desk_only} />
+            <PathChip path={device.path} nameOf={nameOf} deskOnly={device.desk_only || device.prefer_desk} />
             {m ? (
               <span className="tnum ml-auto inline-flex items-center gap-2">
                 <Rate icon={<ArrowDown />} label="下载" bps={m.net_rx_bps} />
