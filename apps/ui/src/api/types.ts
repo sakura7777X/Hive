@@ -161,6 +161,40 @@ export interface FallbackState {
   reason: string | null;
 }
 
+/** `GET /ui/v1/network`: how the devices reach each other now (from their latest heartbeats). */
+export interface NetworkView {
+  fallback: FallbackState;
+  /** When the standby relay next tries to switch itself off; null while off or set by hand. */
+  fallback_retry_at: UnixTime | null;
+  nodes: RelayNode[];
+  links: NetworkLink[];
+}
+
+export interface RelayNode {
+  /**
+   * `public`: a public relay; `introducer`: our own server, which only helps devices find each
+   * other and carries no data; `standby`: the standby relay on our own server.
+   */
+  kind: "public" | "introducer" | "standby";
+  /** For example "225284.xyz:11010". */
+  name: string;
+  uri: string;
+  /** Online devices connected to it now. */
+  connected: number;
+  /** Online devices that should be. */
+  expected: number;
+  seen: { device: DeviceId; up: boolean; latency_ms: number | null }[];
+}
+
+export interface NetworkLink {
+  a: DeviceId;
+  b: DeviceId;
+  /** null: the desk passes things on, because one of the two never joins the road (`desk_only`). */
+  path: PathKind | null;
+  latency_ms: number | null;
+  loss_pct: number | null;
+}
+
 export interface Summary {
   online: number;
   total: number;

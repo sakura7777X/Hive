@@ -6,7 +6,7 @@
  * third-party requests — the web entry's CSP forbids them).
  */
 import { geoGraticule10, geoNaturalEarth1, geoPath } from "d3-geo";
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { feature } from "topojson-client";
 import type { GeometryCollection, Topology } from "topojson-specification";
 import landTopo from "world-atlas/land-110m.json";
@@ -47,6 +47,20 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
 
   const [focus, setFocus] = useState<string | null>(null);
 
+  // Where the map is wider than the screen, start in the middle of the devices.
+  const scroller = useRef<HTMLDivElement>(null);
+  const middle = useMemo(() => {
+    const xs = located.flatMap((d) => projection(point(d))?.[0] ?? []);
+    return xs.length ? (Math.min(...xs) + Math.max(...xs)) / 2 / W : 0.5;
+  }, [located, projection]);
+  const centred = useRef(false);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || centred.current || located.length === 0) return;
+    centred.current = true;
+    el.scrollLeft = middle * el.scrollWidth - el.clientWidth / 2;
+  }, [middle, located.length]);
+
   const arcs = useMemo(() => {
     const online = located.filter((d) => d.light === "green" || d.light === "yellow");
     const traffic = (x: DeviceView) => (x.metrics ? x.metrics.net_rx_bps + x.metrics.net_tx_bps : 0);
@@ -72,60 +86,102 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
     return out;
   }, [located, projection, focus]);
 
+  const labels = useMemo(() => placeLabels(located.flatMap((d) => {
+    const xy = projection(point(d));
+    return xy ? [{ id: d.device_id, name: d.meta.name || d.device_id, x: xy[0], y: xy[1] }] : [];
+  })), [located, projection]);
+
   return (
-    <div className={cn("relative overflow-hidden rounded-[14px] bg-surface-1 hairline", className)}>
-      <svg viewBox={`0 0 ${W} ${H}`} className="block h-auto w-full" role="img" aria-label="设备分布地图">
-        <defs>
-          <pattern id="land-dots" width="6" height="6" patternUnits="userSpaceOnUse">
-            <circle cx="3" cy="3" r="1.05" fill="var(--fg-4)" opacity="0.55" />
-          </pattern>
-          <radialGradient id="dot-glow">
-            <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.35" />
-            <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
-          </radialGradient>
-        </defs>
-        <path d={graticule} fill="none" stroke="var(--line)" strokeWidth={0.6} />
-        <path d={land} fill="url(#land-dots)" />
-        {arcs.map((a) => (
-          <path
-            key={a.key}
-            d={a.d}
-            fill="none"
-            stroke={a.warn ? "var(--warn)" : "var(--accent)"}
-            strokeOpacity={a.busy ? 0.75 : 0.28}
-            strokeWidth={a.busy ? 1.4 : 1}
-            className={a.busy ? "flow-line" : undefined}
-          />
-        ))}
-        {located.map((d) => {
-          const xy = projection(point(d));
-          if (!xy) return null;
-          return (
-            <g
-              key={d.device_id}
-              transform={`translate(${xy[0]},${xy[1]})`}
-              className="cursor-pointer"
-              onClick={() => onOpen(d.device_id)}
-              onPointerEnter={() => setFocus(d.device_id)}
-              onPointerLeave={() => setFocus((f) => (f === d.device_id ? null : f))}
-            >
-              <circle r={14} fill="url(#dot-glow)" />
-              <circle r={4} fill={LIGHT_FILL[d.light]} stroke="var(--surface-1)" strokeWidth={1.5} />
-              <text y={-9} textAnchor="middle" className="fill-[var(--fg-2)] text-[11px] font-medium" style={{ paintOrder: "stroke", stroke: "var(--surface-1)", strokeWidth: 3 }}>
-                {d.meta.name || d.device_id}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
+    <div className={cn("satin overflow-hidden rounded-card", className)}>
+      {/* On a phone the map keeps a readable size and scrolls sideways. */}
+      <div ref={scroller} className="overflow-x-auto">
+        <svg viewBox={`0 0 ${W} ${H}`} className="block h-auto w-full min-w-[680px]" role="img" aria-label="设备分布地图">
+          <defs>
+            <pattern id="land-dots" width="6" height="6" patternUnits="userSpaceOnUse">
+              <circle cx="3" cy="3" r="1.05" fill="var(--fg-4)" opacity="0.5" />
+            </pattern>
+            <radialGradient id="dot-glow">
+              <stop offset="0%" stopColor="var(--series-1)" stopOpacity="0.35" />
+              <stop offset="100%" stopColor="var(--series-1)" stopOpacity="0" />
+            </radialGradient>
+          </defs>
+          <path d={graticule} fill="none" stroke="var(--line)" strokeWidth={0.6} />
+          <path d={land} fill="url(#land-dots)" />
+          {arcs.map((a) => (
+            <path
+              key={a.key}
+              d={a.d}
+              fill="none"
+              stroke={a.warn ? "var(--warn)" : "var(--series-1)"}
+              strokeOpacity={a.busy ? 0.6 : 0.3}
+              strokeWidth={a.busy ? 1.2 : 1}
+              className={a.busy ? "flow-line" : undefined}
+            />
+          ))}
+          {located.map((d) => {
+            const xy = projection(point(d));
+            const label = labels.get(d.device_id);
+            if (!xy || !label) return null;
+            return (
+              <g
+                key={d.device_id}
+                transform={`translate(${xy[0]},${xy[1]})`}
+                className="cursor-pointer"
+                onClick={() => onOpen(d.device_id)}
+                onPointerEnter={() => setFocus(d.device_id)}
+                onPointerLeave={() => setFocus((f) => (f === d.device_id ? null : f))}
+              >
+                <title>{d.meta.name || d.device_id}</title>
+                <circle r={14} fill="url(#dot-glow)" />
+                <circle r={4} fill={LIGHT_FILL[d.light]} stroke="var(--surface-2)" strokeWidth={1.5} />
+                <text x={label.dx} y={label.dy} textAnchor={label.anchor} className={cn("pointer-events-none fill-fg-1 text-[11px] font-medium", label.hidden && focus !== d.device_id && "opacity-0")} style={{ paintOrder: "stroke", stroke: "var(--surface-2)", strokeWidth: 3 }}>
+                  {label.text}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
       {unplaced.length > 0 ? (
         <div className="border-t border-line px-4 py-2.5 text-xs text-fg-3">
           位置未知：{unplaced.map((d) => d.meta.name || d.device_id).join("、")}
-          <span className="ml-1 text-fg-4">（在设备详情里可以设置大致位置）</span>
+          <span className="ml-1 text-fg-3">（在设备详情里可以设置大致位置）</span>
         </div>
       ) : null}
     </div>
   );
+}
+
+type Anchor = "middle" | "start" | "end";
+/** Where a name may stand, in order of preference: above its dot, below, right, left. */
+const SPOTS: { dx: number; dy: number; anchor: Anchor }[] = [
+  { dx: 0, dy: -10, anchor: "middle" },
+  { dx: 0, dy: 18, anchor: "middle" },
+  { dx: 9, dy: 4, anchor: "start" },
+  { dx: -9, dy: 4, anchor: "end" },
+];
+const NAME_MAX = 14;
+
+/**
+ * Gives every name the first spot where it covers neither another name nor a dot. Where many
+ * devices share a city some names find none; those show when the pointer is on their dot.
+ */
+function placeLabels(dots: { id: string; name: string; x: number; y: number }[]) {
+  const taken = dots.map((d) => ({ x: d.x - 5, y: d.y - 5, w: 10, h: 10 }));
+  const out = new Map<string, { dx: number; dy: number; anchor: Anchor; text: string; hidden: boolean }>();
+  for (const d of dots) {
+    const chars = [...d.name];
+    const text = chars.length > NAME_MAX ? `${chars.slice(0, NAME_MAX - 1).join("")}…` : d.name;
+    const w = [...text].reduce((sum, c) => sum + (c.charCodeAt(0) > 0x2e80 ? 11 : 6.4), 0);
+    const boxOf = (s: (typeof SPOTS)[number]) => ({ x: d.x + s.dx - (s.anchor === "middle" ? w / 2 : s.anchor === "end" ? w : 0), y: d.y + s.dy - 10, w, h: 13 });
+    const free = SPOTS.find((s) => {
+      const b = boxOf(s);
+      return !taken.some((t) => b.x < t.x + t.w && t.x < b.x + b.w && b.y < t.y + t.h && t.y < b.y + b.h);
+    });
+    if (free) taken.push(boxOf(free));
+    out.set(d.id, { ...(free ?? SPOTS[0]), text, hidden: !free });
+  }
+  return out;
 }
 
 /** A gentle arc above the straight line between two screen points. */

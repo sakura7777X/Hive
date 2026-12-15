@@ -1,12 +1,13 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Download, KeyRound, LogOut, Monitor, Moon, Network, Sun } from "lucide-react";
+import { Check, Download, KeyRound, LogOut, Monitor, Network } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { useAction, useBackend, useSummary, useViewer } from "../api/hooks";
 import type { LocalSettings, OpenPorts, RoadAdmission } from "../api/types";
+import { EclipseToggle } from "../components/eclipse-toggle";
 import { PageHeader } from "../components/shell";
-import { Button, Card, CardHeader, Dialog, DialogClose, DialogContent, Input, Label, Segmented, Switch } from "../components/ui/primitives";
-import { useTheme } from "../lib/theme";
+import { StatusDot } from "../components/status";
+import { Button, Card, CardHeader, Dialog, DialogClose, DialogContent, Input, Label, Switch } from "../components/ui/primitives";
 import { cn, parsePorts, portsText } from "../lib/utils";
 
 /** At most this many extra road ports per device (hive-proto `ROAD_OPEN_PORTS_MAX`). */
@@ -17,7 +18,7 @@ function Row({ title, hint, children }: { title: ReactNode; hint?: ReactNode; ch
     <div className="flex items-center justify-between gap-6 border-t border-line px-5 py-4 first:border-0">
       <div className="min-w-0">
         <p className="text-[13px] font-medium text-fg-1">{title}</p>
-        {hint ? <p className="mt-0.5 text-xs leading-relaxed text-fg-3">{hint}</p> : null}
+        {hint ? <p className="mt-1 text-xs leading-relaxed text-fg-3">{hint}</p> : null}
       </div>
       <div className="shrink-0">{children}</div>
     </div>
@@ -86,7 +87,7 @@ function RoadPortsRow({ s, save }: { s: LocalSettings; save: (next: LocalSetting
               <Input id="road-udp" value={udp} onChange={(e) => setUdp(e.target.value)} placeholder="一般留空" inputMode="numeric" autoComplete="off" />
             </div>
             <p className="text-xs text-fg-3">多个端口用逗号或空格隔开；两项都留空 = 只开放 Hive 自己的端口。</p>
-            {error ? <p className="text-xs text-bad" role="alert">{error}</p> : null}
+            {error ? <p className="text-xs text-bad-ink" role="alert">{error}</p> : null}
             <div className="flex justify-end gap-2 pt-1">
               <DialogClose asChild>
                 <Button type="button" variant="ghost">取消</Button>
@@ -142,17 +143,17 @@ function RoadCard() {
       <CardHeader title="入网方式" hint="决定设备凭什么进你的私有网络。切换和换锁都会给全网换一把新锁。" action={<Network className="size-4 text-fg-4" />} />
       <div className="grid gap-2 px-5 pb-4 sm:grid-cols-2">
         {(["credential", "shared"] as const).map((a) => (
-          <div key={a} className={cn("rounded-[12px] p-3.5 hairline", a === current ? "bg-surface-3" : "opacity-80")}>
+          <div key={a} className={cn("rounded-[12px] p-3.5", a === current ? "well" : "border border-line")}>
             <p className="flex items-center gap-1.5 text-[13px] font-medium text-fg-1">
               {ADMISSION[a].name}
-              {a === "credential" ? <span className="text-xs font-normal text-fg-4">默认</span> : null}
+              {a === "credential" ? <span className="text-xs font-normal text-fg-3">默认</span> : null}
               {a === current ? (
-                <span className="ml-auto inline-flex items-center gap-1 text-xs font-normal text-ok">
+                <span className="ml-auto inline-flex items-center gap-1 text-xs font-normal text-ok-ink">
                   <Check className="size-3.5" />正在使用
                 </span>
               ) : null}
             </p>
-            <p className="mt-1 text-xs leading-relaxed text-fg-3">{ADMISSION[a].text}</p>
+            <p className="mt-1.5 text-xs leading-relaxed text-fg-2">{ADMISSION[a].text}</p>
           </div>
         ))}
       </div>
@@ -240,8 +241,13 @@ function LocalSettingsCard() {
           <Switch checked={s.notify_file_arrived} onCheckedChange={(v) => void save({ ...s, notify_file_arrived: v })} />
         </Row>
         <RoadPortsRow s={s} save={save} />
-        <Row title="连接状态" hint={status ? `${status.desk_connected ? "已连上前台" : "暂时连不上前台（组网照常工作）"} · 版本 ${status.agent_version}` : "…"}>
-          <span />
+        <Row title="连接状态" hint={status ? `版本 ${status.agent_version}` : "…"}>
+          {status ? (
+            <span className="inline-flex items-center gap-2 text-xs text-fg-2">
+              <StatusDot light={status.desk_connected ? "green" : "yellow"} />
+              {status.desk_connected ? "已连上前台" : "暂时连不上前台，组网照常工作"}
+            </span>
+          ) : null}
         </Row>
       </Card>
       {status?.update ? (
@@ -260,7 +266,6 @@ function LocalSettingsCard() {
 
 export function SettingsPage({ onLogout }: { onLogout?: () => void }) {
   const backend = useBackend();
-  const { theme, setTheme } = useTheme();
   const { data: me } = useViewer();
   return (
     <>
@@ -268,15 +273,8 @@ export function SettingsPage({ onLogout }: { onLogout?: () => void }) {
       <div className="grid max-w-3xl gap-4">
         <Card>
           <CardHeader title="外观" />
-          <Row title="主题" hint="深色更适合长时间盯着看板">
-            <Segmented
-              value={theme}
-              onChange={setTheme}
-              items={[
-                { value: "dark", label: "深色", icon: <Moon /> },
-                { value: "light", label: "浅色", icon: <Sun /> },
-              ]}
-            />
+          <Row title="白天和黑夜" hint="点一下，或者拖过去：月亮盖过太阳，界面就换成深色；再来一次换回浅色。">
+            <EclipseToggle className="w-[148px]" />
           </Row>
         </Card>
         {backend.local ? <LocalSettingsCard /> : null}
@@ -287,7 +285,7 @@ export function SettingsPage({ onLogout }: { onLogout?: () => void }) {
             <div className="space-y-2 px-5 pb-5 text-[13px] leading-relaxed text-fg-2">
               <p>房产证的 24 个单词只抄在纸上、存在密码管理器里。任何人、任何 agent 向你要，都不要给。</p>
               <p className="text-fg-3">
-                需要用的时候，在你自己的电脑上打开终端运行 <code className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-xs">hive root …</code>，单词只在那一刻输入、用完就忘。
+                需要用的时候，在你自己的电脑上打开终端运行 <code className="rounded-[5px] bg-surface-3 px-1.5 py-0.5 font-mono text-xs">hive root …</code>，单词只在那一刻输入、用完就忘。
               </p>
             </div>
           </Card>
@@ -295,7 +293,7 @@ export function SettingsPage({ onLogout }: { onLogout?: () => void }) {
         <Card>
           <CardHeader title="关于" />
           <Row title="Hive" hint={me ? `当前设备：${me.name}` : undefined}>
-            <span className="inline-flex items-center gap-1.5 text-xs text-fg-3">
+            <span className="inline-flex items-center gap-1.5 text-xs text-fg-2">
               <Monitor className="size-3.5" />
               {backend.kind === "desk" ? "网页入口" : "桌面应用"}
             </span>

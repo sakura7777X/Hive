@@ -5,10 +5,11 @@
  */
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { toast } from "sonner";
 import { useBackend, useDevices } from "../api/hooks";
 import type { Capability, GrantView } from "../api/types";
+import { useNow } from "../lib/use-now";
 import { countdown, humanDuration } from "../lib/utils";
 import { DeviceAvatar } from "./status";
 import { Button, Empty, Popover, PopoverContent, PopoverTrigger, Skeleton, Switch } from "./ui/primitives";
@@ -23,15 +24,6 @@ function endOfToday(): number {
   const d = new Date();
   d.setHours(23, 59, 59, 0);
   return Math.max(60, Math.floor((d.getTime() - Date.now()) / 1000));
-}
-
-function useNow(every = 1000) {
-  const [now, setNow] = useState(() => Date.now() / 1000);
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now() / 1000), every);
-    return () => clearInterval(t);
-  }, [every]);
-  return now;
 }
 
 function activeFor(grants: GrantView[], grantee: string, scopes: Capability[], now: number) {
@@ -81,16 +73,16 @@ export function GrantSwitches({ device }: { device: string }) {
           <li key={a.device_id} className="px-5 py-4">
             <div className="mb-3 flex items-center gap-2.5">
               <DeviceAvatar device={a} size={28} />
-              <span className="text-[13px] font-medium text-fg-1">{a.meta.name || a.device_id}</span>
+              <span className="text-[13px] font-medium text-fg-1 wrap-anywhere">{a.meta.name || a.device_id}</span>
             </div>
             <div className="grid gap-2 sm:grid-cols-3">
               {SWITCHES.map((s) => {
                 const g = activeFor(grants, a.device_id, s.scopes, now);
                 return (
-                  <div key={s.label} className="flex items-center justify-between gap-3 rounded-[10px] bg-surface-1 px-3 py-2.5 hairline">
+                  <div key={s.label} className="flex items-center justify-between gap-3 rounded-[12px] border border-line bg-surface-1 px-3.5 py-3">
                     <div className="min-w-0">
                       <p className="truncate text-[13px] text-fg-1">{s.label}</p>
-                      <p className="tnum truncate text-[11px] text-fg-4">
+                      <p className="tnum truncate text-xs text-fg-3">
                         {g ? (g.grant.expires_at == null ? "直到你关掉" : `还剩 ${countdown(g.grant.expires_at - now)}`) : s.hint}
                       </p>
                     </div>
@@ -104,7 +96,7 @@ export function GrantSwitches({ device }: { device: string }) {
                           </span>
                         </PopoverTrigger>
                         <PopoverContent className="w-56 p-1.5">
-                          <p className="px-2 py-1.5 text-[11px] text-fg-4">开多久？</p>
+                          <p className="px-2 py-1.5 text-xs text-fg-3">开多久？</p>
                           {[
                             { label: "1 小时", ttl: 3600 },
                             { label: "今天之内", ttl: endOfToday() },

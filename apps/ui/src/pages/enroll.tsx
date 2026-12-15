@@ -71,28 +71,28 @@ export function EnrollPage({ local, onReady }: { local: LocalApi; onReady: () =>
   const waiting = status?.pending_since != null && !status.enrolled && !another;
 
   return (
-    <div className="dot-grid grid min-h-dvh place-items-center bg-surface-0 px-5">
-      <div className="w-full max-w-[460px] animate-fade-up rounded-[18px] bg-surface-2 p-7 shadow-pop hairline">
+    <div className="sky-center grid min-h-dvh place-items-center px-5 py-10">
+      <div className="satin w-full max-w-[460px] animate-fade-up rounded-[22px] p-7 shadow-pop">
         {waiting ? (
           <Waiting since={status?.pending_since ?? 0} onAnother={() => setAnother(true)} />
         ) : status?.enrolled ? (
           <div className="flex flex-col items-center gap-3 py-6 text-center">
-            <CheckCircle2 className="size-8 text-ok" />
+            <CheckCircle2 className="size-8 text-ok-ink" />
             <h1 className="text-[17px] font-semibold">已加入</h1>
           </div>
         ) : (
           <>
-            <div className="mb-5 flex items-center gap-3">
-              <span className="grid size-10 shrink-0 place-items-center rounded-[12px] bg-accent-soft text-accent-text">
+            <div className="mb-5 flex items-center gap-3.5">
+              <span className="raised grid size-11 shrink-0 place-items-center rounded-[13px] text-accent-text">
                 <Sparkles className="size-5" />
               </span>
               <div>
-                <h1 className="text-[17px] font-semibold">让这台电脑加入 Hive</h1>
-                <p className="text-xs text-fg-3">粘贴管理员给你的邀请码</p>
+                <h1 className="text-[19px] leading-snug font-semibold tracking-[-0.01em]">让这台电脑加入 Hive</h1>
+                <p className="mt-0.5 text-xs text-fg-2">粘贴管理员给你的邀请码</p>
               </div>
             </div>
             {status?.enroll_failed && !error ? (
-              <p className="mb-3 rounded-[10px] bg-warn/10 px-3 py-2 text-[13px] leading-relaxed text-warn">{failedText(status.enroll_failed)}</p>
+              <p className="mb-3 rounded-[10px] bg-warn/10 px-3 py-2 text-[13px] leading-relaxed text-warn-ink">{failedText(status.enroll_failed)}</p>
             ) : null}
             {/* A code has no words to wrap at: break anywhere instead of at every "-". */}
             <Textarea
@@ -104,16 +104,16 @@ export function EnrollPage({ local, onReady }: { local: LocalApi; onReady: () =>
               autoComplete="off"
             />
             {error ? (
-              <p className="mt-3 rounded-[10px] bg-bad/10 px-3 py-2 text-[13px] leading-relaxed text-bad" title={error.detail}>
+              <p className="mt-3 rounded-[10px] bg-bad/10 px-3 py-2 text-[13px] leading-relaxed text-bad-ink" title={error.detail}>
                 {error.text}
               </p>
             ) : null}
             <Button variant="primary" size="lg" className="mt-4 w-full" disabled={busy || code.length < 20} onClick={() => void submit()}>
               {busy ? <Loader2 className="animate-spin-fast" /> : null}加入
             </Button>
-            <p className="mt-4 text-center text-[11px] leading-relaxed text-fg-4">邀请码只能用一次。加入后，这台电脑会出现在你的看板上。</p>
+            <p className="mt-4 text-center text-xs leading-relaxed text-balance text-fg-3">邀请码只能用一次。加入后，这台电脑会出现在你的看板上。</p>
             {another ? (
-              <button type="button" className="mt-3 w-full text-center text-[11px] text-fg-3 hover:text-fg-1" onClick={() => setAnother(false)}>
+              <button type="button" className="mt-3 w-full rounded-[6px] py-1 text-center text-xs text-fg-2 hover:text-fg-1" onClick={() => setAnother(false)}>
                 回到等待批准
               </button>
             ) : null}
@@ -137,16 +137,16 @@ function Waiting({ since, onAnother }: { since: number; onAnother: () => void })
     <div className="flex flex-col items-center gap-4 py-6 text-center">
       <Loader2 className="size-7 animate-spin-fast text-accent" />
       <div>
-        <h1 className="text-[17px] font-semibold">等待批准</h1>
-        <p className="mt-1 text-[13px] leading-relaxed text-fg-3">
+        <h1 className="text-[19px] font-semibold tracking-[-0.01em]">等待批准</h1>
+        <p className="mt-1.5 text-[13px] leading-relaxed text-balance text-fg-2">
           {long
             ? "已经等了很久。请联系给你邀请码的人，确认负责批准的设备在线。"
             : "申请已经送到。负责批准的设备一上线就会自动通过，通常几秒钟；它在休眠的话会等它醒来。"}
         </p>
-        <p className="tnum mt-2 text-[11px] text-fg-4">{waited < 60 ? "刚刚送出" : `已等待 ${humanDuration(waited)}`}</p>
+        <p className="tnum mt-2.5 text-xs text-fg-3">{waited < 60 ? "刚刚送出" : `已等待 ${humanDuration(waited)}`}</p>
       </div>
       {long ? (
-        <button type="button" className="text-[12px] text-fg-3 hover:text-fg-1" onClick={onAnother}>
+        <button type="button" className="rounded-[6px] text-xs text-fg-2 hover:text-fg-1" onClick={onAnother}>
           换一个邀请码重新申请
         </button>
       ) : null}

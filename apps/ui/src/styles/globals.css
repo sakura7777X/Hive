@@ -1,12 +1,20 @@
 /*
- * Hive design system — "深空控制台" (deep-space console)
+ * Hive design system — satin metal, glass, warm light.
  *
- * - Graphite blue-black surfaces in a few quiet layers; hairline borders.
- * - ONE accent (electric cyan) for primary actions and the current selection only.
- * - Status colours (green / amber / red / gray) mean device state and nothing else.
+ * - Warm graphite (dark) and warm paper (light) in a few quiet layers. Light falls from above:
+ *   every raised surface has a bright top edge and a soft shadow below.
+ * - Metal is the accent: pale champagne on dark, dark bronze on light, for primary actions and
+ *   the current selection only. It stays low in colour on purpose, because
+ * - green / amber / red / gray mean state and nothing else: they are the only vivid colours.
+ *   `--cool` (moonlight) marks traffic that your own devices carry.
  * - Inter for Latin, PingFang SC for Chinese (self-hosted subset; Apple devices use the
  *   system font), tabular numbers for anything that ticks.
- * - Motion: strong ease-out, ≤ 240 ms for UI, nothing on keyboard-driven actions.
+ * - Motion: strong ease-out, ≤ 220 ms for UI, nothing on keyboard-driven actions. The one long
+ *   motion is the eclipse that changes the theme.
+ *
+ * Every colour is a pair, day then night, mixed by `--et-night` (lib/theme.tsx moves it during
+ * a change). Surfaces use `--n`; text uses `--ink`, which crosses faster, so that text and its
+ * background are the same gray only for a moment.
  */
 @import "tailwindcss";
 @import "@fontsource-variable/inter";
@@ -45,60 +53,121 @@
 /* ---------------------------------------------------------------- tokens */
 :root {
   color-scheme: light;
-  --surface-0: #f4f6f9;
-  --surface-1: #ffffff;
-  --surface-2: #ffffff;
-  --surface-3: #eef2f6;
-  --surface-4: #e4e9f0;
-  --line: rgb(15 23 42 / 0.08);
-  --line-strong: rgb(15 23 42 / 0.14);
-  --fg-1: #0b1220;
-  --fg-2: #475569;
-  --fg-3: #64748b;
-  --fg-4: #94a3b8;
-  --accent: #0891b2;
-  --accent-fg: #ffffff;
-  --accent-soft: rgb(8 145 178 / 0.1);
-  --accent-text: #0e7490;
-  --ok: #059669;
-  --warn: #d97706;
-  --bad: #dc2626;
-  --idle: #94a3b8;
-  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.04), 0 4px 16px -8px rgb(15 23 42 / 0.12);
-  --shadow-pop: 0 12px 32px -12px rgb(15 23 42 / 0.28), 0 2px 6px rgb(15 23 42 / 0.06);
-  --grid-dot: rgb(15 23 42 / 0.06);
+  --et-night: 0;
+  --et-dim: 0;
+  /* How long colours take to follow the pointer. A variable, so that the eclipse can switch it off. */
+  --tint: 150ms;
+  --n: calc(var(--et-night) * 100%);
+  --ink: clamp(0%, calc((var(--et-night) - 0.4) * 500%), 100%);
+
+  /* Layers: page, sidebar and fields, cards, controls, strong controls. */
+  --surface-0: color-mix(in srgb, #e8e5e1, #0c0a0a var(--n));
+  --surface-1: color-mix(in srgb, #f3f1ee, #110f0f var(--n));
+  --surface-2: color-mix(in srgb, #fbfaf8, #181515 var(--n));
+  --surface-3: color-mix(in srgb, #eeebe7, #221e1e var(--n));
+  --surface-4: color-mix(in srgb, #dcd7d1, #302a29 var(--n));
+  /* Satin: a card is lit from above, from `-hi` to `-lo`, with a bright top edge. */
+  --satin-hi: color-mix(in srgb, #ffffff, #1c1919 var(--n));
+  --satin-lo: color-mix(in srgb, #f8f6f3, #161313 var(--n));
+  --sheen: color-mix(in srgb, rgb(255 255 255 / 0.95), rgb(255 238 218 / 0.07) var(--n));
+  --raised-hi: color-mix(in srgb, #ffffff, #3d3634 var(--n));
+  --raised-lo: color-mix(in srgb, #f8f6f3, #322c2b var(--n));
+  --line: color-mix(in srgb, rgb(64 48 32 / 0.1), rgb(255 234 210 / 0.08) var(--n));
+  --line-strong: color-mix(in srgb, rgb(64 48 32 / 0.19), rgb(255 234 210 / 0.17) var(--n));
+  /* Text, from loud to quiet. `--fg-4` is for icons and marks, not for words to read. */
+  --fg-1: color-mix(in srgb, #1f1914, #f5f0e9 var(--ink));
+  --fg-2: color-mix(in srgb, #544a41, #bcb3a9 var(--ink));
+  --fg-3: color-mix(in srgb, #6e6257, #968d84 var(--ink));
+  --fg-4: color-mix(in srgb, #a2968a, #6d655e var(--ink));
+  /* Metal. */
+  --accent: color-mix(in srgb, #85683f, #dcbf93 var(--n));
+  --accent-text: color-mix(in srgb, #6d5230, #e8d3af var(--ink));
+  --accent-soft: color-mix(in srgb, rgb(138 106 63 / 0.11), rgb(232 211 175 / 0.11) var(--n));
+  --metal-hi: color-mix(in srgb, #57483a, #f4e8d5 var(--n));
+  --metal-lo: color-mix(in srgb, #33291f, #d8c19c var(--n));
+  --metal-edge: color-mix(in srgb, rgb(255 240 220 / 0.22), rgb(255 255 255 / 0.65) var(--n));
+  --metal-fg: color-mix(in srgb, #fdf8f0, #21180d var(--ink));
+  --meter-hi: color-mix(in srgb, #94836f, #e4dacb var(--n));
+  --meter-lo: color-mix(in srgb, #b5a692, #a1968a var(--n));
+  /* State. */
+  --ok: color-mix(in srgb, #23a26d, #3fbf7f var(--n));
+  --warn: color-mix(in srgb, #e08408, #f2a32c var(--n));
+  --bad: color-mix(in srgb, #d63f2c, #f2604f var(--n));
+  --idle: color-mix(in srgb, #9a8f84, #857c74 var(--n));
+  --cool: color-mix(in srgb, #4d6db8, #7f9cec var(--n));
+  /* The same three as words: darker on light, so that they read. */
+  --ok-ink: color-mix(in srgb, #11734a, #62d698 var(--ink));
+  --warn-ink: color-mix(in srgb, #a05200, #ffb547 var(--ink));
+  --bad-ink: color-mix(in srgb, #b92f1d, #ff8577 var(--ink));
+  --cool-ink: color-mix(in srgb, #435d97, #b7c6ec var(--ink));
+  /* Lines in a chart: sun and moon. Checked for colour blindness against the cards. */
+  --series-1: color-mix(in srgb, #9c6b1c, #c2913a var(--n));
+  --series-2: color-mix(in srgb, #4f6fc0, #7896e6 var(--n));
+  /* Light and shadow. */
+  --shade-1: color-mix(in srgb, rgb(74 52 30 / 0.07), rgb(0 0 0 / 0.4) var(--n));
+  --shade-2: color-mix(in srgb, rgb(74 52 30 / 0.14), rgb(0 0 0 / 0.6) var(--n));
+  --shade-3: color-mix(in srgb, rgb(60 42 24 / 0.3), rgb(0 0 0 / 0.85) var(--n));
+  --glow: color-mix(in srgb, rgb(255 246 228 / 0.85), rgb(226 190 140 / 0.07) var(--n));
+  /* Avatars without a picture: enamel in the device's own hue. */
+  --enamel-hi: calc(0.9 - 0.48 * var(--et-night));
+  --enamel-lo: calc(0.82 - 0.52 * var(--et-night));
+  --enamel-ink: calc(0.36 + 0.56 * var(--et-night));
+
+  --shadow-card: inset 0 1px 0 var(--sheen), 0 1px 2px var(--shade-1), 0 10px 24px -14px var(--shade-2);
+  --shadow-raised: inset 0 1px 0 var(--sheen), 0 1px 2px var(--shade-2), 0 0 0 0.5px var(--line);
+  --shadow-pop: inset 0 1px 0 var(--sheen), 0 2px 6px var(--shade-1), 0 24px 48px -16px var(--shade-3);
 }
 
 [data-theme="dark"] {
   color-scheme: dark;
-  --surface-0: #05070a;
-  --surface-1: #0a0d13;
-  --surface-2: #0f141c;
-  --surface-3: #151b25;
-  --surface-4: #1c2430;
-  --line: rgb(148 163 184 / 0.09);
-  --line-strong: rgb(148 163 184 / 0.16);
-  --fg-1: #e7edf5;
-  --fg-2: #9ba7b6;
-  --fg-3: #6b7787;
-  --fg-4: #475263;
-  --accent: #22d3ee;
-  --accent-fg: #031015;
-  --accent-soft: rgb(34 211 238 / 0.1);
-  --accent-text: #67e8f9;
-  --ok: #34d399;
-  --warn: #fbbf24;
-  --bad: #f87171;
-  --idle: #64748b;
-  --shadow-card: 0 1px 0 rgb(255 255 255 / 0.02) inset, 0 8px 24px -16px rgb(0 0 0 / 0.8);
-  --shadow-pop: 0 16px 40px -12px rgb(0 0 0 / 0.75), 0 0 0 1px rgb(148 163 184 / 0.12);
-  --grid-dot: rgb(148 163 184 / 0.07);
+  --et-night: 1;
+}
+
+/* Browsers without color-mix (before Safari 16.2) stay usable: one dark set, no change of theme. */
+@supports not (color: color-mix(in srgb, red, blue)) {
+  :root {
+    --surface-0: #0c0a0a;
+    --surface-1: #110f0f;
+    --surface-2: #181515;
+    --surface-3: #221e1e;
+    --surface-4: #302a29;
+    --satin-hi: #1c1919;
+    --satin-lo: #161313;
+    --raised-hi: #3d3634;
+    --raised-lo: #322c2b;
+    --line: rgb(255 234 210 / 0.08);
+    --line-strong: rgb(255 234 210 / 0.17);
+    --fg-1: #f5f0e9;
+    --fg-2: #bcb3a9;
+    --fg-3: #968d84;
+    --fg-4: #6d655e;
+    --accent: #dcbf93;
+    --accent-text: #e8d3af;
+    --accent-soft: rgb(232 211 175 / 0.11);
+    --metal-hi: #f4e8d5;
+    --metal-lo: #d8c19c;
+    --metal-fg: #21180d;
+    --meter-hi: #e4dacb;
+    --meter-lo: #a1968a;
+    --ok: #3fbf7f;
+    --warn: #f2a32c;
+    --bad: #f2604f;
+    --idle: #857c74;
+    --cool: #7f9cec;
+    --series-1: #c2913a;
+    --series-2: #7896e6;
+    --ok-ink: #62d698;
+    --warn-ink: #ffb547;
+    --bad-ink: #ff8577;
+    --cool-ink: #b7c6ec;
+  }
 }
 
 @theme inline {
   --font-sans: "Inter Variable", "HivePingFang", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui,
     sans-serif;
-  --font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+  --font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace,
+    "HivePingFang", "PingFang SC", "Microsoft YaHei UI";
 
   --color-surface-0: var(--surface-0);
   --color-surface-1: var(--surface-1);
@@ -112,18 +181,24 @@
   --color-fg-3: var(--fg-3);
   --color-fg-4: var(--fg-4);
   --color-accent: var(--accent);
-  --color-accent-fg: var(--accent-fg);
   --color-accent-soft: var(--accent-soft);
   --color-accent-text: var(--accent-text);
+  --color-metal-fg: var(--metal-fg);
   --color-ok: var(--ok);
   --color-warn: var(--warn);
   --color-bad: var(--bad);
   --color-idle: var(--idle);
+  --color-cool: var(--cool);
+  --color-ok-ink: var(--ok-ink);
+  --color-warn-ink: var(--warn-ink);
+  --color-bad-ink: var(--bad-ink);
+  --color-cool-ink: var(--cool-ink);
 
-  --radius-card: 14px;
+  --radius-card: 16px;
   --radius-control: 10px;
 
   --shadow-card: var(--shadow-card);
+  --shadow-raised: var(--shadow-raised);
   --shadow-pop: var(--shadow-pop);
 
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
@@ -132,24 +207,27 @@
 
   --animate-breathe: breathe 3.2s ease-in-out infinite;
   --animate-breathe-fast: breathe 1.8s ease-in-out infinite;
-  --animate-fade-up: fade-up 240ms var(--ease-out) both;
+  --animate-fade-up: fade-up 200ms var(--ease-out) backwards;
   --animate-spin-fast: spin 700ms linear infinite;
 }
 
+/* A halo behind the dot. Transform and opacity only: fifty lights cost the page nothing. */
 @keyframes breathe {
   0%,
   100% {
-    box-shadow: 0 0 0 0 color-mix(in oklab, currentColor 45%, transparent);
+    opacity: 0.45;
+    transform: scale(1);
   }
   50% {
-    box-shadow: 0 0 0 5px color-mix(in oklab, currentColor 0%, transparent);
+    opacity: 0;
+    transform: scale(2.2);
   }
 }
 
 @keyframes fade-up {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translateY(4px);
   }
 }
 
@@ -160,10 +238,43 @@
   }
 }
 
+@keyframes dialog-out {
+  to {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.98);
+  }
+}
+
 @keyframes pop-in {
   from {
     opacity: 0;
     transform: scale(0.96);
+  }
+}
+
+@keyframes pop-out {
+  to {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+/* A slow band of light over the satin of a placeholder. */
+@keyframes glint {
+  to {
+    transform: translateX(100%);
   }
 }
 
@@ -197,8 +308,7 @@
     overscroll-behavior: none;
   }
   ::selection {
-    background: var(--accent-soft);
-    color: var(--fg-1);
+    background: color-mix(in srgb, var(--accent) 28%, transparent);
   }
   :focus-visible {
     outline: 2px solid var(--accent);
@@ -213,13 +323,18 @@
   }
 }
 
-@layer utilities {
+/* In `components`, so that a Tailwind utility on the same element wins. */
+@layer components {
   .tnum {
     font-variant-numeric: tabular-nums;
   }
   .pressable {
-    transition: transform 140ms var(--ease-out), background-color 160ms ease, border-color 160ms ease,
-      color 160ms ease, opacity 160ms ease;
+    transition: transform 140ms var(--ease-out), opacity 150ms ease, filter 150ms ease, color var(--tint) ease,
+      background-color var(--tint) ease, border-color var(--tint) ease, box-shadow var(--tint) ease;
+  }
+  .tinted {
+    transition: color var(--tint) ease, background-color var(--tint) ease, border-color var(--tint) ease,
+      box-shadow var(--tint) ease;
   }
   .pressable:active:not(:disabled) {
     transform: scale(0.97);
@@ -227,9 +342,44 @@
   .hairline {
     border: 1px solid var(--line);
   }
-  .dot-grid {
-    background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
-    background-size: 22px 22px;
+  /* Materials. */
+  .satin {
+    border: 1px solid var(--line);
+    background: linear-gradient(180deg, var(--satin-hi), var(--satin-lo) 140px);
+    box-shadow: var(--shadow-card);
+  }
+  .raised {
+    background: linear-gradient(180deg, var(--raised-hi), var(--raised-lo));
+    box-shadow: var(--shadow-raised);
+  }
+  .well {
+    background: var(--surface-3);
+    box-shadow: inset 0 1px 2px var(--shade-1), inset 0 0 0 1px var(--line);
+  }
+  .metal {
+    background: linear-gradient(180deg, var(--metal-hi), var(--metal-lo));
+    color: var(--metal-fg);
+    box-shadow: inset 0 1px 0 var(--metal-edge), 0 1px 2px var(--shade-2), 0 6px 14px -8px var(--shade-3);
+  }
+  .glass {
+    background: color-mix(in srgb, var(--surface-0) 66%, transparent);
+    backdrop-filter: blur(22px) saturate(1.4);
+  }
+  /* Warm light from where the switch hangs, top right. */
+  .sky {
+    background: radial-gradient(1100px 420px at 82% -140px, var(--glow), transparent) no-repeat var(--surface-0);
+  }
+  .sky-center {
+    background: radial-gradient(760px 520px at 50% 18%, var(--glow), transparent) no-repeat var(--surface-0);
+  }
+  .enamel {
+    background: linear-gradient(
+      150deg,
+      oklch(var(--enamel-hi) 0.045 var(--hue)),
+      oklch(var(--enamel-lo) 0.05 var(--hue))
+    );
+    color: oklch(var(--enamel-ink) 0.05 var(--hue));
+    box-shadow: inset 0 1px 0 var(--sheen), inset 0 0 0 1px var(--line);
   }
   .safe-top {
     padding-top: env(safe-area-inset-top);
@@ -240,6 +390,38 @@
   .flow-line {
     stroke-dasharray: 6 6;
     animation: flow 1.2s linear infinite;
+  }
+}
+
+/* ---------------------------------------------------------------- the eclipse */
+/* Totality darkens everything a little. */
+:root[data-eclipse] body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  background: #000;
+  opacity: calc(var(--et-dim) * 0.3);
+}
+/* The sky moves the colours frame by frame; hover transitions would trail behind it. */
+:root[data-eclipse] {
+  --tint: 0ms;
+}
+
+/* Below 16 px, Safari on a phone zooms the page in when a field gets the focus. */
+@media (pointer: coarse) {
+  input:not(.text-lg),
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass {
+    background: var(--surface-0);
+    backdrop-filter: none;
   }
 }
 

@@ -24,12 +24,14 @@ import type {
   ActivityPage,
   DeviceDetail,
   DeviceView,
+  FallbackMode,
   FileListing,
   FolderRef,
   GrantList,
   HeldItem,
   InboxItem,
   MetricsPoint,
+  NetworkView,
   ProcessInfo,
   PutResult,
   RequestKind,
@@ -179,6 +181,7 @@ export class DeskBackend implements Backend {
 
   me = () => this.get<Viewer>("/me");
   summary = () => this.get<Summary>("/summary");
+  network = () => this.get<NetworkView>("/network");
   devices = () => this.get<DeviceView[]>("/devices");
   device = (id: string) => this.get<DeviceDetail>(`/devices/${encodeURIComponent(id)}`);
   metrics = (id: string, range: "24h" | "30d") => this.get<MetricsPoint[]>(`/devices/${encodeURIComponent(id)}/metrics?range=${range}`);
@@ -197,6 +200,9 @@ export class DeskBackend implements Backend {
     await this.call("server", "meta.set", { device, ...patch });
   };
   rekey = (admission?: RoadAdmission) => this.call<RekeyAnswer>("server", "road.rekey", admission ? { admission } : {});
+  setFallback = async (mode: FallbackMode) => {
+    await this.call("server", "relay.fallback", { mode });
+  };
   ps = (device: string, limit = 60) => this.call<ProcessInfo[]>(device, "ps.list", { limit });
   listFiles = (device: string, folder: FolderRef, path = "") => this.call<FileListing>(device, "files.list", { folder: folderParam(folder), path });
 

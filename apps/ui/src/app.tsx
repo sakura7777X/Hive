@@ -4,7 +4,7 @@
  * - `<HiveApp backend={new DeskBackend(...)} />` behind the web entry.
  */
 import { Loader2, RefreshCw, ServerOff } from "lucide-react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { type CSSProperties, lazy, Suspense, useEffect, useState } from "react";
 import { Toaster } from "sonner";
 // Sonner also injects these rules as a <style> tag at runtime, which the web entry's strict
 // CSP (style-src 'self') blocks; bundling them keeps toasts styled there (found on the real desk).
@@ -15,7 +15,7 @@ import type { Backend } from "./api/backend";
 import { DeskBackend } from "./api/desk";
 import { BackendProvider, useViewer } from "./api/hooks";
 import { AppShell } from "./components/shell";
-import { TooltipProvider } from "./components/ui/primitives";
+import { Button, TooltipProvider } from "./components/ui/primitives";
 import { ThemeProvider, useTheme } from "./lib/theme";
 import { CompactFilesPage, ConnectionPage, RequestsPage } from "./pages/compact";
 import { DashboardPage } from "./pages/dashboard";
@@ -25,6 +25,7 @@ import { LoginPage } from "./pages/login";
 // Pages past the first screen load when opened (smaller first download on a phone).
 const ActivityPage = lazy(() => import("./pages/activity").then((m) => ({ default: m.ActivityPage })));
 const DevicePage = lazy(() => import("./pages/device").then((m) => ({ default: m.DevicePage })));
+const NetworkPage = lazy(() => import("./pages/network").then((m) => ({ default: m.NetworkPage })));
 const FilesPage = lazy(() => import("./pages/files").then((m) => ({ default: m.FilesPage })));
 const InboxPage = lazy(() => import("./pages/inbox").then((m) => ({ default: m.InboxPage })));
 const SettingsPage = lazy(() => import("./pages/settings").then((m) => ({ default: m.SettingsPage })));
@@ -51,7 +52,8 @@ function Routes({ onLogout }: { onLogout?: () => void }) {
       <Switch>
         {compact ? <Route path="/" component={ConnectionPage} /> : <Route path="/" component={DashboardPage} />}
         <Route path="/connection" component={ConnectionPage} />
-        <Route path="/devices/:id">{(p) => <DevicePage id={decodeURIComponent(p.id)} />}</Route>
+        <Route path="/devices/:id">{(p) => <DevicePage key={p.id} id={decodeURIComponent(p.id)} />}</Route>
+        {compact ? null : <Route path="/network" component={NetworkPage} />}
         <Route path="/files" component={compact ? CompactFilesPage : FilesPage} />
         <Route path="/inbox" component={InboxPage} />
         <Route path="/requests" component={RequestsPage} />
@@ -66,7 +68,15 @@ function Routes({ onLogout }: { onLogout?: () => void }) {
 
 function ThemedToaster() {
   const { theme } = useTheme();
-  return <Toaster theme={theme} position="bottom-right" toastOptions={{ className: "!rounded-[12px] !font-sans" }} />;
+  return (
+    <Toaster
+      theme={theme}
+      position="bottom-right"
+      mobileOffset={{ bottom: 76 }}
+      toastOptions={{ className: "!rounded-[14px] !font-sans !shadow-pop" }}
+      style={{ "--normal-bg": "var(--surface-2)", "--normal-border": "var(--line)", "--normal-text": "var(--fg-1)" } as CSSProperties}
+    />
+  );
 }
 
 /** Desk (web) gate: login first. */
@@ -80,7 +90,7 @@ function DeskGate({ backend }: { backend: DeskBackend }) {
   }, [backend]);
   if (state === "checking") {
     return (
-      <div className="grid min-h-dvh place-items-center bg-surface-0">
+      <div className="sky grid min-h-dvh place-items-center">
         <Loader2 className="size-5 animate-spin-fast text-fg-3" />
       </div>
     );
@@ -104,7 +114,7 @@ function AgentGate({ backend }: { backend: Backend }) {
   return (
     <BackendProvider backend={backend}>
       {ready === null ? (
-        <div className="grid min-h-dvh place-items-center bg-surface-0">
+        <div className="sky grid min-h-dvh place-items-center">
           <Loader2 className="size-5 animate-spin-fast text-fg-3" />
         </div>
       ) : ready === "down" ? (
@@ -121,22 +131,18 @@ function AgentGate({ backend }: { backend: Backend }) {
 /** The local agent did not answer (service stopped, starting up, or not installed). */
 function AgentDown({ onRetry }: { onRetry: () => void }) {
   return (
-    <div className="grid min-h-dvh place-items-center bg-surface-0 px-6">
-      <div className="w-full max-w-sm animate-fade-up rounded-[16px] bg-surface-1 p-6 hairline">
-        <span className="grid size-10 place-items-center rounded-[12px] bg-surface-3 text-fg-3">
+    <div className="sky grid min-h-dvh place-items-center px-6">
+      <div className="satin w-full max-w-sm animate-fade-up rounded-[20px] p-7">
+        <span className="raised grid size-11 place-items-center rounded-[13px] text-fg-2">
           <ServerOff className="size-5" />
         </span>
         <h1 className="mt-4 text-[17px] font-semibold text-fg-1">本机的 Hive 服务没有回应</h1>
         <p className="mt-2 text-[13px] leading-relaxed text-fg-2">
           它可能还在启动，或者被停掉了。等几秒再试；一直不行的话，在“服务”里把 Hive 重新启动。
         </p>
-        <button
-          onClick={onRetry}
-          className="pressable mt-5 inline-flex h-9 w-full items-center justify-center gap-2 rounded-[10px] bg-accent text-[13px] font-medium text-accent-fg"
-        >
-          <RefreshCw className="size-4" />
-          重试
-        </button>
+        <Button variant="primary" className="mt-5 w-full" onClick={onRetry}>
+          <RefreshCw />重试
+        </Button>
       </div>
     </div>
   );

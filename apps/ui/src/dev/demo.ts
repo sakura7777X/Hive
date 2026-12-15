@@ -2,8 +2,9 @@
  * Demo back end with realistic fake data — for designing and testing the UI without a
  * front desk (`?demo` in development builds only; never shipped as a login bypass).
  */
-import type { Backend, Decision, GrantInput, LocalApi, MetaPatch, RekeyAnswer } from "../api/backend";
-import { demoEnrollLocal } from "./demo-entry";
+import { ApiError, type Backend, type Decision, type GrantInput, type LocalApi, type MetaPatch, type RekeyAnswer } from "../api/backend";
+import { demoFallback, demoNetwork } from "./demo-network";
+import { COMPACT_VIEWER, demoCompactLocal, demoEnrollLocal } from "./demo-entry";
 import type {
   ActivityPage,
   AuditEvent,
@@ -11,6 +12,8 @@ import type {
   Capability,
   DeviceDetail,
   DeviceView,
+  FallbackMode,
+  FallbackState,
   FileListing,
   FolderRef,
   GrantList,
@@ -20,6 +23,7 @@ import type {
   LocalSettings,
   LocalStatus,
   MetricsPoint,
+  NetworkView,
   ProcessInfo,
   PutResult,
   RequestKind,
@@ -44,8 +48,12 @@ const SEEDS: Seed[] = [
   ["c-worker-07", "外包机 7", "Windows 云电脑", "C", "computer", "windows", ["孟买", 19.07, 72.88], "green", { kind: "direct" }],
   ["d-depot-01", "公共仓库", "阿姆斯特丹 · 大硬盘", "D", "storage", "linux", ["阿姆斯特丹", 52.37, 4.9], "green", { kind: "direct" }],
   ["s-vps-01", "前台 VPS", "香港 · 前台和兜底中继", "S", "server", "linux", ["香港", 22.32, 114.17], "green", { kind: "direct" }],
+  ["b-sandbox-06", "沙盒助手", "云端沙盒 · 写网页", "B", "server", "linux", ["俄勒冈", 45.52, -122.68], "green", null],
   ["b-sleepy-05", "夜猫子", "圣保罗 · 按需在线", "B", "server", "linux", ["圣保罗", -23.55, -46.63], "red", null],
 ];
+
+/** An agent sandbox: it never joins the road, everything goes through the front desk. */
+const DESK_ONLY = "b-sandbox-06";
 
 function rand(seed: number) {
   let s = seed;
@@ -74,8 +82,8 @@ function makeDevices(): DeviceView[] {
   const t = now();
   return SEEDS.map(([id, name, note, role, kind, platform, place, light, path], i) => {
     const r = rand(i + 7);
-    const memTotal = [16, 32, 8, 8, 64, 16, 4, 2, 8][i] * GB;
-    const diskTotal = [512, 200, 100, 100, 400, 128, 8000, 40, 100][i] * GB;
+    const memTotal = [16, 32, 8, 8, 64, 16, 4, 2, 4, 8][i] * GB;
+    const diskTotal = [512, 200, 100, 100, 400, 128, 8000, 40, 20, 100][i] * GB;
     const offline = light === "red";
     return {
       device_id: id,
@@ -104,7 +112,8 @@ function makeDevices(): DeviceView[] {
       },
       busy: { transfers: 0, execs: i === 2 ? 1 : 0, shells: 0 },
       path,
-      ipv4: `10.88.0.${i + 1}`,
+      ipv4: id === DESK_ONLY ? null : `10.88.0.${i + 1}`,
+      desk_only: id === DESK_ONLY || undefined,
       manager: role === "C" ? "b-coder-04" : null,
       badge_valid_until: t + 86400 * 150,
       viewer_capabilities: caps("X", role),
@@ -115,8 +124,12 @@ function makeDevices(): DeviceView[] {
   }).map((d) => (d.device_id === "d-depot-01" ? { ...d, light: "yellow", light_reason: "磁盘超过 90%" } : d));
 }
 
-/** Which sample data the demo shows (`?demo=worst|empty|one` in development). */
-export type DemoData = "demo" | "worst" | "empty" | "one";
+/**
+ * Which sample data the demo shows (`?demo=…` in development): the usual day, the worst case
+ * with 50 devices, no devices, one device, every pair connected directly, and a day on which
+ * the public relays are gone and the standby relay works.
+ */
+export type DemoData = "demo" | "worst" | "empty" | "one" | "direct" | "fallback";
 
 const LONG_ID = "b-research-singapore-standby-node-002-a7"; // the 40-character maximum
 
@@ -177,7 +190,7 @@ function makeWorstDevices(): DeviceView[] {
     at(2, { device_id: "b-ar-noor-02", ipv4: "10.88.0.11" }, { name: "نور الهدى عبد الرحمن", note: "RTL 名称测试节点" }),
     at(4, { device_id: "b-priya-mac-03", ipv4: "10.88.0.12" }, { name: "👩🏽‍💻 Priya 的主力构建机（法兰克福备用）", note: "ZWJ emoji 与中英混排" }),
     at(5, { device_id: "c-idle-unused-01", ipv4: "10.88.0.13", light: "gray", status: "disconnected" }, { name: "已暂停的闲置归档机（无活动记录）", note: "" }),
-    ...Array.from({ length: 14 }, (_, i) =>
+    ...Array.from({ length: 36 }, (_, i) =>
       at(
         (i % 4) + 1,
         {
@@ -218,6 +231,14 @@ function makeData(data: DemoData): DeviceView[] {
       return [];
     case "one":
       return makeDevices().slice(0, 1);
+    case "direct":
+      return makeDevices()
+        .filter((d) => !d.desk_only)
+        .map((d) => (d.light === "red" ? d : { ...d, light: "green", light_reason: null, path: { kind: "direct" } }));
+    case "fallback":
+      return makeDevices().map((d) =>
+        d.path?.kind === "public_relay" ? { ...d, light: "yellow", light_reason: "正在走兜底中继", path: { kind: "fallback" } } : d,
+      );
     default:
       return makeDevices();
   }
@@ -489,18 +510,23 @@ export class DemoBackend implements Backend {
   readonly kind = "agent" as const;
   private devs: DeviceView[];
 
+  private fallback: FallbackState;
+  private retryAt: number | null;
   private road: RoadOverview;
   private heldItems: HeldItem[];
   private activityEvents: AuditEvent[];
 
-  /** `enrolling`: this computer has not joined yet (the desktop enroll screen). */
-  constructor(private data: DemoData = "demo", opts: { enrolling?: boolean } = {}) {
+  /** `enrolling`: this computer has not joined yet (the desktop enroll screen). `compact`: the
+   * three-page app of a computer on a private line. */
+  constructor(private data: DemoData = "demo", private opts: { enrolling?: boolean; compact?: boolean } = {}) {
     this.devs = makeData(data);
+    [this.fallback, this.retryAt] = demoFallback(data);
     this.road = makeRoad(data);
     this.heldItems = makeHolds(data);
     this.activityEvents = makeActivity(data);
     if (data === "worst") this.settingsValue = { ...this.settingsValue, road_open: { tcp: [3389, 5900], udp: [3389] } };
     if (opts.enrolling) this.local = demoEnrollLocal(this.local, data);
+    if (opts.compact) this.local = demoCompactLocal(this.local, data);
   }
   private inboxItems: InboxItem[] = [
     {
@@ -550,20 +576,22 @@ export class DemoBackend implements Backend {
     return new Promise((r) => setTimeout(() => r(structuredClone(v)), ms));
   }
 
-  me = () => this.delay<Viewer>({ device_id: "x-laptop-1a2b", role: "X", name: "我的电脑", via: "agent", can_sign: true, features: ["dashboard", "map", "files", "inbox", "activity", "grants", "settings", "security"] });
+  me = () => this.delay<Viewer>(this.opts.compact ? COMPACT_VIEWER : { device_id: "x-laptop-1a2b", role: "X", name: "我的电脑", via: "agent", can_sign: true, features: ["dashboard", "map", "files", "inbox", "activity", "grants", "settings", "security"] });
   summary = () =>
     this.delay<Summary>({
       online: this.devs.filter((d) => d.light !== "red" && d.light !== "gray").length,
       total: this.devs.length,
-      fallback: { enabled: false, mode: "auto", since: null, reason: null },
+      fallback: this.fallback,
       road: this.road,
       pending_inbox: this.inboxItems.filter((i) => i.state === "pending").length,
       alerts: [{ id: 1, at: now() - 3600, level: "warning", title: "夜猫子 离线", body: "超过 3 分钟没有心跳", device: "b-sleepy-05", kind: "device_red" }],
       server_time: now(),
     });
+  network = () => this.delay<NetworkView>(demoNetwork(this.data, this.devs, this.fallback, this.retryAt));
   devices = () => this.delay(this.devs);
   device = (id: string) => {
-    const d = this.devs.find((x) => x.device_id === id)!;
+    const d = this.devs.find((x) => x.device_id === id);
+    if (!d) return Promise.reject(new ApiError(404, "not_found", "名册里没有这台设备"));
     const events = this.activityEvents.filter((a) => a.actor === id || a.target === id).slice(0, 20);
     return this.delay<DeviceDetail>({ device: d, history: history(id.length), recent_activity: events });
   };
@@ -608,6 +636,25 @@ export class DemoBackend implements Backend {
       }, 900);
     step(1);
     return null;
+  };
+
+  /** "auto" while it is on tries to switch off; in the fallback demo somebody drops out again. */
+  setFallback = async (mode: FallbackMode) => {
+    const before = this.fallback;
+    const t = now();
+    this.retryAt = null;
+    if (mode !== "auto") {
+      this.fallback = { enabled: mode === "force_on", mode, since: t, reason: "Manual" };
+      return;
+    }
+    this.fallback = { enabled: false, mode, since: t, reason: before.enabled && before.mode === "auto" ? "Probe" : null };
+    if (this.data !== "fallback" && this.data !== "worst") return;
+    setTimeout(() => {
+      if (this.fallback.enabled || this.fallback.mode !== "auto") return;
+      [this.fallback, this.retryAt] = demoFallback(this.data);
+      this.fallback.since = now();
+      this.retryAt = now() + 1200;
+    }, 6000);
   };
 
   setMeta = async (device: string, patch: MetaPatch) => {

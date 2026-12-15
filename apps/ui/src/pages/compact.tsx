@@ -20,33 +20,33 @@ function useLocalStatus() {
 export function ConnectionPage() {
   const { data: s, isLoading } = useLocalStatus();
   const { data: me } = useViewer();
-  if (isLoading || !s) return <Skeleton className="h-64" />;
+  if (isLoading || !s) return <Skeleton className="h-64 rounded-card" />;
   const line = s.road?.networks[0];
   const connected = !!line?.running && line.peers.length > 0;
   return (
     <>
       <PageHeader title="连接" />
       <Card className="overflow-hidden">
-        <div className="dot-grid relative flex flex-col items-center gap-4 px-6 py-12 text-center">
-          <span className={`grid size-16 place-items-center rounded-full ${connected ? "bg-ok/12 text-ok" : "bg-surface-3 text-fg-3"}`}>
-            {connected ? <CircleCheck className="size-8" /> : <CircleDashed className="size-8 animate-spin-fast [animation-duration:3s]" />}
+        <div className="flex flex-col items-center gap-5 px-6 py-14 text-center">
+          <span className={`grid size-[72px] place-items-center rounded-full ${connected ? "bg-ok/14 text-ok-ink" : "raised text-fg-3"}`}>
+            {connected ? <CircleCheck className="size-9" strokeWidth={1.75} /> : <CircleDashed className="size-9 animate-spin-fast [animation-duration:3s]" strokeWidth={1.75} />}
           </span>
-          <div>
-            <h2 className="text-lg font-semibold">{connected ? `已连接到 ${s.manager_name ?? "管理设备"}` : "正在连接…"}</h2>
-            <p className="mt-1 text-[13px] text-fg-3">{me?.name ?? s.device_id}</p>
+          <div className="max-w-full">
+            <h2 className="text-[22px] leading-snug font-semibold tracking-[-0.015em] text-balance wrap-anywhere">{connected ? `已连接到 ${s.manager_name ?? "管理设备"}` : "正在连接…"}</h2>
+            <p className="mt-1.5 text-[13px] text-fg-2">{me?.name ?? s.device_id}</p>
           </div>
         </div>
-        <dl className="grid grid-cols-2 gap-4 border-t border-line px-6 py-4 text-[13px] sm:grid-cols-3">
+        <dl className="grid grid-cols-2 gap-4 border-t border-line px-6 py-4 text-[13px] font-medium sm:grid-cols-3">
           <div>
-            <dt className="text-[11px] text-fg-4">本机地址</dt>
+            <dt className="text-xs font-normal text-fg-3">本机地址</dt>
             <dd className="tnum mt-0.5">{line?.ipv4 ?? "—"}</dd>
           </div>
           <div>
-            <dt className="text-[11px] text-fg-4">延迟</dt>
+            <dt className="text-xs font-normal text-fg-3">延迟</dt>
             <dd className="tnum mt-0.5">{line?.peers[0]?.latency_ms != null ? `${line.peers[0].latency_ms} ms` : "—"}</dd>
           </div>
           <div>
-            <dt className="text-[11px] text-fg-4">版本</dt>
+            <dt className="text-xs font-normal text-fg-3">版本</dt>
             <dd className="tnum mt-0.5">{s.agent_version}</dd>
           </div>
         </dl>
@@ -96,7 +96,7 @@ export function RequestsPage() {
           <div className="px-5 pb-5">
             <Textarea value={text} onChange={(e) => setText(e.target.value)} placeholder="写下你的申请" maxLength={500} />
             <div className="mt-3 flex items-center justify-between">
-              <span className="tnum text-[11px] text-fg-4">{text.length} / 500</span>
+              <span className="tnum text-xs text-fg-3">{text.length} / 500</span>
               <Button variant="primary" disabled={!managerId || text.trim().length < 2 || send.isPending} onClick={() => send.mutate(undefined, { onSuccess: () => setText("") })}>
                 发送
               </Button>
@@ -108,13 +108,13 @@ export function RequestsPage() {
           {(history ?? []).length === 0 ? (
             <Empty icon={<Link2 />} title="还没有申请" />
           ) : (
-            <ul className="divide-y divide-line">
+            <ul className="divide-y divide-line border-t border-line">
               {(history ?? []).map((i) => (
                 <li key={i.id} className="flex items-start justify-between gap-3 px-5 py-3">
-                  <p className="text-[13px] text-fg-1">{i.request.kind.kind === "application" ? i.request.kind.text : i.request.reason}</p>
+                  <p className="min-w-0 text-[13px] leading-relaxed text-fg-1 wrap-anywhere">{i.request.kind.kind === "application" ? i.request.kind.text : i.request.reason}</p>
                   <div className="flex shrink-0 flex-col items-end gap-1">
                     <Badge tone={i.state === "approved" ? "ok" : i.state === "denied" ? "bad" : "neutral"}>{{ pending: "等待中", approved: "已处理", denied: "已拒绝", expired: "已过期" }[i.state]}</Badge>
-                    <span className="text-[11px] text-fg-4">{timeAgo(i.received_at)}</span>
+                    <span className="tnum text-xs text-fg-3">{timeAgo(i.received_at)}</span>
                   </div>
                 </li>
               ))}

@@ -53,6 +53,10 @@ function LiveEvents() {
           qc.setQueryData<DeviceView[]>(["devices"], (old) => old?.filter((d) => d.device_id !== e.device_id));
           break;
         case "summary":
+          // The standby relay switched: the network page shows more about it than the summary.
+          if (qc.getQueryData<Summary>(["summary"])?.fallback.enabled !== e.summary.fallback.enabled) {
+            void qc.invalidateQueries({ queryKey: ["network"] });
+          }
           qc.setQueryData<Summary>(["summary"], e.summary);
           break;
         case "notification":
@@ -85,6 +89,12 @@ export function useSummary() {
   const b = useBackend();
   // While the road is being rekeyed, follow the progress closely.
   return useQuery({ queryKey: ["summary"], queryFn: () => b.summary(), refetchInterval: (q) => (q.state.data?.road?.rekey ? 3_000 : 15_000) });
+}
+
+/** Who reaches whom, and the relays. Devices report every 30 s: asking much more often tells nothing new. */
+export function useNetwork(enabled = true) {
+  const b = useBackend();
+  return useQuery({ queryKey: ["network"], queryFn: () => b.network(), enabled, refetchInterval: enabled ? 15_000 : false });
 }
 
 export function useDevices() {

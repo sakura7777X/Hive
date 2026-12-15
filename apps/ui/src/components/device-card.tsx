@@ -1,16 +1,25 @@
 import { ArrowDown, ArrowUp, Clock, Upload } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { useBackend } from "../api/hooks";
 import type { DeviceView } from "../api/types";
-import { cn, formatBytes, formatRate, formatUptime, pct, timeAgo } from "../lib/utils";
+import { cn, formatBytes, formatRate, formatUptime, formatUptimeShort, pct, timeAgo } from "../lib/utils";
 import { DeviceAvatar, MetricBar, PathChip, StatusLabel, kindIcon } from "./status";
+
+function Rate({ icon, label, bps }: { icon: ReactNode; label: string; bps: number }) {
+  return (
+    <span className="inline-flex min-w-[64px] items-center gap-0.5 [&>svg]:size-3" title={label}>
+      {icon}
+      {formatRate(bps)}
+    </span>
+  );
+}
 
 /**
  * One device on the dashboard (plan §12.1). Drop a file on it to put the file on its
  * public shelf — only shown when this viewer may do that (没有的功能直接不出现).
  */
-export function DeviceCard({ device, onOpen, nameOf, index = 0 }: { device: DeviceView; onOpen: () => void; nameOf: (id: string) => string; index?: number }) {
+export function DeviceCard({ device, onOpen, nameOf }: { device: DeviceView; onOpen: () => void; nameOf: (id: string) => string }) {
   const backend = useBackend();
   const [dragging, setDragging] = useState(false);
   const canDrop = device.viewer_capabilities.includes("files.public") && device.status === "active";
@@ -48,19 +57,19 @@ export function DeviceCard({ device, onOpen, nameOf, index = 0 }: { device: Devi
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={onDrop}
-      style={{ animationDelay: `${Math.min(index, 8) * 35}ms` }}
       className={cn(
-        "group relative flex animate-fade-up cursor-pointer flex-col gap-4 rounded-[14px] bg-surface-2 p-4 hairline shadow-card",
-        "transition-[border-color,background-color] duration-200 hover:border-line-strong hover:bg-[color-mix(in_oklab,var(--surface-2)_92%,var(--fg-1))]",
-        offline && "opacity-80",
-        dragging && "border-accent bg-accent-soft",
+        "satin group relative flex animate-[fade-in_160ms_ease-out] cursor-pointer flex-col gap-4 rounded-card p-4",
+        // Cards off the screen cost nothing while the sky changes.
+        "[contain-intrinsic-size:auto_152px] [content-visibility:auto]",
+        "pressable active:scale-[0.99]! [@media(hover:hover)]:hover:border-line-strong [@media(hover:hover)]:hover:shadow-pop",
+        dragging && "border-accent",
       )}
     >
       <header className="flex items-start gap-3">
-        <DeviceAvatar device={device} size={38} />
+        <DeviceAvatar device={device} size={38} className={cn(offline && "opacity-60 saturate-50")} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
-            <h3 className="truncate text-[14px] font-semibold text-fg-1" title={device.meta.name || device.device_id}>{device.meta.name || device.device_id}</h3>
+            <h3 className={cn("truncate text-sm font-semibold", offline ? "text-fg-2" : "text-fg-1")} title={device.meta.name || device.device_id}>{device.meta.name || device.device_id}</h3>
             <Icon className="size-3.5 shrink-0 text-fg-4" aria-hidden />
           </div>
           <p className="truncate text-xs text-fg-3" title={device.meta.note || device.hostname || device.device_id}>{device.meta.note || device.hostname || device.device_id}</p>
@@ -70,28 +79,34 @@ export function DeviceCard({ device, onOpen, nameOf, index = 0 }: { device: Devi
       </header>
 
       <div className="grid grid-cols-3 gap-3">
-        <MetricBar label="CPU" value={m ? m.cpu_pct : null} />
-        <MetricBar label="内存" value={m?.mem_total ? pct(m.mem_used, m.mem_total) : null} />
-        <MetricBar label="磁盘" value={m?.disk_total ? pct(m.disk_used, m.disk_total) : null} />
+        <MetricBar label="CPU" value={m ? m.cpu_pct : null} stale={offline} />
+        <MetricBar label="内存" value={m?.mem_total ? pct(m.mem_used, m.mem_total) : null} stale={offline} />
+        <MetricBar label="磁盘" value={m?.disk_total ? pct(m.disk_used, m.disk_total) : null} stale={offline} />
       </div>
 
-      <footer className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-fg-3">
-        <PathChip path={offline ? null : device.path} nameOf={nameOf} deskOnly={!offline && device.desk_only} />
-        {m && !offline ? (
-          <span className="tnum inline-flex items-center gap-2">
-            <span className="inline-flex items-center gap-0.5"><ArrowDown className="size-3" />{formatRate(m.net_rx_bps)}</span>
-            <span className="inline-flex items-center gap-0.5"><ArrowUp className="size-3" />{formatRate(m.net_tx_bps)}</span>
-          </span>
-        ) : null}
-        <span className="tnum ml-auto inline-flex items-center gap-1">
-          <Clock className="size-3" />
-          {offline ? timeAgo(device.last_seen) : formatUptime(m?.uptime_secs)}
-        </span>
+      {/* One line always: a long connection name shortens, and the rates keep their width as they tick. */}
+      <footer className="flex h-5 items-center gap-2.5 text-[11px] whitespace-nowrap text-fg-3">
+        {offline ? (
+          <span>{device.last_seen ? `最后在线 ${timeAgo(device.last_seen)}` : "从未在线"}</span>
+        ) : (
+          <>
+            <PathChip path={device.path} nameOf={nameOf} deskOnly={device.desk_only} />
+            {m ? (
+              <span className="tnum ml-auto inline-flex items-center gap-2">
+                <Rate icon={<ArrowDown />} label="下载" bps={m.net_rx_bps} />
+                <Rate icon={<ArrowUp />} label="上传" bps={m.net_tx_bps} />
+              </span>
+            ) : null}
+            <span className={cn("tnum inline-flex items-center gap-1", !m && "ml-auto")} title={`已运行 ${formatUptime(m?.uptime_secs)}`}>
+              <Clock className="size-3" aria-hidden />
+              {formatUptimeShort(m?.uptime_secs)}
+            </span>
+          </>
+        )}
       </footer>
 
-      {device.update_available ? <span className="absolute top-3 right-3 hidden" /> : null}
       {dragging ? (
-        <div className="pointer-events-none absolute inset-0 grid place-items-center rounded-[14px] bg-surface-1/70 backdrop-blur-[1px]">
+        <div className="pointer-events-none absolute inset-0 grid place-items-center rounded-card bg-surface-2/85">
           <span className="inline-flex items-center gap-2 text-[13px] font-medium text-accent-text"><Upload className="size-4" />松手放进公共文件夹</span>
         </div>
       ) : null}

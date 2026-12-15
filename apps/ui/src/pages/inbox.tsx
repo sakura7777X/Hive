@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { useAction, useBackend, useDevices, useHolds, useInbox, useViewer } from "../api/hooks";
 import type { Capability, HeldItem, InboxItem, RoadAdmission } from "../api/types";
 import { PageHeader } from "../components/shell";
-import { Badge, Button, Card, CardHeader, Dialog, DialogClose, DialogContent, Empty, Skeleton, Tabs, TabsContent, TabsList } from "../components/ui/primitives";
+import { Badge, Button, Card, CardHeader, Dialog, DialogClose, DialogContent, Empty, Segmented, Skeleton, Tabs, TabsContent, TabsList } from "../components/ui/primitives";
 import { humanDuration, timeAgo } from "../lib/utils";
 
 const SCOPE_LABEL: Record<string, string> = {
@@ -98,7 +98,7 @@ function HeldSection() {
   const confirmReason = confirming?.reason?.trim();
 
   return (
-    <Card className="mb-6">
+    <Card className="mb-7">
       <CardHeader
         title={
           <span className="inline-flex items-center gap-2">
@@ -107,7 +107,7 @@ function HeldSection() {
           </span>
         }
         hint="一小时内这类操作太多，先拦下来等你确认"
-        action={<ShieldAlert className="size-4 shrink-0 text-warn" />}
+        action={<ShieldAlert className="size-4 shrink-0 text-warn-ink" />}
       />
       <ul className="divide-y divide-line border-t border-line">
         {holds.map((item) => {
@@ -131,7 +131,7 @@ function HeldSection() {
                       <span className="text-fg-3"> {rekeyActionText(item.admission)}</span>
                     )}
                   </p>
-                  <p className="mt-1.5 text-[11px] text-fg-4 tnum">
+                  <p className="tnum mt-1.5 text-xs text-fg-3">
                     #{item.id}
                     {item.held_at ? ` · ${timeAgo(item.held_at)}` : ""}
                   </p>
@@ -185,11 +185,13 @@ function Request({ item }: { item: InboxItem }) {
     invalidate: [["inbox"], ["summary"]],
   });
   const pending = item.state === "pending";
+  // The time asked for, and the shorter ones: the owner can give less, never more.
+  const choices = req.kind.kind === "access" ? [...TTLS.filter((t) => t.secs < asked), { label: humanDuration(asked), secs: asked }].map((t) => ({ value: String(t.secs), label: t.label })) : [];
   return (
-    <li className="animate-fade-up px-5 py-4">
-      <div className="flex flex-wrap items-start gap-3">
+    <li className="px-5 py-4">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
         <div className="min-w-0 flex-1">
-          <p className="text-[13px] text-fg-1">
+          <p className="text-sm text-fg-1 wrap-anywhere">
             <span className="font-semibold">{item.from_name}</span>
             <span className="text-fg-3"> 想在 </span>
             <span className="font-semibold">{item.to_name}</span>
@@ -210,29 +212,21 @@ function Request({ item }: { item: InboxItem }) {
               <span className="text-[13px] text-fg-2">「{req.kind.text}」</span>
             )}
           </div>
-          {req.reason ? <p className="mt-2 text-[13px] leading-relaxed text-fg-2">理由：{req.reason}</p> : null}
-          <p className="mt-1.5 text-[11px] text-fg-4">
+          {req.reason ? <p className="mt-2.5 text-[13px] leading-relaxed text-fg-2 wrap-anywhere">理由：{req.reason}</p> : null}
+          <p className="tnum mt-2 text-xs text-fg-3">
             {timeAgo(item.received_at)}
             {item.cc_owner ? " · 抄送给你" : ""}
           </p>
         </div>
         {pending ? (
-          <div className="flex flex-col items-end gap-2">
-            {req.kind.kind === "access" ? (
-              <div className="flex items-center gap-1">
-                <span className="mr-1 text-[11px] text-fg-4">批准多久</span>
-                {[...TTLS.filter((t) => t.secs < asked), { label: humanDuration(asked), secs: asked }].map((t) => (
-                  <button
-                    key={t.secs}
-                    onClick={() => setTtl(t.secs)}
-                    className={`pressable rounded-[8px] px-2 py-1 text-[11px] ${ttl === t.secs ? "bg-accent-soft text-accent-text" : "text-fg-3 hover:bg-surface-3"}`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
+          <div className="flex shrink-0 flex-col gap-3 sm:items-end">
+            {choices.length > 1 ? (
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-fg-3">批准多久</span>
+                <Segmented label="批准多久" value={String(ttl)} onChange={(v) => setTtl(Number(v))} items={choices} />
               </div>
             ) : null}
-            <div className="flex gap-2">
+            <div className="flex justify-end gap-2">
               <Button size="sm" variant="ghost" onClick={() => decide.mutate(false)} disabled={decide.isPending}>
                 <X />拒绝
               </Button>
@@ -242,7 +236,7 @@ function Request({ item }: { item: InboxItem }) {
             </div>
           </div>
         ) : (
-          <Badge tone={item.state === "approved" ? "ok" : item.state === "denied" ? "bad" : "neutral"}>
+          <Badge className="self-start" tone={item.state === "approved" ? "ok" : item.state === "denied" ? "bad" : "neutral"}>
             {{ approved: "已同意", denied: "已拒绝", expired: "已过期", pending: "" }[item.state]}
           </Badge>
         )}
@@ -261,9 +255,9 @@ export function InboxPage() {
       <PageHeader title="待办" subtitle="别人发来的申请。目标 agent 或你，谁先点都算。" />
       <HeldSection />
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="mb-4" items={[{ value: "pending", label: `待处理${pending.length ? ` ${pending.length}` : ""}` }, { value: "done", label: "已处理" }]} />
+        <TabsList className="mb-4" items={[{ value: "pending", label: <>待处理{pending.length ? <span className="tnum ml-1.5 text-fg-3">{pending.length}</span> : null}</> }, { value: "done", label: "已处理" }]} />
         {isLoading ? (
-          <Skeleton className="h-40" />
+          <Skeleton className="h-40 rounded-card" />
         ) : (
           <>
             <TabsContent value="pending">

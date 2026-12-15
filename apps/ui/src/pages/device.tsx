@@ -1,14 +1,16 @@
-import { ArrowLeft, Check, Cpu, Pencil, ShieldCheck, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, Check, Cpu, Network, Pencil, ShieldCheck, X } from "lucide-react";
 import { useMemo, useState } from "react";
-import { Link } from "wouter";
-import { useAction, useBackend, useDevice, useDeviceName, useProcesses } from "../api/hooks";
+import { Link, useLocation } from "wouter";
+import { useAction, useBackend, useDevice, useDeviceName, useDevices, useNetwork, useProcesses } from "../api/hooks";
 import type { DeviceView, MetricsPoint } from "../api/types";
 import { ActivityList } from "../components/activity-list";
 import { AreaChart } from "../components/charts";
 import { FileBrowser } from "../components/file-browser";
 import { GrantSwitches } from "../components/grant-switches";
+import { PeerGrid } from "../components/network/peers";
 import { DeviceAvatar, MetricBar, PathChip, StatusLabel } from "../components/status";
 import { Button, Card, CardHeader, Empty, Input, Skeleton, Tabs, TabsContent, TabsList } from "../components/ui/primitives";
+import { linksByDevice, tally, tallyText } from "../lib/network";
 import { cn, formatBytes, formatRate, formatUptime, pct, portsText, timeAgo } from "../lib/utils";
 
 function NameEditor({ device }: { device: DeviceView }) {
@@ -25,14 +27,14 @@ function NameEditor({ device }: { device: DeviceView }) {
       <div className="min-w-0 flex-1">
         <div className="flex items-start gap-2">
           {/* The detail page is where the whole name is shown: wrap (two lines at most). */}
-          <h1 className="line-clamp-2 text-[22px] leading-tight font-semibold tracking-[-0.01em] wrap-anywhere" title={device.meta.name || device.device_id}>
+          <h1 className="line-clamp-2 text-[26px] leading-tight font-semibold tracking-[-0.02em] wrap-anywhere" title={device.meta.name || device.device_id}>
             {device.meta.name || device.device_id}
           </h1>
           <Button variant="ghost" size="icon-sm" className="shrink-0" aria-label="修改名称和备注" onClick={() => setEditing(true)}>
             <Pencil />
           </Button>
         </div>
-        <p className="mt-0.5 line-clamp-2 text-[13px] text-fg-3 wrap-anywhere" title={device.meta.note || undefined}>{device.meta.note || "没有备注"}</p>
+        <p className="mt-1 line-clamp-2 text-[13px] text-fg-2 wrap-anywhere" title={device.meta.note || undefined}>{device.meta.note || "没有备注"}</p>
       </div>
     );
   }
@@ -71,8 +73,8 @@ function joinText(d: DeviceView): string {
 function Fact({ label, value, wrap }: { label: string; value: React.ReactNode; wrap?: boolean }) {
   return (
     <div className="min-w-0">
-      <dt className="text-[11px] text-fg-4">{label}</dt>
-      <dd className={cn("tnum mt-0.5 text-[13px] text-fg-1", wrap ? "wrap-anywhere" : "truncate")} title={typeof value === "string" ? value : undefined}>
+      <dt className="text-xs text-fg-3">{label}</dt>
+      <dd className={cn("tnum mt-0.5 text-[13px] font-medium text-fg-1", wrap ? "wrap-anywhere" : "truncate")} title={typeof value === "string" ? value : undefined}>
         {value}
       </dd>
     </div>
@@ -90,10 +92,11 @@ function Overview({ device, history }: { device: DeviceView; history: MetricsPoi
           <AreaChart
             times={times}
             max={100}
+            height={168}
             format={(v) => `${v.toFixed(0)}%`}
             series={[
-              { label: "CPU", color: "var(--accent)", values: history.map((h) => h.cpu_pct) },
-              { label: "内存", color: "color-mix(in oklab, var(--accent) 45%, #a78bfa)", values: history.map((h) => h.mem_pct) },
+              { label: "CPU", color: "var(--series-1)", values: history.map((h) => h.cpu_pct) },
+              { label: "内存", color: "var(--series-2)", values: history.map((h) => h.mem_pct) },
             ]}
           />
         </div>
@@ -113,20 +116,32 @@ function Overview({ device, history }: { device: DeviceView; history: MetricsPoi
         </div>
       </Card>
       <Card className="lg:col-span-3">
-        <CardHeader title="网络" hint="最近 24 小时，所有网卡合计" />
+        <CardHeader title="流量" hint="最近 24 小时，所有网卡合计" />
         <div className="px-3 pb-4">
           <AreaChart
             times={times}
             format={(v) => formatRate(v)}
             height={110}
             series={[
-              { label: "下载", color: "var(--accent)", values: history.map((h) => h.rx_bps) },
-              { label: "上传", color: "#f59e0b", values: history.map((h) => h.tx_bps) },
+              { label: "下载", color: "var(--series-1)", values: history.map((h) => h.rx_bps) },
+              { label: "上传", color: "var(--series-2)", values: history.map((h) => h.tx_bps) },
             ]}
           />
         </div>
       </Card>
     </div>
+  );
+}
+
+/** A column that can be sorted; the arrow keeps its place so the numbers do not shift. */
+function SortHead({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
+  return (
+    <th className="px-3 py-1 text-right font-medium" aria-sort={active ? "descending" : "none"}>
+      <button type="button" onClick={onClick} className={cn("pressable inline-flex items-center gap-1 rounded-[6px] px-1.5 py-1 hover:text-fg-1", active && "text-fg-1")}>
+        {label}
+        <ArrowDown className={cn("size-3", !active && "opacity-0")} aria-hidden />
+      </button>
+    </th>
   );
 }
 
@@ -140,12 +155,12 @@ function TaskManager({ id }: { id: string }) {
       <CardHeader title="任务管理器" hint="只看，每 2 秒刷新" />
       <div className="max-h-[560px] overflow-auto">
         <table className="w-full text-[13px]">
-          <thead className="sticky top-0 bg-surface-2 text-left text-[11px] text-fg-4">
-            <tr className="border-y border-line">
+          <thead className="sticky top-0 z-10 bg-surface-2 text-left text-xs text-fg-3">
+            <tr className="shadow-[inset_0_1px_0_var(--line),inset_0_-1px_0_var(--line)]">
               <th className="px-5 py-2 font-medium">进程</th>
               <th className="px-3 py-2 font-medium">PID</th>
-              <th className="cursor-pointer px-3 py-2 text-right font-medium" onClick={() => setSort("cpu")}>CPU{sort === "cpu" ? " ↓" : ""}</th>
-              <th className="cursor-pointer px-3 py-2 text-right font-medium" onClick={() => setSort("mem")}>内存{sort === "mem" ? " ↓" : ""}</th>
+              <SortHead label="CPU" active={sort === "cpu"} onClick={() => setSort("cpu")} />
+              <SortHead label="内存" active={sort === "mem"} onClick={() => setSort("mem")} />
               <th className="hidden px-5 py-2 font-medium md:table-cell">用户</th>
             </tr>
           </thead>
@@ -162,7 +177,7 @@ function TaskManager({ id }: { id: string }) {
                   <tr key={p.pid} className="border-b border-line last:border-0 hover:bg-surface-3/50">
                     <td className="max-w-[320px] truncate px-5 py-2 text-fg-1" title={p.cmd ?? p.name}>{p.name}</td>
                     <td className="tnum px-3 py-2 text-fg-3">{p.pid}</td>
-                    <td className={cn("tnum px-3 py-2 text-right", p.cpu_pct >= 50 ? "text-warn" : "text-fg-2")}>{p.cpu_pct.toFixed(1)}%</td>
+                    <td className={cn("tnum px-3 py-2 text-right", p.cpu_pct >= 50 ? "font-medium text-warn-ink" : "text-fg-2")}>{p.cpu_pct.toFixed(1)}%</td>
                     <td className="tnum px-3 py-2 text-right text-fg-2">{formatBytes(p.mem_bytes)}</td>
                     <td className="hidden truncate px-5 py-2 text-fg-3 md:table-cell">{p.user ?? "—"}</td>
                   </tr>
@@ -178,11 +193,16 @@ export function DevicePage({ id }: { id: string }) {
   const { data, isLoading, error } = useDevice(id);
   const [tab, setTab] = useState("overview");
   const nameOf = useDeviceName();
+  const { data: devices } = useDevices();
+  const { data: network } = useNetwork();
+  const [, navigate] = useLocation();
+  const peers = useMemo(() => linksByDevice(network?.links ?? []).get(id) ?? [], [network, id]);
   if (isLoading) {
     return (
       <div className="space-y-4">
-        <Skeleton className="h-16" />
-        <Skeleton className="h-72" />
+        <Skeleton className="h-16 rounded-card" />
+        <Skeleton className="h-32 rounded-card" />
+        <Skeleton className="h-72 rounded-card" />
       </div>
     );
   }
@@ -194,6 +214,7 @@ export function DevicePage({ id }: { id: string }) {
   const canView = caps.has("view");
   const tabs = [
     { value: "overview", label: "概览" },
+    ...(network ? [{ value: "links", label: "连接" }] : []),
     ...(canView && d.status === "active" ? [{ value: "tasks", label: "任务管理器" }] : []),
     ...(caps.has("files.public") || caps.has("files.depot") ? [{ value: "files", label: "文件" }] : []),
     { value: "activity", label: "活动" },
@@ -201,7 +222,7 @@ export function DevicePage({ id }: { id: string }) {
   ];
   return (
     <div className="animate-fade-up">
-      <Link href="/" className="mb-4 inline-flex items-center gap-1 text-[13px] text-fg-3 transition-colors hover:text-fg-1">
+      <Link href="/" className="mb-4 inline-flex items-center gap-1 rounded-[6px] text-[13px] tinted text-fg-3 hover:text-fg-1">
         <ArrowLeft className="size-4" />看板
       </Link>
       <div className="mb-6 flex flex-wrap items-center gap-4">
@@ -210,11 +231,11 @@ export function DevicePage({ id }: { id: string }) {
           <NameEditor device={d} />
         </div>
         <div className="ml-auto flex items-center gap-3">
-          <PathChip path={d.light === "red" || d.light === "gray" ? null : d.path} deskOnly={d.desk_only && d.light !== "red" && d.light !== "gray"} />
+          {d.light === "red" || d.light === "gray" ? null : <PathChip path={d.path} nameOf={nameOf} deskOnly={d.desk_only} />}
           <StatusLabel light={d.light} reason={d.light_reason} />
         </div>
       </div>
-      <dl className="mb-6 grid grid-cols-2 gap-4 rounded-[14px] bg-surface-2 p-4 hairline sm:grid-cols-4">
+      <dl className="satin mb-6 grid grid-cols-2 gap-x-4 gap-y-4 rounded-card px-5 py-4 sm:grid-cols-4">
         <Fact label="主机名" value={d.hostname ?? "—"} />
         <Fact label="系统" value={{ linux: "Linux", windows: "Windows", macos: "macOS", ios: "iOS", web: "网页", other: "其他" }[d.platform]} />
         <Fact label="虚拟地址" value={d.ipv4 ?? "—"} />
@@ -229,9 +250,27 @@ export function DevicePage({ id }: { id: string }) {
         <TabsContent value="overview">
           <Overview device={d} history={data.history} />
         </TabsContent>
+        <TabsContent value="links">
+          <Card>
+            <CardHeader
+              title="和别的设备怎么连"
+              hint={peers.length ? `${tallyText(tally(peers))}。没打通的会一直在后台再试，成功了自动换成直连。` : undefined}
+              action={
+                <Button asChild size="sm">
+                  <Link href="/network">看全部设备</Link>
+                </Button>
+              }
+            />
+            {peers.length ? (
+              <PeerGrid links={peers} devices={devices ?? []} nameOf={nameOf} onOpen={(peer) => navigate(`/devices/${encodeURIComponent(peer)}`)} className="px-5 pb-5" />
+            ) : (
+              <Empty icon={<Network />} title="现在没有连接" hint={d.light === "red" || d.light === "gray" ? "这台设备不在线。它回来以后，这里会显示它怎么连到别的设备。" : "还没有别的在线设备可以连。"} />
+            )}
+          </Card>
+        </TabsContent>
         <TabsContent value="tasks">{tab === "tasks" ? <TaskManager id={d.device_id} /> : null}</TabsContent>
         <TabsContent value="files">
-          <FileBrowser device={d} folder={caps.has("files.depot") ? { kind: "depot" } : { kind: "public" }} />
+          <FileBrowser device={d} folder={caps.has("files.depot") ? { kind: "depot" } : { kind: "public" }} nameOf={nameOf} />
         </TabsContent>
         <TabsContent value="activity">
           <Card>

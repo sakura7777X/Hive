@@ -66,7 +66,7 @@ export function FileBrowser({ device, folder, nameOf, title }: { device: Pick<De
 
   return (
     <Card
-      className={cn("overflow-hidden transition-colors duration-150", drag && "border-accent bg-accent-soft")}
+      className={cn("tinted overflow-hidden", drag && "border-accent shadow-[0_0_0_3px_var(--accent-soft)]")}
       onDragOver={(e) => {
         e.preventDefault();
         setDrag(true);
@@ -78,9 +78,9 @@ export function FileBrowser({ device, folder, nameOf, title }: { device: Pick<De
         void upload(Array.from(e.dataTransfer.files));
       }}
     >
-      <div className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-5 py-3">
         <nav className="flex min-w-0 flex-1 items-center gap-1 text-[13px]">
-          <button className="truncate font-semibold text-fg-1 hover:text-accent-text" onClick={() => setDir("")}>
+          <button type="button" className="truncate rounded-[6px] text-sm font-semibold text-fg-1 hover:text-accent-text" onClick={() => setDir("")}>
             {title ?? `${device.meta.name || device.device_id} · ${FOLDER_NAME[folder.kind]}`}
           </button>
           {crumbs.map((c, i) => (
@@ -91,7 +91,7 @@ export function FileBrowser({ device, folder, nameOf, title }: { device: Pick<De
           ))}
         </nav>
         {data?.quota ? (
-          <span className="tnum text-[11px] text-fg-4">已用 {formatBytes(data.quota.used)} / {formatBytes(data.quota.limit)}</span>
+          <span className="tnum text-xs text-fg-3">已用 {formatBytes(data.quota.used)} / {formatBytes(data.quota.limit)}</span>
         ) : null}
         <input ref={input} type="file" multiple hidden onChange={(e) => e.target.files && void upload(Array.from(e.target.files))} />
         <Button size="sm" variant="primary" onClick={() => input.current?.click()}>
@@ -100,8 +100,8 @@ export function FileBrowser({ device, folder, nameOf, title }: { device: Pick<De
       </div>
       {isLoading ? (
         <div className="space-y-2 p-5">
-          {Array.from({ length: 4 }, (_, i) => (
-            <Skeleton key={i} className="h-8" />
+          {Array.from({ length: 5 }, (_, i) => (
+            <Skeleton key={i} className="h-10" />
           ))}
         </div>
       ) : error ? (
@@ -113,8 +113,8 @@ export function FileBrowser({ device, folder, nameOf, title }: { device: Pick<De
           {data!.entries.map((e) => {
             const name = e.path.split("/").pop() ?? e.path;
             return (
-              <li key={e.path} className="group flex items-center gap-3 px-5 py-2.5 hover:bg-surface-3/40">
-                {e.is_dir ? <Folder className="size-4 shrink-0 text-accent-text" /> : <File className="size-4 shrink-0 text-fg-4" />}
+              <li key={e.path} className="group flex h-12 items-center gap-3 px-5 tinted hover:bg-surface-3/50">
+                {e.is_dir ? <Folder className="size-4 shrink-0 fill-accent-soft text-accent" /> : <File className="size-4 shrink-0 text-fg-4" />}
                 {e.is_dir ? (
                   <button className="flex min-w-0 flex-1 text-left text-[13px] text-fg-1 hover:text-accent-text" onClick={() => setDir(e.path)} title={e.path}>
                     <MiddleTruncate text={name} />
@@ -124,12 +124,13 @@ export function FileBrowser({ device, folder, nameOf, title }: { device: Pick<De
                     <MiddleTruncate text={name} />
                   </span>
                 )}
-                <span className="hidden w-20 shrink-0 truncate text-[11px] text-fg-3 @lg:block">{owner(e)}</span>
-                <span className="tnum hidden w-20 shrink-0 text-right text-[11px] text-fg-3 @sm:block">{e.is_dir ? "" : formatBytes(e.size)}</span>
-                <span className="tnum hidden w-24 shrink-0 text-right text-[11px] text-fg-4 @xl:block">
+                <span className="hidden w-20 shrink-0 truncate text-xs text-fg-3 @lg:block">{owner(e)}</span>
+                <span className="tnum hidden w-20 shrink-0 text-right text-xs text-fg-2 @sm:block">{e.is_dir ? "" : formatBytes(e.size)}</span>
+                <span className="tnum hidden w-24 shrink-0 text-right text-xs text-fg-3 @xl:block">
                   {e.expires_at ? `${Math.max(0, Math.ceil((e.expires_at - Date.now() / 1000) / 86400))} 天后清理` : timeAgo(e.modified)}
                 </span>
-                <div className="flex shrink-0 gap-0.5 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:group-hover:opacity-100">
+                {/* Two buttons wide on every row, so that the columns line up. */}
+                <div className="flex w-[58px] shrink-0 justify-end gap-0.5 transition-opacity duration-150 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:group-hover:opacity-100">
                   {!e.is_dir ? (
                     <Tip content="下载">
                       <Button variant="ghost" size="icon-sm" aria-label="下载" onClick={() => void download(e)}>

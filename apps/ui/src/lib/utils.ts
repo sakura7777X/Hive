@@ -41,6 +41,14 @@ export function formatUptime(secs: number | null | undefined): string {
   return `${m} 分钟`;
 }
 
+/** The same for narrow places, largest unit only: "1 天", "5 小时" */
+export function formatUptimeShort(secs: number | null | undefined): string {
+  if (secs == null) return "—";
+  if (secs >= 86400) return `${Math.floor(secs / 86400).toLocaleString("zh-CN")} 天`;
+  if (secs >= 3600) return `${Math.floor(secs / 3600)} 小时`;
+  return `${Math.floor(secs / 60)} 分钟`;
+}
+
 /** unix seconds → "3 分钟前" */
 export function timeAgo(at: number | null | undefined, now = Date.now() / 1000): string {
   if (!at) return "从未";
