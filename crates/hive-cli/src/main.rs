@@ -519,7 +519,20 @@ mod tests {
         assert!(Cli::try_parse_from(["hive", "held", "release", "1"]).is_ok());
         assert!(Cli::try_parse_from(["hive", "held", "drop", "2"]).is_ok());
         assert!(Cli::try_parse_from(["hive", "held", "release", "abc"]).is_err());
-        assert!(Cli::try_parse_from(["hive", "update", "push", "manifest.json"]).is_ok());
+        // A rollout always starts with a canary.
+        assert!(Cli::try_parse_from(["hive", "update", "push", "manifest.json"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "hive",
+                "update",
+                "push",
+                "manifest.json",
+                "--canary",
+                "b02",
+                "--replace"
+            ])
+            .is_ok()
+        );
         assert!(
             Cli::try_parse_from([
                 "hive",
@@ -536,8 +549,17 @@ mod tests {
             .is_ok()
         );
         assert!(
-            Cli::try_parse_from(["hive", "update", "push", "manifest.json", "--wait", "0m"])
-                .is_err()
+            Cli::try_parse_from([
+                "hive",
+                "update",
+                "push",
+                "manifest.json",
+                "--canary",
+                "b02",
+                "--wait",
+                "0m"
+            ])
+            .is_err()
         );
         assert_eq!(invite_hours("2d").unwrap(), 48);
         assert!(invite_hours("90m").is_err());

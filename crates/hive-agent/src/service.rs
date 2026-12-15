@@ -304,7 +304,6 @@ fn map_win_state(state: windows_service::service::ServiceState) -> WinServiceSta
 #[cfg(windows)]
 pub fn install(exe: &Path, config: &Path) -> anyhow::Result<()> {
     use std::ffi::OsString;
-    use windows_service::service::ServiceState;
     use windows_service::service::{
         ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceType,
     };
