@@ -8,7 +8,7 @@ import { squareAvatar } from "../lib/picture";
 import { findPlaces, placeName, toHint } from "../lib/places";
 import { cn } from "../lib/utils";
 import { DeviceAvatar } from "./status";
-import { Button, Dialog, DialogClose, DialogContent, Input, Label, Segmented } from "./ui/primitives";
+import { Button, Dialog, DialogClose, DialogContent, Input, Segmented } from "./ui/primitives";
 
 export function EditDevice({ device, open, onOpenChange }: { device: DeviceView; open: boolean; onOpenChange: (open: boolean) => void }) {
   return (
@@ -138,10 +138,10 @@ function Form({ device, onDone }: { device: DeviceView; onDone: () => void }) {
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <Label className="block">
+    <label className="block">
       <span className="mb-2 block text-[13px] font-medium text-fg-1">{label}</span>
       {children}
-    </Label>
+    </label>
   );
 }
 

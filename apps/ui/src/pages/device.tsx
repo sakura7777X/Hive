@@ -17,7 +17,7 @@ import { cn, formatBytes, formatRate, formatUptime, pct, portsText, timeAgo } fr
 
 function Title({ device, canEdit }: { device: DeviceView; canEdit: boolean }) {
   const [editing, setEditing] = useState(false);
-  const { name, note, location } = device.meta;
+  const { name, note } = device.meta;
   const avatar = <DeviceAvatar device={device} size={52} className="rounded-[14px] text-base" />;
   return (
     <div className="flex min-w-[min(100%,16rem)] flex-1 items-center gap-4">
@@ -44,7 +44,7 @@ function Title({ device, canEdit }: { device: DeviceView; canEdit: boolean }) {
           ) : null}
         </div>
         <p className="mt-1 line-clamp-2 text-[13px] text-fg-2 wrap-anywhere" title={note || undefined}>
-          {[note || "没有备注", location ? placeName(location) : ""].filter(Boolean).join(" · ")}
+          {note || "没有备注"}
         </p>
       </div>
       <EditDevice device={device} open={editing} onOpenChange={setEditing} />
@@ -255,11 +255,12 @@ export function DevicePage({ id }: { id: string }) {
           <StatusLabel light={d.light} reason={d.light_reason} />
         </div>
       </div>
-      <dl className="satin mb-6 grid grid-cols-2 gap-x-4 gap-y-4 rounded-card px-5 py-4 sm:grid-cols-4">
+      <dl className="satin mb-6 grid grid-cols-2 gap-x-4 gap-y-4 rounded-card px-5 py-4 sm:grid-cols-3 lg:grid-cols-5">
         <Fact label="主机名" value={d.hostname ?? "—"} />
         <Fact label="系统" value={{ linux: "Linux", windows: "Windows", macos: "macOS", ios: "iOS", web: "网页", other: "其他" }[d.platform]} />
         <Fact label="虚拟地址" value={d.ipv4 ?? "—"} />
         <Fact label="版本" value={d.agent_version ? `${d.agent_version}${d.update_available ? ` → ${d.update_available}` : ""}` : "—"} />
+        <Fact label="位置" value={d.meta.location ? `${placeName(d.meta.location)}${d.meta.location.auto ? "（按 IP）" : ""}` : "不知道"} />
         <Fact label="最后心跳" value={timeAgo(d.last_seen)} />
         <Fact label="工牌有效期" value={d.badge_valid_until ? new Date(d.badge_valid_until * 1000).toLocaleDateString("zh-CN") : "—"} />
         {owner ? <Fact label="权限" value={`${d.role} · ${ROLE_TEXT[d.role]}`} wrap /> : null}
