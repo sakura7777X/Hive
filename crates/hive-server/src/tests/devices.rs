@@ -807,6 +807,7 @@ async fn devices_seeing_each_other_only_through_the_vps_main_node_are_cut_off() 
                 generation: None,
             }],
             open_ports: Default::default(),
+            desk_only: false,
         },
         busy: Default::default(),
         clock_skew_secs: None,

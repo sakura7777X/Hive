@@ -1166,6 +1166,7 @@ fn rollout_targets_name_live_lines_and_check_canary_packages() {
         viewer_capabilities: vec![],
         road_join: None,
         open_ports: Default::default(),
+        desk_only: false,
         pubkey: None,
     };
     // `release()` carries full and compact packages for the platform running the tests.

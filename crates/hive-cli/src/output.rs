@@ -13,6 +13,15 @@ fn text(v: &Value) -> String {
     }
 }
 
+/// How a device runs the road; one that never does says so instead of "stopped".
+fn road(v: &Value) -> String {
+    if v["road"]["desk_only"] == true {
+        "不组网，只走前台".into()
+    } else {
+        text(&v["road"]["mode"])
+    }
+}
+
 const DEVICE_STATUS: &[(&str, &str)] = &[
     ("pending", "待批准"),
     ("active", "在用"),
@@ -103,7 +112,7 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
                 text(&v["device_id"]),
                 text(&v["enrolled"]),
                 text(&v["desk_connected"]),
-                text(&v["road"]["mode"]),
+                road(v),
                 text(&v["agent_version"])
             );
             match enroll_failed(v) {
@@ -116,7 +125,7 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
             "设备 {}  主机：{}  道路：{}  版本：{}",
             text(&v["device_id"]),
             text(&v["hostname"]),
-            text(&v["road"]["mode"]),
+            road(v),
             text(&v["agent_version"])
         ),
         Devices => {

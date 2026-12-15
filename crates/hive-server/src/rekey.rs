@@ -157,7 +157,8 @@ pub fn prepare(
 impl Rekey {
     fn progress(&self, devices: &[Device]) -> RekeyProgress {
         let (mut moved, mut total) = (0, 0);
-        for d in devices.iter().filter(|d| d.valid_main()) {
+        // A desk-only device has no road to move: waiting for it would never end.
+        for d in devices.iter().filter(|d| d.valid_main() && !d.desk_only()) {
             total += 1;
             moved += u32::from(d.reported_generation() == Some(self.generation));
         }

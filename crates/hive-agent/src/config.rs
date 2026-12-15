@@ -29,6 +29,10 @@ pub struct AgentConfig {
     pub local_port: u16,
     pub rpc_port: u16,
     pub no_tun: NoTun,
+    /// Never run the road: commands, files and requests go through the front desk (HTTPS
+    /// 443) only. For machines that cannot join a network of their own, such as agent
+    /// sandboxes. Such a device cannot have clients (C) or be one.
+    pub desk_only: bool,
     /// Linux: run remote commands as this user instead of root (unless full access asks otherwise).
     pub exec_user: Option<String>,
     /// Optional local command run when a new request lands in this device's inbox (D-05).
@@ -49,6 +53,7 @@ impl Default for AgentConfig {
             local_port: hive_proto::limits::LOCAL_API_PORT,
             rpc_port: 15888,
             no_tun: NoTun::Auto,
+            desk_only: false,
             exec_user: None,
             wake_hook: None,
             log_level: "info".into(),

@@ -468,6 +468,10 @@ async fn install_badge_code(agent: &Arc<Agent>, code: BadgeCode) -> anyhow::Resu
 /// A C joins its B's private line and asks the B directly (D-12: never the desk).
 async fn line_invite(agent: &Arc<Agent>, code: CInviteCode) -> anyhow::Result<EnrollOutcome> {
     refuse_if_set_up(agent)?;
+    anyhow::ensure!(
+        !agent.cfg.desk_only,
+        "this device only uses the front desk; a private line needs the road"
+    );
     let now = crate::now();
     anyhow::ensure!(code.expires_at >= now, "this code has expired");
     let b = verify_chain(&code.b_chain, &code.root, now, &RevocationSet::new())?;

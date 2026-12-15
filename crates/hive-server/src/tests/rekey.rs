@@ -1,7 +1,9 @@
 use super::*;
 use crate::{db, fallback, heartbeat, lights, rekey, revocation, road, ui_api};
 use hive_proto::{
+    device::{DeviceStatus, Light},
     envelope::{ErrorCode, FallbackMode},
+    heartbeat::RoadMode,
     limits::{REKEY_DONE_AFTER_SECS, REKEY_SETTLE_SECS, SHARED_REKEY_EVERY_SECS},
     net::{RekeyReason, RekeyState, RelayData, RoadAdmission, RoadAuth, RoadOverview},
     revocation::{Revocation, RevocationNotice},
@@ -27,6 +29,59 @@ async fn beat(app: &App, agent: &Agent, generation: Option<u64>) {
     app.tx(move |ctx| heartbeat::store(ctx, Device::load(ctx.db, &hb.device_id)?, hb))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_device_without_a_road_has_no_address_and_holds_up_no_rekey() {
+    let l = Lab::new().await;
+    let b = l.a.child("worker", Role::B);
+    let sandbox = l.a.child("sandbox", Role::B);
+    let mut admin = l.connect(&l.a).await;
+    let _b = l.connect(&b).await;
+    let _s = l.connect(&sandbox).await;
+    let listed = |f: &S, id: &DeviceId| match f {
+        S::Directory { peers } => peers
+            .iter()
+            .find(|p| &p.device_id == id)
+            .map(|p| p.ipv4.is_some()),
+        _ => None,
+    };
+    let road = async |mode: RoadMode, desk_only: bool| {
+        let mut hb = operations::hb(&sandbox);
+        hb.road.mode = mode;
+        hb.road.desk_only = desk_only;
+        if mode == RoadMode::Stopped {
+            hb.road.networks.clear();
+        }
+        l.app
+            .tx(move |ctx| heartbeat::store(ctx, Device::load(ctx.db, &hb.device_id)?, hb))
+            .await
+            .unwrap();
+        let d = l.device(sandbox.id()).await;
+        lights::view(&d, 0)
+    };
+    let id = sandbox.id();
+    until(&mut admin, |f| listed(f, id) == Some(true)).await;
+
+    // Stopped by the user: gray, and the others stop trying its address at once.
+    let v = road(RoadMode::Stopped, false).await;
+    assert_eq!(
+        (v.status, v.light),
+        (DeviceStatus::Disconnected, Light::Gray)
+    );
+    until(&mut admin, |f| listed(f, id) == Some(false)).await;
+    road(RoadMode::Tun, false).await;
+    until(&mut admin, |f| listed(f, id) == Some(true)).await;
+
+    // Never uses the road: a healthy device that goes through the desk.
+    let v = road(RoadMode::Stopped, true).await;
+    assert_eq!((v.status, v.light), (DeviceStatus::Active, Light::Green));
+    assert!(v.desk_only && v.ipv4.is_none() && v.road_join.is_none());
+    until(&mut admin, |f| listed(f, id) == Some(false)).await;
+
+    // A rekey waits for the other two devices only.
+    prepare(&l.app, RoadAdmission::Credential).await;
+    assert_eq!(overview(&l.app).await.rekey.unwrap().total, 2);
 }
 
 async fn age(app: &App, seconds: i64) {

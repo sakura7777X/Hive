@@ -76,7 +76,7 @@ export function DeviceCard({ device, onOpen, nameOf, index = 0 }: { device: Devi
       </div>
 
       <footer className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-fg-3">
-        <PathChip path={offline ? null : device.path} nameOf={nameOf} />
+        <PathChip path={offline ? null : device.path} nameOf={nameOf} deskOnly={!offline && device.desk_only} />
         {m && !offline ? (
           <span className="tnum inline-flex items-center gap-2">
             <span className="inline-flex items-center gap-0.5"><ArrowDown className="size-3" />{formatRate(m.net_rx_bps)}</span>

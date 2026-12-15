@@ -1007,6 +1007,7 @@ mod tests {
                 generation: None,
             }],
             open_ports: Default::default(),
+            desk_only: false,
         };
         let a = reach_signature(&road(link(10, PathKind::Direct), vec![]));
         let b = reach_signature(&road(link(80, PathKind::Fallback), vec![]));
