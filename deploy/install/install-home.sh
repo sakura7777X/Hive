@@ -45,7 +45,6 @@ for f in "hive-agent-$T" "hive-$T"; do
 done
 
 echo "Installing into $DIR …"
-if [ -x "$DIR/start.sh" ]; then "$DIR/start.sh" stop; fi
 chmod 0755 "$tmp/hive-agent-$T" "$tmp/hive-$T"
 rm -f "$DIR/bin/hive-agent.pending" # an unfinished automatic update would undo this one
 mv -f "$tmp/hive-agent-$T" "$DIR/bin/hive-agent"
@@ -71,10 +70,15 @@ fi
 set -u
 exec 9>"$D/state/keeper.lock" # held by the keeper below for as long as it lives
 if [ "${1:-}" = stop ]; then
-  flock -n 9 && exit 0
-  kill -- "-$(cat "$D/state/keeper.pid")" 2>/dev/null # the keeper's whole process group
-  flock -w 10 9 || { echo "The Hive agent did not stop." >&2; exit 1; }
-  exit 0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    flock -n 9 && exit 0
+    p="$(cat "$D/state/keeper.pid" 2>/dev/null)"
+    # Its whole process group, and only if that number really is the keeper.
+    grep -qs hive-keeper "/proc/${p:-x}/cmdline" && kill -- "-$p" 2>/dev/null
+    sleep 1
+  done
+  echo "The Hive agent did not stop." >&2
+  exit 1
 fi
 flock -n 9 || exit 0
 
@@ -106,6 +110,8 @@ chmod 0700 "$tmp/start.sh" "$tmp/hive"
 mv -f "$tmp/start.sh" "$DIR/start.sh"
 mv -f "$tmp/hive" "$DIR/hive"
 
+# Only now stop the old one: whoever starts it next (a hook may be faster) gets the new files.
+"$DIR/start.sh" stop
 "$DIR/start.sh"
 status=""
 for _ in $(seq 1 30); do
