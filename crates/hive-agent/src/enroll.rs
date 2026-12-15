@@ -399,7 +399,8 @@ async fn install_badge_code(agent: &Arc<Agent>, code: BadgeCode) -> anyhow::Resu
         .map(|s| s.clone())
         .unwrap_or_default();
     id.install_chain(code.chain, &set, crate::now())?;
-    agent.set_identity(id);
+    // Saved before it counts: "joined" is never reported for a badge the disk lacks.
+    agent.update_identity(|_| Some(id))?;
     Ok(EnrollOutcome::Done)
 }
 
