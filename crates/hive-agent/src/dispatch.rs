@@ -384,6 +384,7 @@ async fn handle_inner(
         Action::ExecRun => {
             let p: ExecParams = params(&env.params)?;
             let c = check(agent, opened, id, me, Capability::Exec)?;
+            never_twice(agent, &c)?;
             let result = run_exec(agent, &c, &p, None).await;
             Ok((serde_json::to_value(result).unwrap_or_default(), None))
         }
@@ -512,6 +513,20 @@ pub fn after_put(agent: &Agent, c: &Checked, r: &hive_proto::files::PutResult, f
             format!("{} 放了 {}", agent.directory.name_of(caller), r.path),
         );
     }
+}
+
+/// A command that may have started before this agent restarted is not run again: the caller
+/// decides, knowing it may be half done. (When the note cannot be written the command still
+/// runs; freeing a full disk must stay possible.)
+pub fn never_twice(agent: &Agent, c: &Checked) -> Result<(), ErrorBody> {
+    let id = c.opened.envelope.id.as_str();
+    if agent.store.command_starts(id, crate::now()).unwrap_or(true) {
+        return Ok(());
+    }
+    Err(err(
+        ErrorCode::Replay,
+        "the device restarted while this command ran; it was not run again",
+    ))
 }
 
 /// Run a command for a checked letter (streams to `events` when given).

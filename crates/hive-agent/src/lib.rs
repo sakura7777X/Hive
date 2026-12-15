@@ -8,7 +8,7 @@
 //! - state: [`agent`], [`config`], [`paths`], [`identity`], [`store`], [`audit`], [`directory`]
 //! - road & desk: [`road`], [`desk`] (connects through [`dial`]), [`heartbeat`]
 //! - incoming: [`peer_api`] (road, mutual TLS), [`dispatch`] (every letter), [`files`],
-//!   [`exec`], [`grants`], [`requests`]
+//!   [`exec`], [`relayed`] (commands via the desk run once), [`grants`], [`requests`]
 //! - outgoing: [`outgoing`], [`peer_client`], [`ops`]
 //! - local: [`local_api`] (desktop app + CLI), [`enroll`], [`update`], [`service`]
 //! - roles: [`issuer`] (A), [`lines`] (B), [`cside`] (C)
@@ -41,6 +41,7 @@ pub mod outgoing;
 pub mod paths;
 pub mod peer_api;
 pub mod peer_client;
+mod relayed;
 pub mod requests;
 pub mod road;
 pub mod service;

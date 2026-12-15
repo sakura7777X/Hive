@@ -10,7 +10,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures::{SinkExt, StreamExt};
-use hive_proto::envelope::{DeskReply, Letter, Reply};
+use hive_proto::envelope::{Action, DeskReply, Letter, Reply};
 use hive_proto::ids::Platform;
 use hive_proto::limits::DESK_FRAME_MAX;
 use hive_proto::signed::Signed;
@@ -19,6 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::agent::{AGENT_VERSION, Agent};
+use crate::relayed::Seen;
 
 /// What came back for a letter sent through the desk.
 #[derive(Debug)]
@@ -494,17 +495,37 @@ async fn handle_frame(agent: Arc<Agent>, tx: mpsc::Sender<DeviceFrame>, frame: S
             letter,
             body_b64,
         } => {
+            let answer = |reply, body_b64| DeviceFrame::Reply {
+                relay_id,
+                reply,
+                body_b64,
+            };
+            let command = letter
+                .envelope
+                .decode_unverified()
+                .ok()
+                .filter(|e| e.action == Action::ExecRun)
+                .map(|e| e.id);
+            match command.as_ref().map(|id| agent.relayed.delivered(id)) {
+                None | Some(Seen::New) => {}
+                Some(Seen::Running) => return, // it answers when it is done
+                Some(Seen::Done(reply)) => {
+                    let _ = tx.send(answer(*reply, None)).await;
+                    return;
+                }
+            }
             let body = body_b64.and_then(|b| STANDARD.decode(b).ok());
             let out =
                 crate::dispatch::handle(&agent, letter, crate::dispatch::Via::Desk, body).await;
+            if let Some(id) = &command {
+                agent.relayed.answered(id, &out.reply);
+            }
             let body_b64 = out.body.map(|b| STANDARD.encode(b));
-            let _ = tx
-                .send(DeviceFrame::Reply {
-                    relay_id,
-                    reply: out.reply,
-                    body_b64,
-                })
-                .await;
+            if let Err(unsent) = tx.send(answer(out.reply, body_b64)).await {
+                // The line was replaced while we worked: use the one there is now. (If there
+                // is none, the desk delivers the letter again when we are back.)
+                agent.desk.send(unsent.0);
+            }
         }
         ServerFrame::DeliverReply {
             client_ref,
@@ -861,6 +882,70 @@ mod tests {
             assert_eq!(result.duration_ms, seconds * 1000);
             assert_eq!(exits, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn a_relayed_command_runs_once_and_its_answer_gets_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, b] = crate::agent::test_pair(dir.path());
+        let target = b.identity().unwrap();
+        let file = dir.path().join("runs.txt");
+        let runs = || std::fs::read(&file).map_or(0, |t| t.iter().filter(|c| **c == b'x').count());
+        // The same words to sh and to PowerShell.
+        let params =
+            serde_json::json!({"script": format!("echo x >> '{}'; sleep 1", file.display())});
+        let letter = a.identity().unwrap().letters().unwrap().letter(
+            hive_proto::Recipient::Device(target.device_id.clone()),
+            Action::ExecRun,
+            &params,
+            crate::now(),
+            120,
+            None,
+            None,
+        );
+        let id = letter.envelope.decode_unverified().unwrap().id;
+        let deliver = |tx: &mpsc::Sender<DeviceFrame>| {
+            let frame = ServerFrame::Deliver {
+                relay_id: 7,
+                letter: letter.clone(),
+                body_b64: None,
+            };
+            handle_frame(b.clone(), tx.clone(), frame)
+        };
+        let answer = |f: Option<DeviceFrame>| match f {
+            Some(DeviceFrame::Reply { reply, .. }) => {
+                hive_crypto::verify_reply(&reply, &target.key.public(), &id).unwrap()
+            }
+            other => panic!("{other:?}"),
+        };
+
+        // The line drops while the command runs, and the desk delivers the letter again.
+        let (old, gone) = mpsc::channel(4);
+        let running = tokio::spawn(deliver(&old));
+        while runs() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(gone);
+        let (tx, mut rx) = mpsc::channel(4);
+        b.desk.set_tx(Some(tx.clone()));
+        deliver(&tx).await;
+        assert!(rx.try_recv().is_err(), "it is still running");
+        running.await.unwrap();
+        assert!(answer(rx.recv().await).ok);
+        // That answer got lost too: the next delivery gets it again.
+        deliver(&tx).await;
+        assert!(answer(rx.recv().await).ok);
+
+        // After a restart nothing in memory remembers the letter.
+        b.relayed.forget();
+        *b.replay.lock().unwrap() = hive_crypto::ReplayCache::new(10);
+        deliver(&tx).await;
+        let refused = answer(rx.recv().await);
+        assert_eq!(
+            refused.error.unwrap().code,
+            hive_proto::envelope::ErrorCode::Replay
+        );
+        assert_eq!(runs(), 1);
     }
 
     #[tokio::test]
