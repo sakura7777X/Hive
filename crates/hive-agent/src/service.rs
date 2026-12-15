@@ -490,21 +490,24 @@ pub mod win {
             .build();
         if let Ok(rt) = rt {
             rt.block_on(async move {
-                let agent = match crate::config::AgentConfig::load(&config) {
-                    Ok(cfg) => crate::agent::Agent::open_service(cfg).await,
-                    Err(e) => Err(e),
-                };
-                match agent {
-                    Ok(agent) => {
-                        tokio::select! {
-                            _ = crate::run_service(agent, trial) => {}
-                            _ = stop_rx => {}
+                // A stop is honoured also while the service still waits for the state to
+                // be released (review S-02).
+                let serve = async {
+                    let agent = match crate::config::AgentConfig::load(&config) {
+                        Ok(cfg) => crate::agent::Agent::open_service(cfg).await,
+                        Err(e) => Err(e),
+                    };
+                    match agent {
+                        Ok(agent) => crate::run_service(agent, trial).await,
+                        Err(_) => {
+                            tracing::error!("agent failed to start");
+                            std::process::exit(1);
                         }
                     }
-                    Err(_) => {
-                        tracing::error!("agent failed to start");
-                        std::process::exit(1);
-                    }
+                };
+                tokio::select! {
+                    _ = serve => {}
+                    _ = stop_rx => {}
                 }
             });
         } else {
