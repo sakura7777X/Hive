@@ -1229,3 +1229,54 @@ fn rollout_targets_name_live_lines_and_check_canary_packages() {
     assert!(t.lines.is_empty());
     assert_eq!(t.lines_without_package, vec![id("c01"), id("c02")]);
 }
+
+#[tokio::test]
+async fn an_interrupted_badge_install_is_settled_after_a_restart() {
+    // Either file of the install fails to be written (its temporary name is taken), and the
+    // power goes out before the retry. Neither may leave "no badge and no wait" behind
+    // (review N-03): the old order wrote the identity first and lost the wait.
+    for blocked in ["identity", "chain"] {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+        let b = manager_with_root(&empty(&dir.path().join("manager")), &root);
+        waiting_c(&dir.path().join("client"), &root, &b);
+        let c = empty(&dir.path().join("client"));
+        let badge = c_badge(&c, &b, 0);
+        let ask = {
+            let badge = badge.clone();
+            move |_ip, _port, _req: hive_proto::invite::EnrollRequest| {
+                let badge = badge.clone();
+                async move { anyhow::Ok(badge) }
+            }
+        };
+        let file = if blocked == "identity" {
+            c.paths.identity()
+        } else {
+            c.paths.chain()
+        };
+        let blocker = file.with_extension("tmp-write");
+        std::fs::create_dir(&blocker).unwrap();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(300),
+            enroll::serve_pending(&c, quick(), ask.clone()),
+        )
+        .await;
+        drop(c);
+        std::fs::remove_dir(&blocker).unwrap();
+
+        let c = empty(&dir.path().join("client"));
+        assert!(
+            matches!(c.identity().unwrap().pending, Some(Pending::Line { .. })),
+            "{blocked}: the wait must survive"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            enroll::serve_pending(&c, quick(), ask),
+        )
+        .await
+        .unwrap();
+        let id = c.identity().unwrap();
+        assert!(id.is_ready() && id.pending.is_none(), "{blocked}");
+        assert_eq!(id.chain, Some(badge), "{blocked}");
+    }
+}

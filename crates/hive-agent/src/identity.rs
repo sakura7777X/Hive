@@ -146,13 +146,17 @@ impl Identity {
             pending: self.pending.clone(),
             enroll_failed: self.enroll_failed.clone(),
         };
+        // The badge first, then the identity that stops waiting for it: a crash or a failed
+        // write in between leaves "badge saved, still waiting", which the background task
+        // settles by asking again (the issuer hands the same badge to the same key). The
+        // other order could leave neither a badge nor a wait (review N-03).
+        if let Some(c) = &self.chain {
+            write_private(&paths.chain(), serde_json::to_string_pretty(c)?.as_bytes())?;
+        }
         write_private(
             &paths.identity(),
             serde_json::to_string_pretty(&file)?.as_bytes(),
         )?;
-        if let Some(c) = &self.chain {
-            write_private(&paths.chain(), serde_json::to_string_pretty(c)?.as_bytes())?;
-        }
         Ok(())
     }
 
