@@ -13,6 +13,7 @@ use axum::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
+    http::HeaderMap,
     response::Response,
 };
 use futures::{StreamExt, stream};
@@ -25,17 +26,18 @@ use hive_proto::{
     limits::{DESK_FRAME_MAX, DESK_JSON_MAX},
     ws::{DeviceFrame as D, ServerFrame as S, ws_auth_message},
 };
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 use tokio::{
     sync::mpsc,
     time::{Instant, interval_at, sleep, timeout},
 };
 
-pub async fn upgrade(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
+pub async fn upgrade(State(app): State<App>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    let peer_ip = crate::http::ip(&headers);
     ws.max_frame_size(DESK_FRAME_MAX)
         .max_message_size(DESK_FRAME_MAX)
         .on_upgrade(move |socket| async move {
-            let _ = run(app, socket).await;
+            let _ = run(app, socket, peer_ip).await;
         })
 }
 async fn write(socket: &mut WebSocket, frame: S) -> Result<()> {
@@ -58,7 +60,12 @@ fn parse(text: &str) -> Option<D> {
     };
     (text.len() <= DESK_JSON_MAX + bytes).then_some(frame)
 }
-async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<BadgeBody> {
+async fn handshake(
+    app: &App,
+    socket: &mut WebSocket,
+    tx: Channel,
+    peer_ip: IpAddr,
+) -> Result<BadgeBody> {
     let nonce = random_secret_b64();
     let challenge = S::Challenge {
         nonce: nonce.clone(),
@@ -83,64 +90,71 @@ async fn handshake(app: &App, socket: &mut WebSocket, tx: Channel) -> Result<Bad
         bail!("hello required")
     };
     let proof = chain.clone();
-    app.provision(
-        move |ctx| {
-            let v = ctx.app.verify(&proof)?;
-            ensure!(
-                v.leaf.holder == HolderKind::Agent
-                    && v.role() != Role::C
-                    && matches!(v.pubkey(), PublicKey::Ed25519(_))
-            );
-            verify_raw(v.pubkey(), &ws_auth_message(&nonce, v.device_id()), &sig)?;
-            Ok(v.leaf)
-        },
-        move |ctx, b, card| {
-            let id = &b.device_id;
-            let mut d = Device::register(ctx, b.clone(), chain.clone())?;
-            d.assign(ctx, card)?;
-            rollout::report_version(ctx, &mut d, &agent_version, rollback_order.as_ref())?;
-            d.hostname = Some(hostname);
-            d.peer_port = peer_port.filter(|p| *p != 0);
-            d.platform = platform;
-            d.since = Some(now());
-            d.save(ctx)?;
-            roster::changed(ctx)?;
-            let set = ctx.app.revocations.lock().unwrap();
-            let welcome = S::Welcome {
-                device_id: id.clone(),
-                server_time: now(),
-                assignments: d.assignments(),
-                directory: roster::directory(ctx.db)?,
-                revocations: set.notices().to_vec(),
-                restores: set.restores().to_vec(),
-            };
-            drop(set);
-            let key = id.clone();
-            ctx.after(move |s| {
-                if tx.try_send(welcome).is_ok()
-                    && s.live.lock().unwrap().insert(key.clone(), tx).is_some()
-                {
-                    mailbox::cancel(s, &key);
+    let b = app
+        .provision(
+            move |ctx| {
+                let v = ctx.app.verify(&proof)?;
+                ensure!(
+                    v.leaf.holder == HolderKind::Agent
+                        && v.role() != Role::C
+                        && matches!(v.pubkey(), PublicKey::Ed25519(_))
+                );
+                verify_raw(v.pubkey(), &ws_auth_message(&nonce, v.device_id()), &sig)?;
+                Ok(v.leaf)
+            },
+            move |ctx, b, card| {
+                let id = &b.device_id;
+                let mut d = Device::register(ctx, b.clone(), chain.clone())?;
+                d.assign(ctx, card)?;
+                rollout::report_version(ctx, &mut d, &agent_version, rollback_order.as_ref())?;
+                d.hostname = Some(hostname);
+                d.peer_port = peer_port.filter(|p| *p != 0);
+                d.platform = platform;
+                d.since = Some(now());
+                d.save(ctx)?;
+                roster::changed(ctx)?;
+                let set = ctx.app.revocations.lock().unwrap();
+                let welcome = S::Welcome {
+                    device_id: id.clone(),
+                    server_time: now(),
+                    assignments: d.assignments(),
+                    directory: roster::directory_for(ctx.db, &d)?,
+                    revocations: set.notices().to_vec(),
+                    restores: set.restores().to_vec(),
+                };
+                drop(set);
+                let key = id.clone();
+                ctx.after(move |s| {
+                    if tx.try_send(welcome).is_ok()
+                        && s.live.lock().unwrap().insert(key.clone(), tx).is_some()
+                    {
+                        mailbox::cancel(s, &key);
+                    }
+                });
+                if d.chain != chain {
+                    ctx.send(id, S::BadgeRenewed { chain: d.chain });
                 }
-            });
-            if d.chain != chain {
-                ctx.send(id, S::BadgeRenewed { chain: d.chain });
-            }
-            if b.role == Role::A {
-                enroll::push(ctx, id)?;
-            }
-            mailbox::pending(ctx, id)?;
-            rollout::tick(ctx, Some(id))?;
-            ctx.audit(AuditKind::Reconnect, Some(id), None, "Device connected")?;
-            Ok(b)
-        },
-    )
-    .await
+                if b.role == Role::A {
+                    enroll::push(ctx, id)?;
+                }
+                mailbox::pending(ctx, id)?;
+                rollout::tick(ctx, Some(id))?;
+                ctx.audit(AuditKind::Reconnect, Some(id), None, "Device connected")?;
+                Ok(b)
+            },
+        )
+        .await?;
+    crate::geo::update_device(app, &b.device_id, b.role, peer_ip).await;
+    Ok(b)
 }
-async fn run(app: App, mut socket: WebSocket) -> Result<()> {
+async fn run(app: App, mut socket: WebSocket, peer_ip: IpAddr) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(256);
     let weak = tx.downgrade();
-    let b = timeout(Duration::from_secs(10), handshake(&app, &mut socket, tx)).await??;
+    let b = timeout(
+        Duration::from_secs(10),
+        handshake(&app, &mut socket, tx, peer_ip),
+    )
+    .await??;
     let id = &b.device_id;
     let mut ping = interval_at(
         Instant::now() + Duration::from_secs(25),

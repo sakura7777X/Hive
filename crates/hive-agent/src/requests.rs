@@ -349,10 +349,26 @@ pub async fn decide_local(
         issued_at: crate::now(),
         expires_at: crate::now() + hive_proto::limits::APPROVAL_TTL_SECS,
     };
-    apply_decision(agent, &id, &a)
+    let result = apply_decision(agent, &id, &a)
         .await
         .map(|(v, _)| v)
-        .map_err(|e| anyhow::anyhow!(e.message))
+        .map_err(|e| anyhow::anyhow!(e.message))?;
+    if matches!(a.decision, ApprovalDecision::Deny { .. }) {
+        let signed = id.key.sign(&a);
+        match crate::outgoing::to_desk(agent, Action::RequestDecide, &signed).await {
+            Ok(reply) if !reply.ok => {
+                tracing::warn!("desk refused local denial of {}", req.id.short());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "could not report local denial of {} to desk: {e}",
+                    req.id.short()
+                );
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(result)
 }
 
 /// A device gave us a grant: remember it so we can attach it later.

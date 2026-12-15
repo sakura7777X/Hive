@@ -56,20 +56,23 @@ pub fn view(d: &Device, generation: u64) -> DeviceView {
     } else {
         DeviceStatus::Active
     };
-    let path = h
-        .into_iter()
-        .flat_map(|h| &h.road.networks)
-        .filter(|n| n.id == "main" || b.role == Role::C)
-        .flat_map(|n| &n.peers)
-        .map(|p| &p.path)
-        .min_by_key(|p| match p {
-            PathKind::Direct => 0,
-            PathKind::Member { .. } => 1,
-            PathKind::PublicRelay { .. } => 2,
-            PathKind::Fallback => 3,
-            PathKind::Unreachable => 4,
-        })
-        .cloned();
+    let path = if d.prefer_desk || d.desk_only() {
+        None
+    } else {
+        h.into_iter()
+            .flat_map(|h| &h.road.networks)
+            .filter(|n| n.id == "main" || b.role == Role::C)
+            .flat_map(|n| &n.peers)
+            .map(|p| &p.path)
+            .min_by_key(|p| match p {
+                PathKind::Direct => 0,
+                PathKind::Member { .. } => 1,
+                PathKind::PublicRelay { .. } => 2,
+                PathKind::Fallback => 3,
+                PathKind::Unreachable => 4,
+            })
+            .cloned()
+    };
     let metrics = h.map(|h| h.metrics.clone());
     let update_available = d.update.clone().filter(|v| Some(v) != d.version.as_ref());
     let (light, light_reason) = compute_light(
@@ -79,13 +82,15 @@ pub fn view(d: &Device, generation: u64) -> DeviceView {
         metrics.as_ref(),
         path.as_ref(),
         update_available.is_some(),
-        h.is_some_and(|h| h.road.ready(d.main())),
+        d.prefer_desk || h.is_some_and(|h| h.road.ready(d.main())),
     );
+    let mut meta = d.meta.clone();
+    meta.location = d.effective_location();
     DeviceView {
         device_id: d.id().clone(),
         role: b.role,
         kind,
-        meta: d.meta.clone(),
+        meta,
         status,
         light,
         light_reason,
@@ -124,7 +129,7 @@ pub fn view(d: &Device, generation: u64) -> DeviceView {
         open_ports: h.map(|h| h.road.open_ports.clone()).unwrap_or_default(),
         pubkey: Some(b.pubkey.clone()),
         desk_only: d.desk_only(),
-        prefer_desk: false,
+        prefer_desk: d.prefer_desk,
     }
 }
 pub fn for_viewer(db: &Connection, d: &Device, viewer: &Viewer) -> Result<DeviceView> {

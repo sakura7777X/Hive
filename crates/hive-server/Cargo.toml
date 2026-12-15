@@ -19,6 +19,7 @@ bytes.workspace = true
 clap.workspace = true
 futures.workspace = true
 ipnet.workspace = true
+maxminddb.workspace = true
 reqwest.workspace = true
 rusqlite = { workspace = true, features = ["fallible_uint"] }
 rustls.workspace = true
