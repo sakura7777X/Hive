@@ -12,6 +12,7 @@ const MAC = navigator.userAgent.includes("Mac");
 const BUTTON = 46;
 
 const root = document.documentElement;
+root.dataset.frame = "";
 root.style.setProperty(MAC ? "--chrome-start" : "--chrome-end", MAC ? "72px" : `${BUTTON * 3}px`);
 
 export function Frame({ children }: { children: ReactNode }) {

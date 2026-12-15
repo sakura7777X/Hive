@@ -394,6 +394,26 @@
   }
 }
 
+/* ---------------------------------------------------------------- the desktop window */
+/* The header is the window's title bar there (apps/desktop/src/frame.tsx): the page's scroll
+   bar starts below it. Only the older pseudo-elements can say so, and the standard properties
+   would switch them off. */
+:root[data-frame] {
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+:root[data-frame]::-webkit-scrollbar {
+  width: 10px;
+}
+:root[data-frame]::-webkit-scrollbar-track {
+  margin-top: 57px;
+}
+:root[data-frame]::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 5px;
+  background: var(--fg-4) content-box;
+}
+
 /* ---------------------------------------------------------------- the eclipse */
 /* Totality darkens everything a little. */
 :root[data-eclipse] body::after {
