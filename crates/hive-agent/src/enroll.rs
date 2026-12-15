@@ -448,14 +448,16 @@ async fn line_invite(agent: &Arc<Agent>, code: CInviteCode) -> anyhow::Result<En
             proof,
             since: now,
         });
-        let device = id.device_id.clone();
         install_unless_joined(agent, id)?;
-        pin_manager(agent);
-        agent
-            .road
-            .apply(device.as_str(), vec![code.line.clone()])
-            .await?;
     }
+    // Always (re)apply the line from the code: if an earlier attempt saved the wait but not
+    // the line (a failed write, a restart in between), entering the same code again
+    // repairs it. Applying the same line twice changes nothing (review N-02).
+    pin_manager(agent);
+    agent
+        .road
+        .apply(code.device_id.as_str(), vec![code.line.clone()])
+        .await?;
     // One background task asks B (R-04); this call only waits for the answer about this
     // code, for a fixed time (R-13). The line may take a while to come up (hole punching,
     // relay) and B may be asleep: after that the task keeps asking, and this says "waiting".
