@@ -13,6 +13,7 @@ mod mailbox;
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
 mod mock;
+mod network;
 mod notify;
 mod rekey;
 mod revocation;

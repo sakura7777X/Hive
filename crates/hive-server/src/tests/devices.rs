@@ -1127,3 +1127,86 @@ async fn cline_report_rejects_forged_entries_without_changing_anything() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn the_network_view_shows_every_way_between_devices() {
+    use hive_proto::{
+        heartbeat::{NodeStatus, PeerLink, RoadMode},
+        net::PathKind,
+        ui::{NetworkView, RelayNodeKind},
+    };
+    let l = Lab::new().await;
+    let names = ["b-one", "b-two", "c-sandbox"];
+    let all = names.map(|n| l.a.child(n, Role::B));
+    let mut lines = vec![];
+    for d in &all {
+        lines.push(l.connect(d).await);
+    }
+    let relayed = PathKind::PublicRelay { node: "p1".into() };
+    // Both ends of b-one ↔ b-two report; b-two still has the worse opinion.
+    let reports = [
+        (&all[0], Some((&all[1], PathKind::Direct, 12)), true),
+        (&all[1], Some((&all[0], relayed.clone(), 40)), false),
+        (&all[2], None, false),
+    ];
+    for (d, peer, public_up) in reports {
+        let mut hb = operations::hb(d);
+        if let Some((other, path, ms)) = peer {
+            let net = &mut hb.road.networks[0];
+            net.peers = vec![PeerLink {
+                device: Some(other.id().clone()),
+                ipv4: None,
+                path,
+                latency_ms: Some(ms),
+                loss_pct: None,
+            }];
+            net.nodes = [
+                ("tcp://p1.example:11010", public_up),
+                ("tcp://hive.example.com:11010", true),
+                ("tcp://hive.example.com:11020", false),
+            ]
+            .map(|(uri, up)| NodeStatus {
+                uri: uri.into(),
+                up,
+                latency_ms: None,
+            })
+            .into();
+        } else {
+            hb.road.mode = RoadMode::Stopped;
+            hb.road.desk_only = true;
+            hb.road.networks.clear();
+        }
+        l.app
+            .tx(move |ctx| crate::heartbeat::store(ctx, Device::load(ctx.db, &hb.device_id)?, hb))
+            .await
+            .unwrap();
+    }
+    let v: NetworkView = l.app.tx(|ctx| crate::network::view(ctx)).await.unwrap();
+    let links: Vec<_> = v
+        .links
+        .iter()
+        .map(|k| (k.a.as_str(), k.b.as_str(), k.path.clone(), k.latency_ms))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("b-one", "b-two", Some(relayed), Some(12)),
+            ("b-one", "c-sandbox", None, None),
+            ("b-two", "c-sandbox", None, None),
+        ]
+    );
+    let nodes: Vec<_> = v
+        .nodes
+        .iter()
+        .map(|n| (n.kind, n.name.as_str(), n.connected, n.expected))
+        .collect();
+    assert_eq!(
+        nodes,
+        [
+            (RelayNodeKind::Public, "p1.example:11010", 1, 2),
+            (RelayNodeKind::Introducer, "hive.example.com:11010", 2, 2),
+            (RelayNodeKind::Standby, "hive.example.com:11020", 0, 2),
+        ]
+    );
+    assert!(!v.fallback.enabled && v.fallback_retry_at.is_none());
+}

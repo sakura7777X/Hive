@@ -76,6 +76,58 @@ pub struct Summary {
     pub server_time: UnixTime,
 }
 
+/// `GET /ui/v1/network`: how the devices reach each other, from their last heartbeats.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkView {
+    pub fallback: FallbackState,
+    /// When the standby relay next tries to switch itself off; `None` while it is off or
+    /// fixed by hand.
+    pub fallback_retry_at: Option<UnixTime>,
+    pub nodes: Vec<RelayNode>,
+    /// One entry per pair of online devices that have a way to each other (`a` < `b`).
+    pub links: Vec<NetworkLink>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayNodeKind {
+    /// A community node.
+    Public,
+    /// The VPS's main node: introduces devices to each other, never carries data.
+    Introducer,
+    /// The VPS's standby relay; not connected while it is off.
+    Standby,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RelayNode {
+    pub kind: RelayNodeKind,
+    /// `host:port`.
+    pub name: String,
+    pub uri: String,
+    /// Online devices connected to it now, out of those that should be.
+    pub connected: u32,
+    pub expected: u32,
+    pub seen: Vec<RelaySeen>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RelaySeen {
+    pub device: DeviceId,
+    pub up: bool,
+    pub latency_ms: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetworkLink {
+    pub a: DeviceId,
+    pub b: DeviceId,
+    /// `None`: through the front desk, because one of them never joins the road.
+    pub path: Option<crate::net::PathKind>,
+    pub latency_ms: Option<u32>,
+    pub loss_pct: Option<f32>,
+}
+
 /// `GET /ui/v1/devices/{id}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeviceDetail {

@@ -81,6 +81,7 @@ pub fn router(agent: Arc<Agent>) -> Router {
     let ui = Router::new()
         .route("/me", get(me))
         .route("/summary", get(desk_proxy))
+        .route("/network", get(desk_proxy))
         .route("/devices", get(devices))
         .route("/devices/{id}", get(desk_proxy))
         .route("/devices/{id}/metrics", get(desk_proxy))
@@ -105,7 +106,8 @@ pub fn router(agent: Arc<Agent>) -> Router {
         .route("/local/settings", get(settings_get).put(settings_put))
         .route("/local/update/apply", post(update_apply))
         .route("/local/road/{what}", post(road_switch))
-        .route("/road/rekey", post(road_rekey));
+        .route("/road/rekey", post(road_rekey))
+        .route("/road/fallback", post(road_fallback));
     let cli = Router::new()
         .route("/directory", get(directory))
         .route("/status/{id}", get(remote_status))
@@ -922,7 +924,25 @@ async fn road_rekey(
     State(agent): State<AppState>,
     Json(p): Json<hive_proto::envelope::RoadRekeyParams>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let d = crate::outgoing::to_desk(&agent, Action::RoadRekey, &p).await?;
+    owner_letter(&agent, Action::RoadRekey, &p).await
+}
+
+/// The standby relay: automatic, always on or always off (A or X). "Automatic" while it is
+/// on means: try now whether the network holds without it.
+async fn road_fallback(
+    State(agent): State<AppState>,
+    Json(p): Json<hive_proto::envelope::RelayFallbackParams>,
+) -> ApiResult<Json<serde_json::Value>> {
+    owner_letter(&agent, Action::RelayFallback, &p).await
+}
+
+/// Sign a letter to the desk and pass its answer on; a refusal becomes a 409.
+async fn owner_letter<P: serde::Serialize>(
+    agent: &Agent,
+    action: Action,
+    params: &P,
+) -> ApiResult<Json<serde_json::Value>> {
+    let d = crate::outgoing::to_desk(agent, action, params).await?;
     if !d.ok {
         let msg = d.error.map_or_else(|| "refused".to_string(), |e| e.message);
         return Err(ApiError(StatusCode::CONFLICT, msg));
