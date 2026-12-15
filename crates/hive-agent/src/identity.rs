@@ -41,8 +41,15 @@ pub enum Pending {
     Appoint { since: UnixTime },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `identity.json` as this version writes it: the badge chain is inside (see `save`).
+const FORMAT: u32 = 2;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct IdentityFile {
+    /// 1 (absent: written before 0.1.3): the badge chain is in `chain.json`.
+    /// 2: the badge chain is the `chain` field below, and `chain.json` is only a copy.
+    #[serde(default = "first_format")]
+    format: u32,
     device_id: DeviceId,
     name: String,
     root: Option<PublicKey>,
@@ -51,6 +58,12 @@ struct IdentityFile {
     pending: Option<Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enroll_failed: Option<EnrollFailed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chain: Option<BadgeChain>,
+}
+
+fn first_format() -> u32 {
+    1
 }
 
 /// Loaded identity. Cheap to clone (keys are shared).
@@ -113,15 +126,15 @@ impl Identity {
         };
         let file: IdentityFile = serde_json::from_str(&text)?;
         let (key, enc) = load_or_create_keys(paths)?;
-        let chain: Option<BadgeChain> = match std::fs::read_to_string(paths.chain()) {
-            Ok(t) => Some(serde_json::from_str(&t)?),
-            Err(_) => None,
+        let chain = if file.format >= FORMAT {
+            file.chain
+        } else {
+            match std::fs::read_to_string(paths.chain()) {
+                Ok(t) => Some(serde_json::from_str(&t)?),
+                Err(_) => None,
+            }
         };
-        let badge = chain
-            .as_ref()
-            .and_then(|c| c.leaf())
-            .and_then(|b| b.decode_unverified().ok());
-        Ok(Some(Identity {
+        let mut id = Identity {
             device_id: file.device_id,
             name: file.name,
             key: Arc::new(key),
@@ -132,12 +145,41 @@ impl Identity {
             pending: file.pending,
             enroll_failed: file.enroll_failed,
             chain,
-            badge,
-        }))
+            badge: None,
+        };
+        id.settle();
+        Ok(Some(id))
+    }
+
+    /// Bring what was read to one consistent state before anything uses it: whether this
+    /// device has joined, which request it waits for and which role it runs (review M-01,
+    /// M-02). Records this version saved are consistent already (`save` writes the badge
+    /// and the request together). Older versions wrote two files one after the other and
+    /// could leave a badge saved next to a record still waiting:
+    /// - a badge for this device and key is the answer to that wait: the wait is over;
+    /// - a badge for another device is left from a request a newer code replaced after
+    ///   the badge was written: it is never activated, and the newer request keeps waiting.
+    fn settle(&mut self) {
+        self.badge = None;
+        let Some(chain) = &self.chain else { return };
+        match chain.leaf().and_then(|b| b.decode_unverified().ok()) {
+            Some(b) if b.device_id == self.device_id && b.pubkey == self.key.public() => {
+                if self.pending.take().is_some() {
+                    tracing::info!("enrollment finished: its badge was saved before a restart");
+                }
+                self.enroll_failed = None;
+                self.badge = Some(b);
+            }
+            _ => {
+                tracing::warn!("a saved badge does not belong to this device's request; ignored");
+                self.chain = None;
+            }
+        }
     }
 
     pub fn save(&self, paths: &Paths) -> anyhow::Result<()> {
         let file = IdentityFile {
+            format: FORMAT,
             device_id: self.device_id.clone(),
             name: self.name.clone(),
             root: self.root.clone(),
@@ -145,18 +187,29 @@ impl Identity {
             manager_link: self.manager_link.clone(),
             pending: self.pending.clone(),
             enroll_failed: self.enroll_failed.clone(),
+            chain: self.chain.clone(),
         };
-        // The badge first, then the identity that stops waiting for it: a crash or a failed
-        // write in between leaves "badge saved, still waiting", which the background task
-        // settles by asking again (the issuer hands the same badge to the same key). The
-        // other order could leave neither a badge nor a wait (review N-03).
-        if let Some(c) = &self.chain {
-            write_private(&paths.chain(), serde_json::to_string_pretty(c)?.as_bytes())?;
-        }
+        // One file, replaced in one step: the badge and the request it answers are saved
+        // together or not at all. Two files written one after the other could pair one
+        // request's badge with another request's wait after a crash or a failed write
+        // (reviews N-03, M-01).
         write_private(
             &paths.identity(),
             serde_json::to_string_pretty(&file)?.as_bytes(),
         )?;
+        // Where versions before 0.1.3 look for the badge, so an automatic rollback finds the
+        // device as it is now. Only a copy: this version never reads it, and the record above
+        // is already saved, so a copy that cannot be written is only logged.
+        let copy = match &self.chain {
+            Some(c) => write_private(&paths.chain(), serde_json::to_string_pretty(c)?.as_bytes()),
+            None => match std::fs::remove_file(paths.chain()) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        if let Err(e) = copy {
+            tracing::warn!("the badge copy for older versions was not updated: {e}");
+        }
         Ok(())
     }
 

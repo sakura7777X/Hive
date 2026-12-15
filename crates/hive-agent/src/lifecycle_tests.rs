@@ -1231,53 +1231,192 @@ fn rollout_targets_name_live_lines_and_check_canary_packages() {
     assert_eq!(t.lines_without_package, vec![id("c01"), id("c02")]);
 }
 
+/// An asker for which B always hands out `badge`.
+fn always(
+    badge: hive_proto::badge::BadgeChain,
+) -> impl Fn(
+    std::net::IpAddr,
+    u16,
+    hive_proto::invite::EnrollRequest,
+) -> std::future::Ready<anyhow::Result<hive_proto::badge::BadgeChain>>
++ Clone {
+    move |_ip, _port, _req| std::future::ready(Ok(badge.clone()))
+}
+
+/// Let B's answer reach `c` while the identity file cannot be replaced (its temporary
+/// name is taken by a folder): the install fails and nothing is saved.
+async fn answer_unsaved(c: &Arc<Agent>, badge: &hive_proto::badge::BadgeChain) {
+    let blocker = c.paths.identity().with_extension("tmp-write");
+    std::fs::create_dir(&blocker).unwrap();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(300),
+        enroll::serve_pending(c, quick(), always(badge.clone())),
+    )
+    .await;
+    std::fs::remove_dir(&blocker).unwrap();
+    let id = c.identity().unwrap();
+    assert!(!id.is_ready() && matches!(id.pending, Some(Pending::Line { .. })));
+}
+
+/// Rewrite the saved record the way versions before 0.1.3 kept it: the identity without
+/// its badge, and the badge (`chain`) in a file of its own.
+fn old_layout(c: &Agent, chain: Option<&hive_proto::badge::BadgeChain>) {
+    let mut file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(c.paths.identity()).unwrap()).unwrap();
+    let fields = file.as_object_mut().unwrap();
+    assert_eq!(fields.remove("format"), Some(serde_json::json!(2)));
+    fields.remove("chain");
+    std::fs::write(c.paths.identity(), file.to_string()).unwrap();
+    let _ = std::fs::remove_file(c.paths.chain());
+    if let Some(chain) = chain {
+        std::fs::write(c.paths.chain(), serde_json::to_string(chain).unwrap()).unwrap();
+    }
+}
+
 #[tokio::test]
-async fn an_interrupted_badge_install_is_settled_after_a_restart() {
-    // Either file of the install fails to be written (its temporary name is taken), and the
-    // power goes out before the retry. Neither may leave "no badge and no wait" behind
-    // (review N-03): the old order wrote the identity first and lost the wait.
-    for blocked in ["identity", "chain"] {
+async fn a_badge_and_its_request_are_saved_together() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let b = manager_with_root(&empty(&dir.path().join("manager")), &root);
+    waiting_c(&dir.path().join("client"), &root, &b);
+    let c = empty(&dir.path().join("client"));
+    let badge = c_badge(&c, &b, 0);
+
+    // The one file cannot be written, and the power goes out before the retry: the disk
+    // still says "waiting, no badge", and asking again finishes it (reviews N-03, M-01).
+    answer_unsaved(&c, &badge).await;
+    drop(c);
+    let c = empty(&dir.path().join("client"));
+    let id = c.identity().unwrap();
+    assert!(!id.is_ready() && id.chain.is_none());
+    assert!(matches!(id.pending, Some(Pending::Line { .. })));
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        enroll::serve_pending(&c, quick(), always(badge.clone())),
+    )
+    .await
+    .unwrap();
+    assert!(c.identity().unwrap().is_ready());
+
+    // The copy older versions read is written too, but a copy that fails changes nothing:
+    // the badge is in the record itself.
+    assert_eq!(
+        std::fs::read_to_string(c.paths.chain()).unwrap(),
+        serde_json::to_string_pretty(&badge).unwrap()
+    );
+    std::fs::remove_file(c.paths.chain()).unwrap();
+    std::fs::create_dir(c.paths.chain()).unwrap();
+    c.update_identity(|cur| cur.cloned()).unwrap();
+    drop(c);
+    let c = empty(&dir.path().join("client"));
+    let id = c.identity().unwrap();
+    assert!(id.is_ready() && id.pending.is_none());
+    assert_eq!(id.chain, Some(badge));
+}
+
+#[tokio::test]
+async fn a_new_code_after_an_unsaved_badge_runs_the_new_role_after_a_restart() {
+    // The C's badge arrives but cannot be saved; before anything asks again, the person
+    // enters a main-network code for another device number, and the machine restarts.
+    // The new request must come back alone, and the device must run as what the new
+    // badge says, never as the old C (review M-01). `old` repeats it with the two files
+    // an older version wrote, the C's badge already in its own file.
+    for old in [false, true] {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
         let b = manager_with_root(&empty(&dir.path().join("manager")), &root);
         waiting_c(&dir.path().join("client"), &root, &b);
         let c = empty(&dir.path().join("client"));
-        let badge = c_badge(&c, &b, 0);
-        let ask = {
-            let badge = badge.clone();
-            move |_ip, _port, _req: hive_proto::invite::EnrollRequest| {
-                let badge = badge.clone();
-                async move { anyhow::Ok(badge) }
-            }
-        };
-        let file = if blocked == "identity" {
-            c.paths.identity()
-        } else {
-            c.paths.chain()
-        };
-        let blocker = file.with_extension("tmp-write");
-        std::fs::create_dir(&blocker).unwrap();
-        let _ = tokio::time::timeout(
-            Duration::from_millis(300),
-            enroll::serve_pending(&c, quick(), ask.clone()),
+        let c_chain = c_badge(&c, &b, 0);
+        answer_unsaved(&c, &c_chain).await;
+
+        // The new code: same machine keys, another device number, waiting on the desk.
+        let invite = hive_crypto::new_nonce();
+        let mut joiner =
+            Identity::create(&c.paths, "joiner".parse().unwrap(), "joiner".into()).unwrap();
+        joiner.root = Some(root.public());
+        let main_chain = issue_badge(IssuerKey::Root(&root), badge(&joiner, Role::B)).unwrap();
+        let server = fake_desk(
+            serde_json::to_value(hive_proto::invite::EnrollState::Issued {
+                chain: main_chain.clone(),
+                assignments: vec![],
+            })
+            .unwrap(),
+            || {},
         )
         .await;
+        joiner.server = Some(server);
+        joiner.pending = Some(Pending::Main {
+            invite_id: invite.clone(),
+            proof: "proof".into(),
+            since: now(),
+        });
+        assert!(
+            c.update_identity(|cur| (!cur.is_some_and(Identity::is_ready)).then_some(joiner))
+                .unwrap()
+        );
+        if old {
+            old_layout(&c, Some(&c_chain));
+        }
         drop(c);
-        std::fs::remove_dir(&blocker).unwrap();
 
         let c = empty(&dir.path().join("client"));
-        assert!(
-            matches!(c.identity().unwrap().pending, Some(Pending::Line { .. })),
-            "{blocked}: the wait must survive"
-        );
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            enroll::serve_pending(&c, quick(), ask),
-        )
-        .await
-        .unwrap();
         let id = c.identity().unwrap();
-        assert!(id.is_ready() && id.pending.is_none(), "{blocked}");
-        assert_eq!(id.chain, Some(badge), "{blocked}");
+        assert_eq!(id.device_id.as_str(), "joiner", "old={old}");
+        assert!(!id.is_ready() && id.chain.is_none() && id.role().is_none());
+        assert!(id.manager_link.is_none());
+        assert!(
+            matches!(&id.pending, Some(Pending::Main { invite_id, .. }) if *invite_id == invite)
+        );
+        let status = local_status(&c).await;
+        assert!(!status.enrolled && status.pending_since.is_some());
+        // No worker loop starts until the new request is answered...
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), c.wait_role())
+                .await
+                .is_err()
+        );
+        // ...and the C's badge is not left where an automatic rollback would pick it up.
+        assert!(!c.paths.chain().exists(), "old={old}");
+
+        assert_eq!(
+            enroll::poll_pending(&c, Some(Duration::from_secs(5)))
+                .await
+                .unwrap(),
+            enroll::EnrollOutcome::Done
+        );
+        assert_eq!(c.wait_role().await, Role::B, "old={old}");
+        let id = c.identity().unwrap();
+        assert_eq!(id.chain, Some(main_chain));
+        assert!(id.pending.is_none() && id.manager_link.is_none());
     }
+}
+
+#[tokio::test]
+async fn a_badge_an_older_version_saved_ends_its_wait_on_start() {
+    // An older version wrote the badge file, then failed to write the record that stops
+    // waiting. On start the two are settled before anything reads them: joined, nothing
+    // waiting, no failure shown, and the C loop is the one that runs (review M-02).
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let b = manager_with_root(&empty(&dir.path().join("manager")), &root);
+    waiting_c(&dir.path().join("client"), &root, &b);
+    let c = empty(&dir.path().join("client"));
+    let chain = c_badge(&c, &b, 0);
+    old_layout(&c, Some(&chain));
+    drop(c);
+
+    let c = empty(&dir.path().join("client"));
+    let id = c.identity().unwrap();
+    assert!(id.is_ready() && id.pending.is_none() && id.enroll_failed.is_none());
+    assert_eq!(id.chain, Some(chain.clone()));
+    let status = local_status(&c).await;
+    assert!(status.enrolled && status.pending_since.is_none() && status.enroll_failed.is_none());
+    assert_eq!(c.wait_role().await, Role::C);
+    // Saved again in this version's layout on start: one record holding the badge.
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(c.paths.identity()).unwrap()).unwrap();
+    assert_eq!(saved["format"], 2);
+    assert!(saved.get("pending").is_none_or(|p| p.is_null()));
+    assert_eq!(saved["chain"], serde_json::to_value(&chain).unwrap());
 }
