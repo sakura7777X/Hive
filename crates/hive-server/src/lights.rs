@@ -121,6 +121,7 @@ pub fn view(d: &Device, generation: u64) -> DeviceView {
             })
         },
         open_ports: h.map(|h| h.road.open_ports.clone()).unwrap_or_default(),
+        pubkey: Some(b.pubkey.clone()),
     }
 }
 pub fn for_viewer(db: &Connection, d: &Device, viewer: &Viewer) -> Result<DeviceView> {

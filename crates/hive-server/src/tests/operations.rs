@@ -896,3 +896,20 @@ async fn holds_list_is_x_only_pending_only_and_covers_both_kinds() {
     assert!(!l.device(drop_target.id()).await.revoked);
     assert_eq!(query(&mut owner, "/ui/v1/holds", 200).await, json!([]));
 }
+
+#[tokio::test]
+async fn device_views_carry_the_badge_key_so_a_can_revoke_a_c() {
+    let (app, a, _, _, _) = Lab::offline_parts().await;
+    let b = a.child("worker", Role::B);
+    let c = b.child("child", Role::C);
+    app.tx(move |ctx| {
+        for agent in [&a, &b, &c] {
+            Device::register(ctx, agent.b.clone(), agent.chain.clone())?.save(ctx)?;
+        }
+        let d = Device::load(ctx.db, c.id())?;
+        assert_eq!(crate::lights::view(&d, 0).pubkey, Some(c.key.public()));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

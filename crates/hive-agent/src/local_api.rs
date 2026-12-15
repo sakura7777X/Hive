@@ -338,6 +338,7 @@ fn cached_view(viewer: Option<&(DeviceId, Role)>, p: &hive_proto::ws::PeerEntry)
         viewer_capabilities: capabilities,
         road_join: None,
         open_ports: Default::default(),
+        pubkey: Some(p.pubkey.clone()),
     }
 }
 

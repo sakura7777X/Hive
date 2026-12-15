@@ -438,17 +438,24 @@ pub async fn handle_renewals(
 /// Revoke a device (A: anyone but an A; B: only its own C). Applied locally and sent to the desk.
 pub async fn revoke(agent: &Arc<Agent>, target: &DeviceId, reason: &str) -> anyhow::Result<()> {
     let (id, me) = require_role(agent, &[Role::A, Role::B])?;
-    let entry = agent
-        .directory
-        .get(target)
-        .ok_or_else(|| anyhow::anyhow!("unknown device {target}"))?;
+    let entry = match agent.directory.get(target) {
+        Some(e) => (e.role, e.manager, e.pubkey),
+        // A's peer directory holds the main network only; a C is looked up at the desk,
+        // which knows its badge from its B's line report (found on the real network:
+        // `hive revoke <C>` on A failed with "unknown device").
+        None if me.role == Role::A => desk_device(agent, target).await?,
+        None => {
+            return Err(crate::dispatch::err(ErrorCode::NotFound, "unknown device").into());
+        }
+    };
+    let (role, manager, pubkey) = entry;
     match me.role {
         Role::A => anyhow::ensure!(
-            entry.role != Role::A,
+            role != Role::A,
             "only the owner's root key can remove a chief agent"
         ),
         Role::B => anyhow::ensure!(
-            entry.role == Role::C && entry.manager.as_ref() == Some(&me.device_id),
+            role == Role::C && manager.as_ref() == Some(&me.device_id),
             "you can only remove your own clients"
         ),
         _ => unreachable!(),
@@ -457,9 +464,9 @@ pub async fn revoke(agent: &Arc<Agent>, target: &DeviceId, reason: &str) -> anyh
         v: hive_proto::PROTO_VERSION,
         id: hive_crypto::new_nonce(),
         target_device: target.clone(),
-        target_pubkey: entry.pubkey.clone(),
-        target_role: entry.role,
-        target_manager: entry.manager.clone(),
+        target_pubkey: pubkey,
+        target_role: role,
+        target_manager: manager,
         reason: reason.to_string(),
         issuer: Issuer::Device(me.device_id.clone()),
         issued_at: crate::now(),
@@ -481,6 +488,41 @@ pub async fn revoke(agent: &Arc<Agent>, target: &DeviceId, reason: &str) -> anyh
         serde_json::Value::Null,
     );
     Ok(())
+}
+
+/// A device as the desk knows it: role, manager and badge key. Only a device that is not
+/// revoked and whose key the desk reports. A desk that lied about the key would only make
+/// the revocation miss (it names the device id and key together), never hit another device.
+async fn desk_device(
+    agent: &Agent,
+    target: &DeviceId,
+) -> anyhow::Result<(Role, Option<DeviceId>, hive_proto::PublicKey)> {
+    let unknown = || crate::dispatch::err(ErrorCode::NotFound, "unknown device");
+    let (status, body) = agent
+        .desk
+        .ui_query(&format!("/ui/v1/devices/{target}"))
+        .await
+        .map_err(|_| {
+            crate::dispatch::err(ErrorCode::Unavailable, "could not reach the front desk")
+        })?;
+    if status == 404 {
+        return Err(unknown().into());
+    }
+    let detail: hive_proto::ui::DeviceDetail = (status == 200)
+        .then(|| serde_json::from_value(body).ok())
+        .flatten()
+        .ok_or_else(|| {
+            crate::dispatch::err(
+                ErrorCode::Unavailable,
+                "could not read the device from the front desk",
+            )
+        })?;
+    let d = detail.device;
+    if &d.device_id != target || d.status == hive_proto::device::DeviceStatus::Revoked {
+        return Err(unknown().into());
+    }
+    let pubkey = d.pubkey.ok_or_else(unknown)?;
+    Ok((d.role, d.manager, pubkey))
 }
 
 /// Result of `POST /cli/v1/rollout`.
