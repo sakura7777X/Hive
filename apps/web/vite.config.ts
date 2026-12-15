@@ -1,12 +1,13 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { strictCsp } from "../ui/vite/strict-csp";
 
 // The web entry is served by the front desk under its hidden path (`/_p/<token>/`),
 // so every asset URL is relative. No third-party scripts or fonts: everything is bundled.
 export default defineConfig({
   base: "./",
-  plugins: [react(), tailwindcss()],
+  plugins: [strictCsp(), react(), tailwindcss()],
   build: {
     outDir: "dist",
     assetsInlineLimit: 0,
