@@ -119,7 +119,7 @@ pub async fn push(
     for dev in canary {
         resolved.push(api.device(dev).await?);
     }
-    api.post_with_conflict(
+    api.post_explained(
         "/cli/v1/rollout",
         &json!({
             "manifest": manifest,
@@ -127,6 +127,7 @@ pub async fn push(
             "wait_secs": wait_secs,
             "replace": replace,
         }),
+        true,
     )
     .await
 }
