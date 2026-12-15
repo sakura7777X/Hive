@@ -69,6 +69,25 @@ sudo HIVE_RELEASE_BASE_URL=<发布地址> bash install.sh
 - 你的电脑：装管家后再装桌面 App（发布页里的 `.exe` / `.msi` / `.dmg`），App 只是本机管家的窗口。
 - 手机：用网页入口。A 运行 `hive web invite --name "我的手机"`，会打印 64 位密钥和网页入口地址（`https://<域名>/_p/<入口口令>/`）；在手机浏览器打开这个地址，粘贴密钥、设 PIN 完成首次登录。
 
+### 5.1 不能组网的电脑（agent 沙箱）
+
+有些云端 agent 的电脑没有系统服务，系统目录会被清空，只能主动往外连 443，建不了虚拟网卡也打不了洞。这种设备“只走前台”（配置 `desk_only = true`）：命令、50 MB 以内的文件、申请、心跳和自动更新都经前台的 443 连接。代价是命令跑完才有输出，不能带 C，也不能当 C。
+
+1. 先体检（只读，约 2 分钟）：`HIVE_DESK=<域名> bash hive-probe-web.sh`（在 `tools/probe/`）。`direct`（直连）和 `proxy`（走系统代理）只要有一条的 `websocket` 是 `101 greeting=yes`，就能装。
+2. 安装，不需要 root：
+
+   ```sh
+   curl -fsSLO https://<域名>/releases/install-home.sh
+   HIVE_RELEASE_BASE_URL=https://<域名>/releases/v0.2.0 bash install-home.sh
+   ~/hive/hive enroll <邀请码>
+   ```
+
+   程序、配置、钥匙和日志全在 `~/hive`，命令是 `~/hive/hive`。重跑一次就是升级，身份不变。
+3. 让平台自己的定时脚本反复运行 `~/hive/start.sh`，隔几秒到一分钟都行：管家没在跑就拉起来，在跑就马上返回。自动更新装好后管家会自己重启。
+4. 有别的设备发来申请时，管家会建一个文件 `~/hive/state/wake`。平台的定时脚本可以看到它就叫醒 agent，并删掉这个文件。
+
+系统设了 `HTTPS_PROXY` 时，管家先走代理，不通再直连；加密是端到端的，代理看不到内容。
+
 ## 6. 发布新版本（自动更新）
 
 1. 只做一次：在你自己的电脑上 `cargo run -p hive-release -- keygen update-seed.txt`。把文件内容存进 GitHub 仓库的 **Secret** `HIVE_UPDATE_SEED`，然后删掉文件；把打印的公钥存进仓库 **Variable** `HIVE_UPDATE_PUBKEY`，也写进前台配置的 `update_pubkey`。
@@ -79,7 +98,7 @@ sudo HIVE_RELEASE_BASE_URL=<发布地址> bash install.sh
    ```sh
    sudo install -d -m 0755 /var/www/hive-releases/v0.2.0
    # 把这一版的发布文件（程序、SHA256SUMS、manifest.json）放进对应标签目录，再把安装脚本放根目录：
-   sudo install -m 0644 deploy/install/install.sh deploy/install/install.ps1 /var/www/hive-releases/
+   sudo install -m 0644 deploy/install/install.sh deploy/install/install-home.sh deploy/install/install.ps1 /var/www/hive-releases/
    # 设备上安装（这里用带标签的目录，和 manifest.json 里的下载地址一致）：
    curl -fsSLO https://<域名>/releases/install.sh
    sudo HIVE_RELEASE_BASE_URL=https://<域名>/releases/v0.2.0 bash install.sh
