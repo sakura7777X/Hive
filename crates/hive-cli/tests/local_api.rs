@@ -146,15 +146,30 @@ fn canned(r: &Recorded, refused: &AtomicI64) -> Response {
             let manifest: hive_proto::signed::Signed<hive_proto::release::ReleaseManifest> =
                 serde_json::from_value(req["manifest"].clone()).unwrap();
             let version = manifest.decode_unverified().unwrap().version;
-            let held = req["canary"]
-                .as_array()
-                .is_some_and(|list| list.iter().any(|d| d == "hold"));
-            let result = if held {
-                json!({"held_id": 7})
-            } else {
-                Value::Null
+            let canary = |name: &str| {
+                req["canary"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|d| d == name))
             };
-            json!({"order_id": "ord-1", "version": version, "result": result})
+            if canary("busy") && req["replace"] != true {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"code":"conflict",
+                        "message":"Rollout of 0.1.0 (order ord-0) is still in progress; replace it explicitly to start a new one"})),
+                )
+                    .into_response();
+            }
+            let (lines, left_out, warnings) = if canary("nopkg") {
+                (
+                    json!([]),
+                    json!(["c02"]),
+                    json!(["金丝雀 nopkg 的平台未知，请确认清单里有它能用的包"]),
+                )
+            } else {
+                (json!(["c01", "c02"]), json!([]), json!([]))
+            };
+            json!({"order_id": "ord-1", "version": version, "lines": lines,
+                "lines_without_package": left_out, "warnings": warnings, "result": null})
         }
         "/cli/v1/desk" if r.json()["action"] == "road.rekey" => {
             match r.json()["params"]["admission"].as_str() {
@@ -656,7 +671,7 @@ async fn held_list_release_drop_and_refusal() {
 }
 
 #[tokio::test]
-async fn update_push_handles_local_manifest_canary_wait_held_json_and_non_https() {
+async fn update_push_handles_local_manifest_canary_wait_replace_json_and_non_https() {
     let mut api = Fake::start().await;
     let key = hive_crypto::DeviceKey::generate();
     let manifest = key.sign(&hive_proto::release::ReleaseManifest {
@@ -674,18 +689,12 @@ async fn update_push_handles_local_manifest_canary_wait_held_json_and_non_https(
     )
     .unwrap();
 
-    // No canary: rolls out to all devices with default wait_secs = 1800.
-    let out = api.run(&["update", "push", "manifest.json"], 0).await;
-    assert_eq!(
-        api.take(Method::POST, "/cli/v1/rollout").json(),
-        json!({"manifest": manifest_json, "canary": [], "wait_secs": 1800})
-    );
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap().trim(),
-        "已开始推送 0.1.1 给全部设备"
-    );
+    // No canary, no rollout: clap refuses before the agent is asked.
+    let out = api.run(&["update", "push", "manifest.json"], 2).await;
+    assert!(String::from_utf8(out.stderr).unwrap().contains("--canary"));
+    assert!(api.calls.is_empty());
 
-    // With canaries (including `me`) and custom `--wait`.
+    // Canaries (including `me`) and a custom `--wait`; the C devices ride in the last batch.
     let out = api
         .run(
             &[
@@ -705,21 +714,48 @@ async fn update_push_handles_local_manifest_canary_wait_held_json_and_non_https(
     api.take(Method::GET, "/ui/v1/local");
     assert_eq!(
         api.take(Method::POST, "/cli/v1/rollout").json(),
-        json!({"manifest": manifest_json, "canary": ["b02", "x01"], "wait_secs": 600})
+        json!({"manifest": manifest_json, "canary": ["b02", "x01"], "wait_secs": 600, "replace": false})
     );
     assert_eq!(
         String::from_utf8(out.stdout).unwrap().trim(),
-        "已开始推送 0.1.1：先给 2 台金丝雀，健康 10 分钟后推给其余设备"
+        "已开始推送 0.1.1：先给 2 台金丝雀；每批健康 10 分钟后，再推 25% 的主网设备，最后推全部\n\
+         最后一批同时推给 2 台专线设备（由各自的上级转交）"
     );
 
-    // Held by desk rate limit.
+    // Missing compact package and an unknown platform are said out loud.
     let out = api
-        .run(&["update", "push", "manifest.json", "--canary", "hold"], 0)
+        .run(&["update", "push", "manifest.json", "--canary", "nopkg"], 0)
         .await;
     api.take(Method::POST, "/cli/v1/rollout");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("清单里没有精简版，1 台专线设备这次不会更新"),
+        "{text}"
+    );
+    assert!(text.contains("注意：金丝雀 nopkg 的平台未知"), "{text}");
+
+    // A rollout in progress is kept unless `--replace` is given.
+    let out = api
+        .run(&["update", "push", "manifest.json", "--canary", "busy"], 1)
+        .await;
+    api.take(Method::POST, "/cli/v1/rollout");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("still in progress"), "{err}");
+    api.run(
+        &[
+            "update",
+            "push",
+            "manifest.json",
+            "--canary",
+            "busy",
+            "--replace",
+        ],
+        0,
+    )
+    .await;
     assert_eq!(
-        String::from_utf8(out.stdout).unwrap().trim(),
-        "推送 0.1.1 已拦下，等本人用 hive held 放行（#7）"
+        api.take(Method::POST, "/cli/v1/rollout").json()["replace"],
+        true
     );
 
     // `--json` outputs raw JSON on stdout without extra text.
@@ -739,8 +775,8 @@ async fn update_push_handles_local_manifest_canary_wait_held_json_and_non_https(
     assert!(out.stderr.is_empty());
     api.take(Method::POST, "/cli/v1/rollout");
     assert_eq!(
-        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-        json!({"order_id": "ord-1", "version": "0.1.1", "result": null})
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["lines"],
+        json!(["c01", "c02"])
     );
 
     // Non-HTTPS URLs are refused locally before contacting the agent.
@@ -749,7 +785,9 @@ async fn update_push_handles_local_manifest_canary_wait_held_json_and_non_https(
         "ftp://example.invalid/manifest.json",
         "file:///tmp/manifest.json",
     ] {
-        let out = api.run(&["update", "push", url], 1).await;
+        let out = api
+            .run(&["update", "push", url, "--canary", "b02"], 1)
+            .await;
         assert!(out.stdout.is_empty());
         assert!(
             String::from_utf8(out.stderr).unwrap().contains("https://"),

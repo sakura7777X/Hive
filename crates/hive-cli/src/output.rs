@@ -210,14 +210,26 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
         DisconnectAll | ReconnectAll => println!("已发出通知"),
         Update(crate::Update::Push { canary, wait, .. }) => {
             let version = text(&v["version"]);
-            match v["result"]["held_id"].as_u64() {
-                Some(id) => println!("推送 {version} 已拦下，等本人用 hive held 放行（#{id}）"),
-                None if canary.is_empty() => println!("已开始推送 {version} 给全部设备"),
-                None => println!(
-                    "已开始推送 {version}：先给 {} 台金丝雀，健康 {}后推给其余设备",
-                    canary.len(),
-                    wait_text(*wait)
-                ),
+            let count = |key: &str| v[key].as_array().map_or(0, Vec::len);
+            println!(
+                "已开始推送 {version}：先给 {} 台金丝雀；每批健康 {}后，再推 25% 的主网设备，最后推全部",
+                canary.len(),
+                wait_text(*wait)
+            );
+            if count("lines") > 0 {
+                println!(
+                    "最后一批同时推给 {} 台专线设备（由各自的上级转交）",
+                    count("lines")
+                );
+            }
+            if count("lines_without_package") > 0 {
+                println!(
+                    "注意：清单里没有精简版，{} 台专线设备这次不会更新",
+                    count("lines_without_package")
+                );
+            }
+            for w in v["warnings"].as_array().into_iter().flatten() {
+                println!("注意：{}", text(w));
             }
         }
         // Accepted is not done: the rekey runs in the background (review G-08).

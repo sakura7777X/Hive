@@ -119,7 +119,7 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
             );
             web_auth::unban(ctx, None, from_value(root.params)?)?;
         }
-        (Action::RolloutStart, Role::A) => rollout::start(ctx, &a, from_value(p)?)?,
+        (Action::RolloutStart, Role::A) => outcome = rollout::start(ctx, &a, from_value(p)?)?,
         (Action::RelayFallback, Role::A | Role::X) => {
             fallback::tick(ctx, Some((id, from_value::<RelayFallbackParams>(p)?.mode)))?
         }
@@ -137,6 +137,12 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
             error = Some(ErrorBody {
                 code: ErrorCode::Conflict,
                 message: format!("Upgrade these devices before switching: {}", ids.join(", ")),
+            });
+        }
+        Outcome::Conflict(message) => {
+            error = Some(ErrorBody {
+                code: ErrorCode::Conflict,
+                message,
             });
         }
     }

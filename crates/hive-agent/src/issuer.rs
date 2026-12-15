@@ -7,14 +7,16 @@ use hive_crypto::issue::{IssuerKey, issue_badge, renew_badge};
 use hive_crypto::verify_by;
 use hive_proto::audit::AuditKind;
 use hive_proto::badge::{BadgeBody, BadgeChain, HolderKind, Issuer, default_validity_secs};
+use hive_proto::device::DeviceView;
 use hive_proto::envelope::{
     Action, ErrorCode, InviteRegisterParams, RolloutStartParams, WebInviteParams, WebInviteResult,
 };
+use hive_proto::ids::Platform;
 use hive_proto::ids::{DeviceId, Nonce, Role};
 use hive_proto::invite::{
     INVITE_CODE_PREFIX, Invite, InviteCode, PendingEnrollment, PendingWebEnrollment, WebInvite,
 };
-use hive_proto::release::{ReleaseManifest, RolloutOrder, RolloutStage};
+use hive_proto::release::{Package, ReleaseManifest, RolloutOrder, RolloutStage};
 use hive_proto::revocation::{Revocation, RevocationNotice};
 use hive_proto::signed::{Signed, encode_code};
 use hive_proto::ws::DeviceFrame;
@@ -486,57 +488,172 @@ pub async fn revoke(agent: &Arc<Agent>, target: &DeviceId, reason: &str) -> anyh
 pub struct RolloutStarted {
     pub order_id: Nonce,
     pub version: String,
+    /// Private-line devices (C) named in the last batch; their B hands the update over.
+    pub lines: Vec<DeviceId>,
+    /// Private-line devices left out because the manifest has no compact package.
+    pub lines_without_package: Vec<DeviceId>,
+    /// What A could not check before signing (e.g. a canary's platform is unknown).
+    pub warnings: Vec<String>,
     pub result: serde_json::Value,
 }
 
-/// Build and sign a `RolloutOrder` for a signed release manifest (A only).
+/// Plan §13.1: the canary first, then 25 % of the remaining main-network devices, then
+/// all of them. Each batch waits until the previous one has stayed healthy for `wait_secs`.
+pub const ROLLOUT_BATCHES: [u8; 2] = [25, 100];
+
+/// Who a rollout reaches besides the main network, and what A could not verify.
+#[derive(Debug, Default, PartialEq)]
+pub struct RolloutTargets {
+    pub lines: Vec<DeviceId>,
+    pub lines_without_package: Vec<DeviceId>,
+    pub warnings: Vec<String>,
+}
+
+fn invalid(message: impl Into<String>) -> anyhow::Error {
+    crate::dispatch::err(ErrorCode::Invalid, message.into()).into()
+}
+
+/// The manifest A is asked to roll out, verified when this build knows the update key
+/// (the desk always verifies), with a usable version and at least one full agent package.
+pub fn open_manifest(
+    agent: &Agent,
+    manifest: &Signed<ReleaseManifest>,
+) -> anyhow::Result<ReleaseManifest> {
+    let decoded = match agent.update_key.as_ref() {
+        Some(key) => verify_by(manifest, key)
+            .map_err(|_| invalid("manifest signature does not match the update key"))?,
+        None => manifest
+            .decode_unverified()
+            .map_err(|_| invalid("invalid release manifest"))?,
+    };
+    if decoded.v != hive_proto::PROTO_VERSION {
+        return Err(invalid("invalid release manifest"));
+    }
+    if semver::Version::parse(&decoded.version).is_err() {
+        return Err(invalid(
+            "the manifest version is not a version number like 0.2.0",
+        ));
+    }
+    let usable = |a: &hive_proto::release::Artifact| {
+        a.package == Package::Full && !a.url.is_empty() && a.sha256.len() == 64
+    };
+    if !decoded.artifacts.iter().any(usable) {
+        return Err(invalid("the manifest has no full agent package"));
+    }
+    Ok(decoded)
+}
+
+fn artifact_platform(target: &str) -> Option<Platform> {
+    if target.contains("-linux-") {
+        Some(Platform::Linux)
+    } else if target.contains("-windows-") {
+        Some(Platform::Windows)
+    } else if target.contains("-apple-darwin") {
+        Some(Platform::Macos)
+    } else {
+        None
+    }
+}
+
+/// From the desk's device list: every live C goes into the last batch by name (the desk
+/// counts only main-network devices in percentages, and a B can only hand an update to a
+/// C the signed order names), and every canary must have a package for its platform, or
+/// the rollout would wait forever on a device that never updates.
+pub fn rollout_targets(
+    devices: &[DeviceView],
+    canary: &[DeviceId],
+    manifest: &ReleaseManifest,
+) -> anyhow::Result<RolloutTargets> {
+    use hive_proto::device::DeviceStatus;
+    let has = |platform: Platform, package: Package| {
+        manifest
+            .artifacts
+            .iter()
+            .any(|a| a.package == package && artifact_platform(&a.target) == Some(platform))
+    };
+    let mut t = RolloutTargets::default();
+    for id in canary {
+        let Some(d) = devices.iter().find(|d| &d.device_id == id) else {
+            return Err(invalid(format!("canary {id} is not a known device")));
+        };
+        if matches!(d.status, DeviceStatus::Revoked | DeviceStatus::Pending) {
+            return Err(invalid(format!("canary {id} is not an active device")));
+        }
+        let package = if d.role == Role::C {
+            Package::Compact
+        } else {
+            Package::Full
+        };
+        match d.platform {
+            p @ (Platform::Linux | Platform::Windows | Platform::Macos) => {
+                if !has(p, package) {
+                    return Err(invalid(format!(
+                        "the manifest has no {package:?} package for canary {id} ({p:?})"
+                    )));
+                }
+            }
+            _ => t
+                .warnings
+                .push(format!("金丝雀 {id} 的平台未知，请确认清单里有它能用的包")),
+        }
+    }
+    let compact = manifest
+        .artifacts
+        .iter()
+        .any(|a| a.package == Package::Compact);
+    for d in devices {
+        let live = matches!(d.status, DeviceStatus::Active | DeviceStatus::Disconnected);
+        if d.role != Role::C || d.manager.is_none() || !live || canary.contains(&d.device_id) {
+            continue;
+        }
+        if compact {
+            t.lines.push(d.device_id.clone());
+        } else {
+            t.lines_without_package.push(d.device_id.clone());
+        }
+    }
+    t.lines.sort();
+    t.lines.dedup();
+    Ok(t)
+}
+
+/// Build and sign a `RolloutOrder` for a signed release manifest (A only): the canary
+/// batch, then [`ROLLOUT_BATCHES`]; the last batch also names `lines` (C devices).
 pub fn build_rollout_order(
     agent: &Agent,
     manifest: &Signed<ReleaseManifest>,
     canary: Vec<DeviceId>,
+    lines: Vec<DeviceId>,
     wait_secs: u64,
 ) -> anyhow::Result<(RolloutOrder, Signed<RolloutOrder>)> {
     let (id, me) = require_role(agent, &[Role::A])?;
+    if canary.is_empty() {
+        return Err(invalid(
+            "name at least one canary device: it gets the update first and must stay healthy before the next batch",
+        ));
+    }
     if wait_secs > i64::MAX as u64 {
-        return Err(crate::dispatch::err(ErrorCode::Invalid, "wait_secs is too large").into());
+        return Err(invalid("wait_secs is too large"));
     }
-    let decoded = match agent.update_key.as_ref() {
-        Some(key) => verify_by(manifest, key).map_err(|_| {
-            crate::dispatch::err(
-                ErrorCode::Invalid,
-                "manifest signature does not match the update key",
-            )
-        })?,
-        None => manifest
-            .decode_unverified()
-            .map_err(|_| crate::dispatch::err(ErrorCode::Invalid, "invalid release manifest"))?,
-    };
-    if decoded.v != hive_proto::PROTO_VERSION || decoded.version.trim().is_empty() {
-        return Err(crate::dispatch::err(ErrorCode::Invalid, "invalid release manifest").into());
-    }
+    let decoded = open_manifest(agent, manifest)?;
     let payload = manifest
         .payload_bytes()
-        .map_err(|_| crate::dispatch::err(ErrorCode::Invalid, "invalid release manifest"))?;
-    let stages = if canary.is_empty() {
-        vec![RolloutStage {
+        .map_err(|_| invalid("invalid release manifest"))?;
+    let mut stages = vec![RolloutStage {
+        devices: canary,
+        percent: 0,
+        wait_secs: 0,
+    }];
+    for percent in ROLLOUT_BATCHES {
+        stages.push(RolloutStage {
             devices: vec![],
-            percent: 100,
-            wait_secs: 0,
-        }]
-    } else {
-        vec![
-            RolloutStage {
-                devices: canary,
-                percent: 0,
-                wait_secs: 0,
-            },
-            RolloutStage {
-                devices: vec![],
-                percent: 100,
-                wait_secs,
-            },
-        ]
-    };
+            percent,
+            wait_secs,
+        });
+    }
+    if let Some(last) = stages.last_mut() {
+        last.devices = lines;
+    }
     let order = RolloutOrder {
         v: hive_proto::PROTO_VERSION,
         id: hive_crypto::new_nonce(),
@@ -551,19 +668,41 @@ pub fn build_rollout_order(
 }
 
 /// `hive update push` → sign a rollout order and send `rollout.start` to the front desk.
+/// `replace` supersedes a rollout that is still in progress (otherwise the desk refuses).
 pub async fn start_rollout(
     agent: &Arc<Agent>,
     manifest: Signed<ReleaseManifest>,
     canary: Vec<DeviceId>,
     wait_secs: u64,
+    replace: bool,
 ) -> anyhow::Result<RolloutStarted> {
-    let (order, signed) = build_rollout_order(agent, &manifest, canary, wait_secs)?;
+    require_role(agent, &[Role::A])?;
+    let decoded = open_manifest(agent, &manifest)?;
+    let (status, body) = agent.desk.ui_query("/ui/v1/devices").await.map_err(|_| {
+        crate::dispatch::err(
+            ErrorCode::Unavailable,
+            "could not read the device list from the front desk",
+        )
+    })?;
+    let devices: Vec<DeviceView> = (status == 200)
+        .then(|| serde_json::from_value(body).ok())
+        .flatten()
+        .ok_or_else(|| {
+            crate::dispatch::err(
+                ErrorCode::Unavailable,
+                "could not read the device list from the front desk",
+            )
+        })?;
+    let targets = rollout_targets(&devices, &canary, &decoded)?;
+    let (order, signed) =
+        build_rollout_order(agent, &manifest, canary, targets.lines.clone(), wait_secs)?;
     let d = crate::outgoing::to_desk(
         agent,
         Action::RolloutStart,
         &RolloutStartParams {
             manifest,
             order: signed,
+            replace,
         },
     )
     .await?;
@@ -580,11 +719,14 @@ pub async fn start_rollout(
         Some(&order.issuer),
         None,
         format!("started rollout {} for {}", order.id, order.version),
-        serde_json::json!({ "order_id": order.id, "version": order.version }),
+        serde_json::json!({ "order_id": order.id, "version": order.version, "replace": replace }),
     );
     Ok(RolloutStarted {
         order_id: order.id,
         version: order.version,
+        lines: targets.lines,
+        lines_without_package: targets.lines_without_package,
+        warnings: targets.warnings,
         result: d.result,
     })
 }

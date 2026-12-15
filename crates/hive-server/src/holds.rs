@@ -30,6 +30,8 @@ pub enum Outcome {
     Applied,
     Held(u64),
     Incompatible(Vec<String>),
+    /// Refused because of the current state; the text is safe to show (no secrets).
+    Conflict(String),
 }
 
 /// Pending holds, oldest first, projected into `HeldItem` (no signed docs, signatures or secrets).
