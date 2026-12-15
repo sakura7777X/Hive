@@ -20,7 +20,7 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{Parser, Subcommand};
 use hive_crypto::{DeviceKey, sha256_hex, verify_by};
 use hive_proto::PublicKey;
-use hive_proto::release::{Artifact, Package, ReleaseManifest};
+use hive_proto::release::{Artifact, CliArtifact, Package, ReleaseManifest};
 use hive_proto::signed::Signed;
 use zeroize::Zeroizing;
 
@@ -55,7 +55,7 @@ enum Cmd {
         /// Where devices download the files from (the file name is appended).
         #[arg(long)]
         base_url: String,
-        /// `<target>:<full|compact|desktop|easytier>:<path>`, repeatable.
+        /// `<target>:<full|compact|desktop|easytier|cli>:<path>`, repeatable.
         #[arg(long = "artifact", required = true)]
         artifacts: Vec<String>,
         /// Unix time to record (default: now).
@@ -106,7 +106,16 @@ fn main() -> Result<()> {
             dir,
         } => {
             let m = verify(&manifest, &pubkey, dir.as_deref())?;
-            println!("OK: {} ({} artifacts)", m.version, m.artifacts.len());
+            if m.cli.is_empty() {
+                println!("OK: {} ({} artifacts)", m.version, m.artifacts.len());
+            } else {
+                println!(
+                    "OK: {} ({} artifacts, {} cli)",
+                    m.version,
+                    m.artifacts.len(),
+                    m.cli.len()
+                );
+            }
             Ok(())
         }
     }
@@ -179,6 +188,7 @@ fn manifest(
     );
     let base = base_url.trim_end_matches('/');
     let mut artifacts = Vec::new();
+    let mut cli = Vec::new();
     for spec in specs {
         let mut parts = spec.splitn(3, ':');
         let (Some(target), Some(pkg), Some(path)) = (parts.next(), parts.next(), parts.next())
@@ -191,13 +201,25 @@ fn manifest(
             .file_name()
             .and_then(|n| n.to_str())
             .context("artifact path has no file name")?;
-        artifacts.push(Artifact {
-            target: target.to_string(),
-            package: package(pkg)?,
-            url: format!("{base}/{name}"),
-            sha256: sha256_hex(&bytes),
-            size: bytes.len() as u64,
-        });
+        let url = format!("{base}/{name}");
+        let sha256 = sha256_hex(&bytes);
+        let size = bytes.len() as u64;
+        if pkg == "cli" {
+            cli.push(CliArtifact {
+                target: target.to_string(),
+                url,
+                sha256,
+                size,
+            });
+        } else {
+            artifacts.push(Artifact {
+                target: target.to_string(),
+                package: package(pkg)?,
+                url,
+                sha256,
+                size,
+            });
+        }
     }
     Ok(ReleaseManifest {
         v: 1,
@@ -206,8 +228,18 @@ fn manifest(
         easytier_version: easytier.to_string(),
         notes: notes.to_string(),
         artifacts,
-        cli: Vec::new(),
+        cli,
     })
+}
+
+fn verify_file(dir: &Path, url: &str, sha256: &str, size: u64) -> Result<()> {
+    let name = url.rsplit('/').next().unwrap_or_default();
+    let bytes = std::fs::read(dir.join(name)).with_context(|| format!("missing {name}"))?;
+    ensure!(
+        sha256_hex(&bytes) == sha256 && bytes.len() as u64 == size,
+        "{name} does not match the manifest"
+    );
+    Ok(())
 }
 
 fn verify(manifest: &Path, pubkey: &str, dir: Option<&Path>) -> Result<ReleaseManifest> {
@@ -216,12 +248,10 @@ fn verify(manifest: &Path, pubkey: &str, dir: Option<&Path>) -> Result<ReleaseMa
     let m = verify_by(&signed, &key).context("signature does not verify with this key")?;
     if let Some(dir) = dir {
         for a in &m.artifacts {
-            let name = a.url.rsplit('/').next().unwrap_or_default();
-            let bytes = std::fs::read(dir.join(name)).with_context(|| format!("missing {name}"))?;
-            ensure!(
-                sha256_hex(&bytes) == a.sha256 && bytes.len() as u64 == a.size,
-                "{name} does not match the manifest"
-            );
+            verify_file(dir, &a.url, &a.sha256, a.size)?;
+        }
+        for c in &m.cli {
+            verify_file(dir, &c.url, &c.sha256, c.size)?;
         }
     }
     Ok(m)
@@ -263,5 +293,47 @@ mod tests {
         std::fs::write(&file, b"tampered").unwrap();
         assert!(verify(&out, &pubkey, Some(dir.path())).is_err());
         assert!(manifest("v0.2", "2.6.4", "", "x", &[], 1).is_err());
+    }
+
+    #[test]
+    fn sign_and_verify_cli_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("hive-agent-x86_64-unknown-linux-musl");
+        let cli = dir.path().join("hive-x86_64-unknown-linux-musl");
+        std::fs::write(&agent, b"agent-binary").unwrap();
+        std::fs::write(&cli, b"cli-binary").unwrap();
+        let key = DeviceKey::generate();
+        let m = manifest(
+            "0.1.4",
+            "2.6.4",
+            "with cli",
+            "https://example.test/releases/v0.1.4/",
+            &[
+                format!("x86_64-unknown-linux-musl:full:{}", agent.display()),
+                format!("x86_64-unknown-linux-musl:cli:{}", cli.display()),
+            ],
+            42,
+        )
+        .unwrap();
+        assert_eq!(m.artifacts.len(), 1);
+        assert_eq!(m.cli.len(), 1);
+        assert_eq!(m.cli[0].target, "x86_64-unknown-linux-musl");
+        assert_eq!(
+            m.cli[0].url,
+            "https://example.test/releases/v0.1.4/hive-x86_64-unknown-linux-musl"
+        );
+        assert_eq!(m.cli[0].size, b"cli-binary".len() as u64);
+        assert_eq!(m.cli[0].sha256, sha256_hex(b"cli-binary"));
+
+        let out = dir.path().join("manifest.json");
+        std::fs::write(&out, serde_json::to_vec(&key.sign(&m)).unwrap()).unwrap();
+        let pubkey = key.public().to_string();
+        assert_eq!(verify(&out, &pubkey, Some(dir.path())).unwrap(), m);
+
+        // Tampering with or removing the CLI file must fail --dir verification.
+        std::fs::write(&cli, b"tampered-cli").unwrap();
+        assert!(verify(&out, &pubkey, Some(dir.path())).is_err());
+        std::fs::remove_file(&cli).unwrap();
+        assert!(verify(&out, &pubkey, Some(dir.path())).is_err());
     }
 }
