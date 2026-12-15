@@ -49,6 +49,11 @@ fn desktop_ready(window: Option<(u8, u8)>, hour: Option<u8>, idle: Option<u64>) 
         }
 }
 
+/// Some cloud sandboxes set these variables to nothing: that is no desktop.
+fn names_a_screen(var: Option<std::ffi::OsString>) -> bool {
+    var.is_some_and(|v| !v.is_empty())
+}
+
 pub(crate) fn eligible(agent: &Agent) -> bool {
     if !agent
         .calm
@@ -58,8 +63,8 @@ pub(crate) fn eligible(agent: &Agent) -> bool {
         return false;
     }
     let desktop = cfg!(any(windows, target_os = "macos"))
-        || std::env::var_os("DISPLAY").is_some()
-        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || names_a_screen(std::env::var_os("DISPLAY"))
+        || names_a_screen(std::env::var_os("WAYLAND_DISPLAY"))
         || agent
             .ui_subscribers
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -170,6 +175,13 @@ pub(crate) fn user_idle_secs() -> Option<u64> {
 mod tests {
     use super::*;
     use crate::agent::BusyCounters;
+
+    #[test]
+    fn an_empty_display_variable_is_no_desktop() {
+        assert!(names_a_screen(Some(":0".into())));
+        assert!(!names_a_screen(Some("".into())));
+        assert!(!names_a_screen(None));
+    }
 
     #[test]
     fn idle_requires_continuous_samples_and_desktop_permission() {
