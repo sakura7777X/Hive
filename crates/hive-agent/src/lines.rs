@@ -281,6 +281,68 @@ pub async fn remove(agent: &Arc<Agent>, c: &DeviceId) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Mark any non-removed private lines whose C badge is revoked as `removed`.
+/// Returns whether any line was removed.
+pub(crate) fn mark_revoked(agent: &Agent) -> bool {
+    if agent.identity().and_then(|i| i.role()) != Some(Role::B) {
+        return false;
+    }
+    let lines = list(agent);
+    if lines.is_empty() {
+        return false;
+    }
+    let revoked: Vec<DeviceId> = {
+        let Ok(set) = agent.revocations.read() else {
+            return false;
+        };
+        lines
+            .into_iter()
+            .filter(|line| {
+                line.c_chain
+                    .as_ref()
+                    .and_then(|chain| chain.leaf())
+                    .and_then(|leaf| leaf.decode_unverified().ok())
+                    .is_some_and(|body| set.is_revoked(&body))
+            })
+            .map(|line| line.c)
+            .collect()
+    };
+    if revoked.is_empty() {
+        return false;
+    }
+    let mut removed = false;
+    for c in revoked {
+        match agent.store.with(|cn| {
+            cn.execute(
+                "UPDATE clines SET state = 'removed' WHERE c = ?1 AND state != 'removed'",
+                params![c.as_str()],
+            )
+        }) {
+            Ok(n) if n > 0 => {
+                tracing::info!("removed revoked client line {c}");
+                removed = true;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("could not mark revoked client line {c} removed: {e}"),
+        }
+    }
+    removed
+}
+
+/// Take down any private lines whose C is in the revocation list, update the road,
+/// and re-report lines (without sending another revocation).
+pub(crate) async fn drop_revoked(agent: &Agent) {
+    if !mark_revoked(agent) {
+        return;
+    }
+    if let Some(id) = agent.identity()
+        && let Err(e) = agent.apply_networks(id.device_id.as_str(), None).await
+    {
+        tracing::warn!("could not update road after removing revoked client: {e}");
+    }
+    refresh(agent);
+}
+
 fn bad(status: StatusCode, msg: &str) -> Response {
     // The C treats a typed answer as final unless it says "try again later", so a B that is
     // still starting (503) must not call that "forbidden".

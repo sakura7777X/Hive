@@ -35,6 +35,7 @@ fn release(version: &str) -> ReleaseManifest {
                 sha256: hive_crypto::sha256_hex(b""),
             })
             .to_vec(),
+        cli: vec![],
     }
 }
 

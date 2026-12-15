@@ -681,6 +681,7 @@ async fn update_push_handles_local_manifest_canary_wait_replace_json_and_non_htt
         easytier_version: "2.6.4".into(),
         notes: "bugfix".into(),
         artifacts: vec![],
+        cli: vec![],
     });
     let manifest_json = serde_json::to_value(&manifest).unwrap();
     std::fs::write(

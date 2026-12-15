@@ -245,14 +245,28 @@ async fn apply_welcome(agent: &Agent, hostname: &str, welcome: ServerFrame) -> a
             restores,
             ..
         } => {
-            apply_revocations(agent, &revocations, &restores);
+            store_revocations(agent, &revocations, &restores);
+            #[cfg(feature = "manage")]
+            let pruned = crate::lines::mark_revoked(agent);
             agent.directory.set_desk(directory);
             agent.save_directory();
-            if !assignments.is_empty()
-                && let Err(e) = agent.apply_networks(hostname, Some(assignments)).await
-            {
-                tracing::warn!("road config from the desk was refused: {e}");
+            let applied = !assignments.is_empty()
+                && match agent.apply_networks(hostname, Some(assignments)).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!("road config from the desk was refused: {e}");
+                        false
+                    }
+                };
+            #[cfg(feature = "manage")]
+            if pruned {
+                if !applied && let Err(e) = agent.apply_networks(hostname, None).await {
+                    tracing::warn!("could not update road after removing revoked client: {e}");
+                }
+                crate::lines::refresh(agent);
             }
+            #[cfg(not(feature = "manage"))]
+            let _ = applied;
             Ok(())
         }
         ServerFrame::Error { code, .. } => anyhow::bail!("desk refused us: {code:?}"),
@@ -395,7 +409,7 @@ where
     anyhow::bail!("connection closed")
 }
 
-fn apply_revocations(
+fn store_revocations(
     agent: &Agent,
     notices: &[hive_proto::revocation::RevocationNotice],
     restores: &[Signed<hive_proto::revocation::Restore>],
@@ -421,6 +435,16 @@ fn apply_revocations(
     if changed {
         agent.save_revocations();
     }
+}
+
+async fn apply_revocations(
+    agent: &Agent,
+    notices: &[hive_proto::revocation::RevocationNotice],
+    restores: &[Signed<hive_proto::revocation::Restore>],
+) {
+    store_revocations(agent, notices, restores);
+    #[cfg(feature = "manage")]
+    crate::lines::drop_revoked(agent).await;
 }
 
 /// How long EasyTier may take to come up with a new config before we stop waiting to
@@ -477,7 +501,7 @@ async fn handle_frame(agent: Arc<Agent>, tx: mpsc::Sender<DeviceFrame>, frame: S
         ServerFrame::Revocations {
             revocations,
             restores,
-        } => apply_revocations(&agent, &revocations, &restores),
+        } => apply_revocations(&agent, &revocations, &restores).await,
         ServerFrame::Deliver {
             relay_id,
             letter,
@@ -1036,5 +1060,295 @@ mod tests {
             ws_url("http://127.0.0.1:8080"),
             "ws://127.0.0.1:8080/api/v1/device/ws"
         );
+    }
+
+    #[cfg(feature = "manage")]
+    async fn setup_b_with_two_cs(
+        dir: &std::path::Path,
+    ) -> (
+        Arc<Agent>,
+        hive_crypto::DeviceKey,
+        hive_proto::badge::BadgeChain,
+        hive_proto::DeviceId,
+        hive_proto::badge::BadgeChain,
+        hive_proto::DeviceId,
+        hive_proto::badge::BadgeChain,
+    ) {
+        use hive_crypto::issue::{IssuerKey, issue_badge};
+        use hive_proto::badge::{BadgeBody, HolderKind, Issuer, default_validity_secs};
+        use hive_proto::ids::Role;
+        use hive_proto::invite::{C_INVITE_CODE_PREFIX, CInviteCode};
+        use hive_proto::signed::decode_code;
+
+        let root = hive_crypto::RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+        let a_key = hive_crypto::DeviceKey::generate();
+        let a_id: hive_proto::DeviceId = "admin-a".parse().unwrap();
+        let a_chain = issue_badge(
+            IssuerKey::Root(&root),
+            BadgeBody {
+                v: 1,
+                device_id: a_id.clone(),
+                name: "admin-a".into(),
+                role: Role::A,
+                manager: None,
+                holder: HolderKind::Agent,
+                pubkey: a_key.public(),
+                enc_pubkey: None,
+                issuer: Issuer::Root,
+                issued_at: crate::now() - 60,
+                valid_until: crate::now() + default_validity_secs(Role::A),
+                serial: hive_crypto::new_serial(),
+            },
+        )
+        .unwrap();
+
+        let b = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.join("b")),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut b_id_obj = crate::identity::Identity::create(
+            &b.paths,
+            "manager-b".parse().unwrap(),
+            "manager-b".into(),
+        )
+        .unwrap();
+        b_id_obj.root = Some(root.public());
+        let b_chain = issue_badge(
+            IssuerKey::Device {
+                key: &a_key,
+                chain: &a_chain,
+            },
+            BadgeBody {
+                v: 1,
+                device_id: b_id_obj.device_id.clone(),
+                name: "manager-b".into(),
+                role: Role::B,
+                manager: None,
+                holder: HolderKind::Agent,
+                pubkey: b_id_obj.key.public(),
+                enc_pubkey: Some(b_id_obj.enc.public()),
+                issuer: Issuer::Device(a_id),
+                issued_at: crate::now() - 60,
+                valid_until: crate::now() + default_validity_secs(Role::B),
+                serial: hive_crypto::new_serial(),
+            },
+        )
+        .unwrap();
+        b_id_obj
+            .install_chain(b_chain.clone(), &Default::default(), crate::now())
+            .unwrap();
+        b.set_identity(b_id_obj.clone());
+        b.apply_networks(
+            b_id_obj.device_id.as_str(),
+            Some(vec![crate::lifecycle_tests::main_road(1)]),
+        )
+        .await
+        .unwrap();
+
+        let mut cs = Vec::new();
+        for name in ["c-one", "c-two"] {
+            let code = crate::lines::add(&b, name).await.unwrap();
+            let inv: CInviteCode = decode_code(C_INVITE_CODE_PREFIX, &code).unwrap();
+            let c_key = hive_crypto::DeviceKey::generate();
+            let c_enc = hive_crypto::EncKey::generate();
+            let c_chain = issue_badge(
+                IssuerKey::Device {
+                    key: &b_id_obj.key,
+                    chain: &b_chain,
+                },
+                BadgeBody {
+                    v: 1,
+                    device_id: inv.device_id.clone(),
+                    name: name.into(),
+                    role: Role::C,
+                    manager: Some(b_id_obj.device_id.clone()),
+                    holder: HolderKind::Agent,
+                    pubkey: c_key.public(),
+                    enc_pubkey: Some(c_enc.public()),
+                    issuer: Issuer::Device(b_id_obj.device_id.clone()),
+                    issued_at: crate::now() - 60,
+                    valid_until: crate::now() + default_validity_secs(Role::C),
+                    serial: hive_crypto::new_serial(),
+                },
+            )
+            .unwrap();
+            let commit =
+                crate::lines::commit_badge(&b, &inv.invite_id, &inv.device_id, &c_chain).unwrap();
+            assert_eq!(commit, crate::lines::Commit::Saved);
+            cs.push((inv.device_id, c_chain));
+        }
+        let (c1, c1_chain) = cs.remove(0);
+        let (c2, c2_chain) = cs.remove(0);
+        (b, a_key, a_chain, c1, c1_chain, c2, c2_chain)
+    }
+
+    #[cfg(feature = "manage")]
+    fn revoke_notice(
+        a_key: &hive_crypto::DeviceKey,
+        a_chain: &hive_proto::badge::BadgeChain,
+        target: &hive_proto::badge::BadgeChain,
+    ) -> hive_proto::revocation::RevocationNotice {
+        let leaf = target.leaf().unwrap().decode_unverified().unwrap();
+        let a_id = a_chain
+            .leaf()
+            .unwrap()
+            .decode_unverified()
+            .unwrap()
+            .device_id;
+        let rev = hive_proto::revocation::Revocation {
+            v: 1,
+            id: hive_crypto::new_nonce(),
+            target_device: leaf.device_id,
+            target_pubkey: leaf.pubkey,
+            target_role: leaf.role,
+            target_manager: leaf.manager,
+            reason: "revoked by A".into(),
+            issuer: hive_proto::badge::Issuer::Device(a_id),
+            issued_at: crate::now(),
+        };
+        hive_proto::revocation::RevocationNotice {
+            revocation: a_key.sign(&rev),
+            issuer_chain: a_chain.clone(),
+        }
+    }
+
+    #[cfg(feature = "manage")]
+    #[tokio::test]
+    async fn revocation_removes_only_revoked_c_line_and_re_reports() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let (b, a_key, a_chain, c1, c1_chain, c2, _c2_chain) =
+            setup_b_with_two_cs(dir.path()).await;
+        let (tx, mut rx) = mpsc::channel(16);
+        b.desk.set_tx(Some(tx.clone()));
+
+        // An unrelated revocation must not restart the road or touch B's lines.
+        let other_key = hive_crypto::DeviceKey::generate();
+        let a_id = a_chain
+            .leaf()
+            .unwrap()
+            .decode_unverified()
+            .unwrap()
+            .device_id;
+        let other_chain = hive_crypto::issue::issue_badge(
+            hive_crypto::issue::IssuerKey::Device {
+                key: &a_key,
+                chain: &a_chain,
+            },
+            hive_proto::badge::BadgeBody {
+                v: 1,
+                device_id: "other-b".parse().unwrap(),
+                name: "other-b".into(),
+                role: hive_proto::ids::Role::B,
+                manager: None,
+                holder: hive_proto::badge::HolderKind::Agent,
+                pubkey: other_key.public(),
+                enc_pubkey: None,
+                issuer: hive_proto::badge::Issuer::Device(a_id),
+                issued_at: crate::now() - 60,
+                valid_until: crate::now() + 86400,
+                serial: hive_crypto::new_serial(),
+            },
+        )
+        .unwrap();
+        let applies_before = b.road.applies.load(Ordering::Relaxed);
+        handle_frame(
+            b.clone(),
+            tx.clone(),
+            ServerFrame::Revocations {
+                revocations: vec![revoke_notice(&a_key, &a_chain, &other_chain)],
+                restores: vec![],
+            },
+        )
+        .await;
+        assert_eq!(b.road.applies.load(Ordering::Relaxed), applies_before);
+        assert_eq!(crate::lines::list(&b).len(), 2);
+        assert!(rx.try_recv().is_err());
+
+        // Revoking c1 removes c1's line, keeps c2, updates the road, and re-reports without c1.
+        handle_frame(
+            b.clone(),
+            tx,
+            ServerFrame::Revocations {
+                revocations: vec![revoke_notice(&a_key, &a_chain, &c1_chain)],
+                restores: vec![],
+            },
+        )
+        .await;
+        let remaining: Vec<_> = crate::lines::list(&b).into_iter().map(|l| l.c).collect();
+        assert_eq!(remaining, vec![c2.clone()]);
+        let road_ids: Vec<_> = b.road.assignments().into_iter().map(|a| a.id).collect();
+        assert!(!road_ids.contains(&format!("cline:{c1}")), "{road_ids:?}");
+        assert!(road_ids.contains(&format!("cline:{c2}")), "{road_ids:?}");
+        assert!(road_ids.contains(&"main".to_string()), "{road_ids:?}");
+        assert_eq!(b.road.applies.load(Ordering::Relaxed), applies_before + 1);
+
+        let frames: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            !frames
+                .iter()
+                .any(|f| matches!(f, DeviceFrame::PublishRevocation { .. })),
+            "must not re-send revocation: {frames:?}"
+        );
+        let reported: Vec<_> = frames
+            .iter()
+            .filter_map(|f| match f {
+                DeviceFrame::ReportCLines { lines } => Some(lines),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reported.len(), 1, "{frames:?}");
+        let reported_ids: Vec<_> = reported[0].iter().map(|l| l.c.clone()).collect();
+        assert_eq!(reported_ids, vec![c2]);
+        b.road.stop().await;
+    }
+
+    #[cfg(feature = "manage")]
+    #[tokio::test]
+    async fn reconnect_cleans_up_already_stored_revoked_c_line() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let (b, a_key, a_chain, c1, c1_chain, c2, _c2_chain) =
+            setup_b_with_two_cs(dir.path()).await;
+        let notice = revoke_notice(&a_key, &a_chain, &c1_chain);
+
+        // Simulate the pre-fix state: revocation is already stored, yet c1's line is still active.
+        let root = b.identity().unwrap().root.unwrap();
+        assert!(
+            b.revocations
+                .write()
+                .unwrap()
+                .add_notice(&notice, &root, crate::now())
+                .unwrap()
+        );
+        b.save_revocations();
+        assert_eq!(crate::lines::list(&b).len(), 2);
+
+        let b_id = b.identity().unwrap().device_id;
+        let welcome = ServerFrame::Welcome {
+            device_id: b_id.clone(),
+            server_time: crate::now(),
+            assignments: vec![crate::lifecycle_tests::main_road(2)],
+            directory: vec![],
+            revocations: vec![notice],
+            restores: vec![],
+        };
+        apply_welcome(&b, b_id.as_str(), welcome).await.unwrap();
+
+        let (tx, mut rx) = mpsc::channel(16);
+        b.desk.set_tx(Some(tx));
+        crate::lines::refresh(&b);
+
+        let remaining: Vec<_> = crate::lines::list(&b).into_iter().map(|l| l.c).collect();
+        assert_eq!(remaining, vec![c2.clone()]);
+        let road_ids: Vec<_> = b.road.assignments().into_iter().map(|a| a.id).collect();
+        assert!(!road_ids.contains(&format!("cline:{c1}")), "{road_ids:?}");
+        assert!(road_ids.contains(&format!("cline:{c2}")), "{road_ids:?}");
+        let Some(DeviceFrame::ReportCLines { lines }) = rx.try_recv().ok() else {
+            panic!("expected ReportCLines");
+        };
+        let reported_ids: Vec<_> = lines.into_iter().map(|l| l.c).collect();
+        assert_eq!(reported_ids, vec![c2]);
+        assert!(rx.try_recv().is_err());
+        b.road.stop().await;
     }
 }

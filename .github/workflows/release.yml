@@ -159,7 +159,7 @@ jobs:
           args=()
           for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin; do
             ext=""; [ "$t" = "x86_64-pc-windows-msvc" ] && ext=".exe"
-            args+=(--artifact "$t:full:dist/hive-agent-$t$ext" --artifact "$t:compact:dist/hive-agent-compact-$t$ext")
+            args+=(--artifact "$t:full:dist/hive-agent-$t$ext" --artifact "$t:compact:dist/hive-agent-compact-$t$ext" --artifact "$t:cli:dist/hive-$t$ext")
           done
           cargo run --release --locked -q -p hive-release -- sign \
             --version "$version" --easytier 2.6.4 --base-url "$base" \

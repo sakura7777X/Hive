@@ -454,7 +454,7 @@ pub fn refresh_vps(ctx: &mut Ctx) -> Result<()> {
     }
     Ok(())
 }
-pub fn report(ctx: &mut Ctx, b: &BadgeBody, lines: Vec<CLineReport>) -> Result<()> {
+pub fn report(ctx: &mut Ctx, b: &BadgeBody, lines: Vec<CLineReport>) -> Result<Vec<DeviceId>> {
     ensure!(b.role == Role::B);
     for mut d in Device::all(ctx.db)? {
         if d.badge.manager.as_ref() == Some(&b.device_id) {
@@ -463,8 +463,17 @@ pub fn report(ctx: &mut Ctx, b: &BadgeBody, lines: Vec<CLineReport>) -> Result<(
         }
     }
     let mut seen = HashSet::new();
+    let mut registered = Vec::new();
     for line in lines {
-        let c = ctx.app.verify(&line.c_chain)?.leaf;
+        // Verify the chain without revocations first so a forged entry (wrong manager,
+        // mismatched id, invalid name) still rejects the entire report even if revoked.
+        let v = hive_crypto::verify_chain(
+            &line.c_chain,
+            &ctx.app.config.root_pubkey,
+            now(),
+            &hive_crypto::RevocationSet::new(),
+        )?;
+        let c = v.leaf;
         ensure!(
             c.role == Role::C
                 && c.manager.as_ref() == Some(&b.device_id)
@@ -472,16 +481,29 @@ pub fn report(ctx: &mut Ctx, b: &BadgeBody, lines: Vec<CLineReport>) -> Result<(
                 && c.holder == HolderKind::Agent
         );
         ensure!(
-            seen.insert(line.c)
+            seen.insert(line.c.clone())
                 && (1..=128).contains(&line.network_name.len())
                 && line
                     .network_name
                     .bytes()
                     .all(|v| v.is_ascii_alphanumeric() || matches!(v, b'-' | b'_'))
         );
+        let (issuer_revoked, leaf_revoked) = {
+            let set = ctx.app.revocations.lock().unwrap();
+            (
+                v.issuers.iter().any(|i| set.is_revoked(i)),
+                set.is_revoked(&c),
+            )
+        };
+        ensure!(!issuer_revoked);
+        if leaf_revoked {
+            tracing::warn!("skipping revoked client {} in line report", c.device_id);
+            continue;
+        }
         let mut d = Device::register(ctx, c, line.c_chain)?;
         d.line = Some(line.network_name);
         d.save(ctx)?;
+        registered.push(line.c);
     }
     refresh_vps(ctx)?;
     ctx.audit(
@@ -489,5 +511,6 @@ pub fn report(ctx: &mut Ctx, b: &BadgeBody, lines: Vec<CLineReport>) -> Result<(
         Some(&b.device_id),
         None,
         "Private lines reported",
-    )
+    )?;
+    Ok(registered)
 }
