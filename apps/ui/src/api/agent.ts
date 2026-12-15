@@ -4,6 +4,7 @@ import type {
   ActivityPage,
   DeviceDetail,
   DeviceView,
+  FallbackMode,
   FileListing,
   FolderRef,
   GrantList,
@@ -12,6 +13,7 @@ import type {
   LocalSettings,
   LocalStatus,
   MetricsPoint,
+  NetworkView,
   ProcessInfo,
   PutResult,
   RequestKind,
@@ -62,6 +64,7 @@ export class AgentBackend implements Backend {
 
   me = () => this.get<Viewer>("/me");
   summary = () => this.get<Summary>("/summary");
+  network = () => this.get<NetworkView>("/network");
   devices = () => this.get<DeviceView[]>("/devices");
   device = (id: string) => this.get<DeviceDetail>(`/devices/${encodeURIComponent(id)}`);
   metrics = (id: string, range: "24h" | "30d") => this.get<MetricsPoint[]>(`/devices/${encodeURIComponent(id)}/metrics?range=${range}`);
@@ -78,6 +81,7 @@ export class AgentBackend implements Backend {
 
   setMeta = (device: string, patch: MetaPatch) => this.send<void>("POST", `/devices/${encodeURIComponent(device)}/meta`, { device, ...patch });
   rekey = (admission?: RoadAdmission) => this.send<RekeyAnswer>("POST", "/road/rekey", admission ? { admission } : {});
+  setFallback = (mode: FallbackMode) => this.send<void>("POST", "/road/fallback", { mode });
   ps = (device: string, limit = 60) => this.send<ProcessInfo[]>("POST", `/devices/${encodeURIComponent(device)}/ps`, { limit });
   listFiles = (device: string, folder: FolderRef, path = "") =>
     this.get<FileListing>(`/devices/${encodeURIComponent(device)}/files?${folderQuery(folder)}&path=${encodeURIComponent(path)}`);

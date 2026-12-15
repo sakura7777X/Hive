@@ -1,6 +1,6 @@
 /**
  * Development only: flip the sample data between the normal demo, the realistic worst case,
- * no devices and one device (break-ui), and between the app and the two screens before it
+ * no devices, one device (break-ui) and two other days on the network, and between the app and the two screens before it
  * (web login, desktop first run) and the compact app. Kept plain on purpose — it is not part of the design.
  */
 const STATES = [
@@ -8,6 +8,8 @@ const STATES = [
   ["worst", "Worst case"],
   ["empty", "Empty"],
   ["one", "One"],
+  ["direct", "All direct"],
+  ["fallback", "Fallback on"],
 ] as const;
 
 const SCREENS = [

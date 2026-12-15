@@ -9,6 +9,7 @@ import type {
   Capability,
   DeviceDetail,
   DeviceView,
+  FallbackMode,
   FileListing,
   FolderRef,
   GrantList,
@@ -17,6 +18,7 @@ import type {
   LocalSettings,
   LocalStatus,
   MetricsPoint,
+  NetworkView,
   ProcessInfo,
   PutResult,
   RequestKind,
@@ -73,6 +75,7 @@ export interface Backend {
   readonly kind: "agent" | "desk";
   me(): Promise<Viewer>;
   summary(): Promise<Summary>;
+  network(): Promise<NetworkView>;
   devices(): Promise<DeviceView[]>;
   device(id: string): Promise<DeviceDetail>;
   metrics(id: string, range: "24h" | "30d"): Promise<MetricsPoint[]>;
@@ -96,6 +99,9 @@ export interface Backend {
   /** Rekey the road now, optionally switching the admission (D-24; X or A). `held_id`: the
    * hourly limit held it for the owner. */
   rekey(admission?: RoadAdmission): Promise<RekeyAnswer>;
+  /** The standby relay: automatic, or held on or off by hand (X or A). "auto" while it is on
+   * also means "try to switch off now". */
+  setFallback(mode: FallbackMode): Promise<void>;
   /** Live events; returns an unsubscribe function. */
   subscribe(onEvent: (e: UiEvent) => void): () => void;
   local?: LocalApi;
