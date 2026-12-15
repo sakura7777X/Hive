@@ -59,10 +59,25 @@ fn verify(ctx: &Ctx, a: &BadgeBody, p: &RolloutStartParams) -> Result<RolloutOrd
 }
 pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result<Outcome> {
     let order = verify(ctx, a, &params)?;
+    // The owner's devices (X) are left out of every share of the main network before the
+    // last batch (see `tick`), so the last batch is the only place they can be reached.
+    // Orders where that goes wrong are refused when they are registered (review M-03);
+    // orders already running keep going as they are. A since 0.1.2 never writes them.
+    let last = order.stages.len() - 1;
+    ensure!(
+        order.stages[..last].iter().all(|s| s.percent == 0) || order.stages[last].percent == 100,
+        "a share of the main network before the last batch needs a last batch of 100 %"
+    );
     for (i, stage) in order.stages.iter().enumerate() {
         for id in &stage.devices {
             let d = Device::load(ctx.db, id)?;
             ensure!(!d.revoked && d.badge.holder == HolderKind::Agent);
+            // An X only prompts its owner: named in a batch others wait on, it would hold
+            // the whole rollout up.
+            ensure!(
+                i == last || d.badge.role != Role::X,
+                "the owner's devices can only be named in the last batch"
+            );
             if let Some(manager) = &d.badge.manager {
                 let b = Device::load(ctx.db, manager)?;
                 // The first batch starts now, so its C devices must be reachable through
