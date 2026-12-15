@@ -268,7 +268,14 @@ async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()
                     D::RenewBadge { chain } => enroll::renew(ctx, &sender, chain),
                     D::PublishRevocation { notice } => revocation::publish(ctx, notice, false),
                     D::PublishRestore { restore } => revocation::restore(ctx, restore),
-                    D::ReportCLines { lines } => roster::report(ctx, &sender, lines),
+                    D::ReportCLines { lines } => {
+                        roster::report(ctx, &sender, lines)?;
+                        // A C named in a rollout while its line was unknown here, or while
+                        // the B could not read it, is handed over again now that the B
+                        // reports it, as on reconnect (review M-04). Handing over twice
+                        // changes nothing on the B.
+                        rollout::tick(ctx, Some(&id))
+                    }
                     D::AssignmentApplied { id: net, revision } => {
                         roster::applied(ctx, &id, net, revision)
                     }
