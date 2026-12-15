@@ -36,7 +36,12 @@ pub struct Line {
 }
 
 pub fn list(agent: &Agent) -> Vec<Line> {
-    agent
+    try_list(agent).unwrap_or_default()
+}
+
+/// The lines, or an error when the database could not be read (which is not "no line").
+pub fn try_list(agent: &Agent) -> anyhow::Result<Vec<Line>> {
+    Ok(agent
         .store
         .with(|c| {
             let mut st = c.prepare("SELECT c, name, assignment, b_ip, c_ip, state, c_chain FROM clines WHERE state != 'removed' ORDER BY slot")?;
@@ -52,8 +57,7 @@ pub fn list(agent: &Agent) -> Vec<Line> {
                 ))
             })?;
             Ok(rows.filter_map(|r| r.ok()).collect::<Vec<_>>())
-        })
-        .unwrap_or_default()
+        })?
         .into_iter()
         .filter_map(|(c, name, a, b_ip, c_ip, state, chain)| {
             Some(Line {
@@ -66,7 +70,7 @@ pub fn list(agent: &Agent) -> Vec<Line> {
                 c_chain: chain.and_then(|s| serde_json::from_str(&s).ok()),
             })
         })
-        .collect()
+        .collect())
 }
 
 pub fn is_line(agent: &Agent, c: &DeviceId) -> bool {
@@ -305,43 +309,35 @@ pub async fn http_enroll(
     if me.role != Role::B || key.0 != req.pubkey {
         return bad(StatusCode::FORBIDDEN, "key mismatch");
     }
-    let row: Option<(String, String, i64, i64)> = agent
-        .store
-        .with(|c| {
-            c.query_row(
-                "SELECT device_id, secret, expires_at, used FROM invites WHERE id = ?1 AND kind = 'line'",
-                params![req.invite_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-        })
-        .ok()
-        .flatten();
+    // A database that cannot be read right now is "try again", never "no such code" (R-05).
+    let row: Option<(String, String, i64, i64)> = match agent.store.with(|c| {
+        c.query_row(
+            "SELECT device_id, secret, expires_at, used FROM invites WHERE id = ?1 AND kind = 'line'",
+            params![req.invite_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+    }) {
+        Ok(row) => row,
+        Err(_) => return bad(StatusCode::SERVICE_UNAVAILABLE, "try again later"),
+    };
     let Some((dev, secret, expires, used)) = row else {
         return bad(StatusCode::FORBIDDEN, "unknown code");
     };
     if dev != req.device_id.as_str() {
         return bad(StatusCode::FORBIDDEN, "proof does not match");
     }
-    let Some(line) = list(&agent).into_iter().find(|l| l.c == req.device_id) else {
+    let Ok(lines) = try_list(&agent) else {
+        return bad(StatusCode::SERVICE_UNAVAILABLE, "try again later");
+    };
+    let Some(line) = lines.into_iter().find(|l| l.c == req.device_id) else {
         return bad(StatusCode::FORBIDDEN, "no line");
     };
     if used != 0 {
         // Issued already, but the answer may have been lost on the way. The secret is gone,
         // but the caller proved this key over TLS (checked above): the key the badge was
         // issued to gets the same badge again, anyone else nothing (review E-17).
-        let same_key = line
-            .c_chain
-            .as_ref()
-            .and_then(|c| c.leaf())
-            .is_some_and(|b| {
-                b.decode_unverified()
-                    .is_ok_and(|body| body.pubkey == req.pubkey)
-            });
-        return match line.c_chain {
-            Some(c) if same_key => Json(c).into_response(),
-            _ => bad(StatusCode::FORBIDDEN, "code already used"),
-        };
+        return rehand(line.c_chain, &req.pubkey);
     }
     if !hive_crypto::proofs::check_enroll_proof(
         &secret,
@@ -373,43 +369,102 @@ pub async fn http_enroll(
     let Some(chain) = id.chain.clone() else {
         return bad(StatusCode::SERVICE_UNAVAILABLE, "no badge");
     };
-    match issue_badge(
+    let c_chain = match issue_badge(
         IssuerKey::Device {
             key: &id.key,
             chain: &chain,
         },
         body,
     ) {
-        Ok(c_chain) => {
-            crate::issuer::mark_used(&agent, &req.invite_id);
-            let _ = agent.store.with(|c| {
-                c.execute(
-                    "UPDATE clines SET c_chain = ?1, state = 'active' WHERE c = ?2",
-                    params![
-                        serde_json::to_string(&c_chain).unwrap_or_default(),
-                        req.device_id.as_str()
-                    ],
-                )
-                .map(|_| ())
-            });
-            refresh(&agent);
-            agent.audit.record(
-                AuditKind::BadgeIssue,
-                Some(&me.device_id),
-                Some(&req.device_id),
-                format!("client {} joined", line.name),
-                serde_json::Value::Null,
-            );
-            agent.notify(
-                hive_proto::ws::NotifyLevel::Info,
-                "client_joined",
-                "新的外包机已连接",
-                line.name.clone(),
-            );
-            Json(c_chain).into_response()
-        }
-        Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Ok(c_chain) => c_chain,
+        Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    match commit_badge(&agent, &req.invite_id, &req.device_id, &c_chain) {
+        Ok(Commit::Saved) => {}
+        // Another request for this code got there first (a retry racing the lost answer):
+        // the badge it saved is the answer, for the same key only (review R-02).
+        Ok(Commit::Taken(saved)) => return rehand(saved, &req.pubkey),
+        Err(_) => return bad(StatusCode::SERVICE_UNAVAILABLE, "try again later"),
     }
+    refresh(&agent);
+    agent.audit.record(
+        AuditKind::BadgeIssue,
+        Some(&me.device_id),
+        Some(&req.device_id),
+        format!("client {} joined", line.name),
+        serde_json::Value::Null,
+    );
+    agent.notify(
+        hive_proto::ws::NotifyLevel::Info,
+        "client_joined",
+        "新的外包机已连接",
+        line.name.clone(),
+    );
+    Json(c_chain).into_response()
+}
+
+/// The badge saved for this line, again — only to the key it was issued to.
+fn rehand(saved: Option<BadgeChain>, pubkey: &hive_proto::PublicKey) -> Response {
+    let same_key = saved.as_ref().and_then(|c| c.leaf()).is_some_and(|b| {
+        b.decode_unverified()
+            .is_ok_and(|body| &body.pubkey == pubkey)
+    });
+    match saved {
+        Some(c) if same_key => Json(c).into_response(),
+        _ => bad(StatusCode::FORBIDDEN, "code already used"),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Commit {
+    /// The code is used up and the badge saved, together.
+    Saved,
+    /// The code was used up already; the badge saved then (if the line still has one).
+    Taken(Option<BadgeChain>),
+}
+
+/// Use up the code and save the badge in one transaction: both happen or neither does,
+/// so a failure in between can never leave a used code without a badge to hand out again,
+/// and of two requests racing for one code only the first saves a badge (review R-02).
+pub(crate) fn commit_badge(
+    agent: &Agent,
+    invite: &hive_proto::Nonce,
+    c: &DeviceId,
+    chain: &BadgeChain,
+) -> anyhow::Result<Commit> {
+    let text = serde_json::to_string(chain)?;
+    let saved = agent.store.with(|db| {
+        let tx = db.unchecked_transaction()?;
+        let used_up = tx.execute(
+            "UPDATE invites SET used = 1, secret = '' WHERE id = ?1 AND kind = 'line' AND used = 0",
+            params![invite.as_str()],
+        )?;
+        if used_up != 1 {
+            // Dropping the transaction rolls back (nothing was written anyway).
+            let saved: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT c_chain FROM clines WHERE c = ?1 AND state != 'removed'",
+                    params![c.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            return Ok(Err(saved.flatten()));
+        }
+        let lined = tx.execute(
+            "UPDATE clines SET c_chain = ?1, state = 'active' WHERE c = ?2 AND state != 'removed'",
+            params![text, c.as_str()],
+        )?;
+        if lined != 1 {
+            // The line was removed meanwhile: keep the code unused, hand out nothing.
+            return Ok(Err(None));
+        }
+        tx.commit()?;
+        Ok(Ok(()))
+    })?;
+    Ok(match saved {
+        Ok(()) => Commit::Saved,
+        Err(text) => Commit::Taken(text.and_then(|t| serde_json::from_str(&t).ok())),
+    })
 }
 
 /// The caller supplies a hash, never a URL. Only fetch its assigned signed artifact.

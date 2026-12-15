@@ -117,6 +117,10 @@ pub struct Agent {
     pub(crate) local_bound: AtomicBool,
     pub(crate) confirmed: AtomicBool,
     pub(crate) installing: tokio::sync::Mutex<()>,
+    /// Held by the one background task that keeps asking about a waiting enrollment.
+    pub(crate) enroll_asker: tokio::sync::Mutex<()>,
+    /// Wakes that task early (a new code was entered).
+    pub(crate) enroll_kick: tokio::sync::Notify,
     pub(crate) update_ready: tokio::sync::Notify,
     pub(crate) rollback_order: Option<hive_proto::Nonce>,
     pub(crate) update_key: Option<hive_proto::PublicKey>,
@@ -186,6 +190,8 @@ impl Agent {
             local_bound: AtomicBool::new(false),
             confirmed: AtomicBool::new(false),
             installing: tokio::sync::Mutex::new(()),
+            enroll_asker: tokio::sync::Mutex::new(()),
+            enroll_kick: tokio::sync::Notify::new(),
             update_ready: tokio::sync::Notify::new(),
             rollback_order: crate::startup::rollback_order(),
             update_key: crate::update::BUILTIN_UPDATE_KEY
