@@ -191,7 +191,7 @@ async fn probe_local_api(
         .map_err(|_| "token file is not valid yet".to_string())?;
     auth.set_sensitive(true);
 
-    let url = format!("http://{addr}/ui/v1/local");
+    let url = format!("http://{addr}/ui/v1/me");
     let resp = client
         .get(&url)
         .header(reqwest::header::AUTHORIZATION, auth)
@@ -199,16 +199,22 @@ async fn probe_local_api(
         .send()
         .await
         .map_err(|_| format!("local API on {addr} not responding yet"))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "local API returned HTTP {}",
-            resp.status().as_u16()
-        ));
+    match resp.status() {
+        reqwest::StatusCode::OK => resp
+            .json::<hive_proto::ui::Viewer>()
+            .await
+            .map(|_| ())
+            .map_err(|_| "local API returned unexpected response".into()),
+        reqwest::StatusCode::CONFLICT => match resp.json::<hive_proto::envelope::ErrorBody>().await
+        {
+            Ok(body) if body.code == hive_proto::envelope::ErrorCode::Conflict => Ok(()),
+            _ => Err("local API returned unexpected response".into()),
+        },
+        reqwest::StatusCode::UNAUTHORIZED => {
+            Err("local API rejected token (HTTP 401: token not active yet)".into())
+        }
+        status => Err(format!("local API returned HTTP {}", status.as_u16())),
     }
-    resp.json::<hive_proto::ui::LocalStatus>()
-        .await
-        .map(|_| ())
-        .map_err(|_| "local API returned unexpected response".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -350,7 +356,9 @@ pub fn install(exe: &Path, config: &Path) -> anyhow::Result<()> {
             let svc = existing
                 .as_ref()
                 .ok_or_else(|| "service handle missing".to_string())?;
-            svc.stop().map(|_| ()).map_err(|e| format_win_service_error(&e))
+            svc.stop()
+                .map(|_| ())
+                .map_err(|e| format_win_service_error(&e))
         },
         |step| {
             std::thread::sleep(step);
@@ -618,6 +626,7 @@ mod tests {
         .to_string();
         server.abort();
         assert!(err.contains("HTTP 401"), "unexpected error: {err}");
+        assert!(err.contains("rejected token"), "unexpected error: {err}");
         assert!(err.contains("hive enroll"), "unexpected error: {err}");
         assert!(!err.contains(secret), "error leaked token: {err}");
     }
@@ -630,7 +639,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = axum::Router::new().route("/ui/v1/local", axum::routing::get(|| async { "ok" }));
+        let app = axum::Router::new().route("/ui/v1/me", axum::routing::get(|| async { "ok" }));
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -649,6 +658,132 @@ mod tests {
             err.contains("unexpected response"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn wait_ready_probes_me_quickly_even_when_local_status_is_slow() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let token_path = dir.path().join("local-api.token");
+        std::fs::write(&token_path, "valid-token").unwrap();
+
+        let local_hits = Arc::new(AtomicUsize::new(0));
+        let local_hits_route = local_hits.clone();
+        let app = axum::Router::new()
+            .route(
+                "/ui/v1/me",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::CONFLICT,
+                        axum::Json(hive_proto::envelope::ErrorBody {
+                            code: hive_proto::envelope::ErrorCode::Conflict,
+                            message: "not set up".into(),
+                        }),
+                    )
+                }),
+            )
+            .route(
+                "/ui/v1/local",
+                axum::routing::get(move || {
+                    let hits = local_hits_route.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        "slow"
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let started = Instant::now();
+        let result = wait_for_local_api(
+            &token_path,
+            addr,
+            Duration::from_secs(3),
+            Duration::from_millis(25),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        server.abort();
+
+        assert!(result.is_ok(), "expected ready, got: {result:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "readiness probe took too long: {elapsed:?}"
+        );
+        assert_eq!(
+            local_hits.load(Ordering::SeqCst),
+            0,
+            "/ui/v1/local must not be called by readiness probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_ready_accepts_enrolled_me_200_and_reports_distinct_failures() {
+        // 1) Enrolled agent returning 200 Viewer is ready.
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let [agent, _] = crate::agent::test_pair(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token_path = agent.paths.local_token();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, crate::local_api::router(agent)).await;
+        });
+        wait_for_local_api(
+            &token_path,
+            addr,
+            Duration::from_secs(5),
+            Duration::from_millis(25),
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        // 2) Service not responding reports connection failure.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let err = wait_for_local_api(
+            &token_path,
+            closed_addr,
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("not responding yet"),
+            "unexpected error: {err}"
+        );
+
+        // 3) Other HTTP status (e.g. 503) is reported distinctly.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/ui/v1/me",
+            axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let err = wait_for_local_api(
+            &token_path,
+            err_addr,
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        server.abort();
+        assert!(err.contains("HTTP 503"), "unexpected error: {err}");
     }
 
     #[test]
