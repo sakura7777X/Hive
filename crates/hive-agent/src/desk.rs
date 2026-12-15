@@ -630,23 +630,32 @@ async fn handle_frame(agent: Arc<Agent>, tx: mpsc::Sender<DeviceFrame>, frame: S
 
 /// Heartbeats every 30 s, also forwarded by a B for its Cs (see `lines`).
 ///
-/// The road is checked every `ROAD_CHECK_SECS`; when the set of devices we can reach (or
-/// the relays we hang on) changes, the heartbeat goes out at once, so the desk can switch
-/// the standby relay within seconds instead of waiting for the next beat (plan §7.3).
+/// The road is checked with every beat, and every `ROAD_CHECK_SECS` while things move; when
+/// the set of devices we can reach (or the relays we hang on) changes, the heartbeat goes out
+/// at once, so the desk can switch the standby relay without waiting for the next beat (plan
+/// §7.3). It is not checked that often all the time: each look costs about a second of CPU,
+/// which alone throttled a small server (2026-12-16).
 pub async fn heartbeat_loop(agent: Arc<Agent>) {
     use hive_proto::limits::{HEARTBEAT_SECS, ROAD_CHECK_SECS};
     let mut sampler = crate::heartbeat::Sampler::new(&agent.paths.shelves);
     let mut tick = tokio::time::interval(Duration::from_secs(ROAD_CHECK_SECS));
     let mut last_sent: Option<tokio::time::Instant> = None;
     let mut last_sig = String::new();
+    let mut moved = tokio::time::Instant::now();
     loop {
-        tokio::select! {
-            _ = tick.tick() => {}
-            _ = agent.road.probe_changed() => {}
+        let probed = tokio::select! {
+            _ = tick.tick() => false,
+            _ = agent.road.probe_changed() => true,
+        };
+        let due = last_sent.is_none_or(|t| t.elapsed() >= Duration::from_secs(HEARTBEAT_SECS));
+        if !due && !probed && moved.elapsed() >= CALM_AFTER {
+            continue;
         }
         let road = agent.road_status().await;
         let sig = reach_signature(&road);
-        let due = last_sent.is_none_or(|t| t.elapsed() >= Duration::from_secs(HEARTBEAT_SECS));
+        if sig != last_sig {
+            moved = tokio::time::Instant::now();
+        }
         if !due && sig == last_sig {
             continue;
         }
@@ -658,6 +667,9 @@ pub async fn heartbeat_loop(agent: Arc<Agent>) {
         }
     }
 }
+
+/// So long after the last change the road counts as calm and is looked at once per beat.
+const CALM_AFTER: Duration = Duration::from_secs(120);
 
 /// Which devices each network reaches and which relays it hangs on — the part of the road
 /// status that matters for the standby relay switch (latencies change all the time).

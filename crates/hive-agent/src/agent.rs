@@ -115,6 +115,8 @@ pub struct Agent {
     pub clock_skew: AtomicI64,
     pub hb_seq: AtomicU64,
     pub last_metrics: Mutex<Option<Metrics>>,
+    /// The last road status and when it was read, see [`Agent::recent_road_status`].
+    road_seen: Mutex<Option<(std::time::Instant, hive_proto::heartbeat::RoadStatus)>>,
     pub(crate) local_bound: AtomicBool,
     pub(crate) confirmed: AtomicBool,
     pub(crate) installing: tokio::sync::Mutex<()>,
@@ -224,6 +226,7 @@ impl Agent {
             clock_skew: AtomicI64::new(0),
             hb_seq: AtomicU64::new(0),
             last_metrics: Mutex::new(None),
+            road_seen: Default::default(),
             local_bound: AtomicBool::new(false),
             confirmed: AtomicBool::new(false),
             installing: tokio::sync::Mutex::new(()),
@@ -472,9 +475,28 @@ impl Agent {
         })
     }
 
-    /// Current road status (runs a few `easytier-cli` queries).
+    /// Current road status. Not cheap: it runs a few `easytier-cli` queries, and each costs
+    /// about 0.3 s of CPU time.
     pub async fn road_status(&self) -> hive_proto::heartbeat::RoadStatus {
-        self.road.status(self.vps_hostname()).await
+        let road = self.road.status(self.vps_hostname()).await;
+        *self.road_seen.lock().unwrap() = Some((std::time::Instant::now(), road.clone()));
+        road
+    }
+
+    /// The road status for showing, where a few seconds do not matter: an open window asks
+    /// for it all the time.
+    pub async fn recent_road_status(&self) -> hive_proto::heartbeat::RoadStatus {
+        use hive_proto::heartbeat::RoadMode;
+        let seen = self.road_seen.lock().unwrap().clone();
+        match seen {
+            Some((at, road))
+                if at.elapsed() < std::time::Duration::from_secs(10)
+                    && (road.mode == RoadMode::Stopped) == self.road.is_stopped() =>
+            {
+                road
+            }
+            _ => self.road_status().await,
+        }
     }
 
     /// Build this device's heartbeat.
