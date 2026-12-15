@@ -229,7 +229,7 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
             let lines = ids("lines");
             if !lines.is_empty() {
                 println!(
-                    "最后一批同时推给 {} 台专线设备（由各自的上级转交）：{}",
+                    "最后一批计划交给 {} 台专线设备的上级转交（上级离线或还没报上这条专线时，等它报上来再转交）：{}",
                     lines.len(),
                     lines.join("、")
                 );
