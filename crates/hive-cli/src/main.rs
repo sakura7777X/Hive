@@ -426,7 +426,7 @@ impl Command {
                 .await
             }
             Self::Enroll { code } => {
-                whole_code(&code)?;
+                whole_code(code)?;
                 let since = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs() as i64);
