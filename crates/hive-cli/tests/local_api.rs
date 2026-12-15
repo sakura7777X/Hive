@@ -15,6 +15,11 @@ use tokio::time::timeout;
 
 const HIVE: &str = env!("CARGO_BIN_EXE_hive");
 
+/// A whole, well-formed invite code as far as the command can tell.
+fn invite(name: &str) -> String {
+    hive_proto::signed::encode_code("HIVE1", &json!({ "name": name }))
+}
+
 struct Recorded {
     method: Method,
     uri: Uri,
@@ -127,10 +132,11 @@ fn canned(r: &Recorded, refused: &AtomicI64) -> Response {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs() as i64;
-            match r.json()["code"].as_str() {
-                Some("refused-code") => refused.store(now, Ordering::SeqCst),
-                Some("stale-code") => refused.store(now - 3600, Ordering::SeqCst),
-                _ => (),
+            let code = r.json()["code"].as_str().unwrap_or_default().to_owned();
+            if code == invite("refused") {
+                refused.store(now, Ordering::SeqCst);
+            } else if code == invite("stale") {
+                refused.store(now - 3600, Ordering::SeqCst);
             }
             return (
                 StatusCode::BAD_GATEWAY,
@@ -243,26 +249,47 @@ async fn token_overrides_and_json() {
         json!({"device_id":"x01","enrolled":true})
     );
     api.take(Method::GET, "/ui/v1/local");
-    let out = api.run(&["enroll", "example-only", "--json"], 1).await;
+    let code = invite("example-only");
+    let out = api.run(&["enroll", &code, "--json"], 1).await;
     assert!(out.stdout.is_empty());
     let message = String::from_utf8(out.stderr).unwrap();
-    assert!(message.contains("502") && !message.contains("example-only"));
+    assert!(message.contains("502") && !message.contains(&code));
 }
 
 #[tokio::test]
 async fn enroll_says_why_the_desk_refused_this_attempt() {
     let api = Fake::start().await;
     // A refusal saved before this attempt is not its reason.
-    let out = api.run(&["enroll", "stale-code"], 1).await;
+    let out = api.run(&["enroll", &invite("stale")], 1).await;
     let message = String::from_utf8(out.stderr).unwrap();
     assert!(
         message.contains("502") && !message.contains("拒绝"),
         "{message}"
     );
-    let out = api.run(&["enroll", "refused-code"], 1).await;
+    let out = api.run(&["enroll", &invite("refused")], 1).await;
     let message = String::from_utf8(out.stderr).unwrap();
     assert!(message.contains("这次的入网申请被拒绝了"), "{message}");
-    assert!(!message.contains("refused-code"));
+    assert!(!message.contains(&invite("refused")));
+}
+
+#[tokio::test]
+async fn a_code_cut_short_while_copying_is_caught_before_it_is_sent() {
+    let mut api = Fake::start().await;
+    let code = invite("a device with a long enough name");
+    let cut = &code[..code.len() - 9];
+    let out = api.run(&["enroll", cut], 1).await;
+    let message = String::from_utf8(out.stderr).unwrap();
+    let length = format!("收到 {} 个字符", cut.len());
+    assert!(
+        message.contains("不完整") && message.contains(&length),
+        "{message}"
+    );
+    assert!(!message.contains(cut));
+    // The front end missing.
+    let out = api.run(&["enroll", &code[8..]], 1).await;
+    let message = String::from_utf8(out.stderr).unwrap();
+    assert!(message.contains("HIVE1-"), "{message}");
+    assert!(api.calls.try_recv().is_err(), "nothing was sent");
 }
 
 #[tokio::test]

@@ -134,14 +134,28 @@ fn refuse_if_set_up(agent: &Agent) -> anyhow::Result<()> {
 pub async fn enroll(agent: &Arc<Agent>, code: &str) -> anyhow::Result<EnrollOutcome> {
     let code = code.trim();
     if code.starts_with(&format!("{C_INVITE_CODE_PREFIX}-")) {
-        line_invite(agent, decode_code(C_INVITE_CODE_PREFIX, code)?).await
+        line_invite(agent, whole(C_INVITE_CODE_PREFIX, code)?).await
     } else if code.starts_with(&format!("{BADGE_CODE_PREFIX}-")) {
-        install_badge_code(agent, decode_code(BADGE_CODE_PREFIX, code)?).await
+        install_badge_code(agent, whole(BADGE_CODE_PREFIX, code)?).await
     } else if code.starts_with(&format!("{INVITE_CODE_PREFIX}-")) {
-        main_invite(agent, decode_code(INVITE_CODE_PREFIX, code)?).await
+        main_invite(agent, whole(INVITE_CODE_PREFIX, code)?).await
     } else {
-        anyhow::bail!("this is not a Hive invite code")
+        Err(invalid("this is not a Hive invite code"))
     }
+}
+
+/// A code that lost a piece while it was copied is the caller's mistake, not an unreachable
+/// desk, so it gets its own answer (422, not 502).
+fn whole<T: serde::de::DeserializeOwned>(prefix: &str, code: &str) -> anyhow::Result<T> {
+    decode_code(prefix, code).map_err(|_| invalid("damaged invite code: copy all of it again"))
+}
+
+fn invalid(message: &str) -> anyhow::Error {
+    ErrorBody {
+        code: ErrorCode::Invalid,
+        message: message.into(),
+    }
+    .into()
 }
 
 fn http() -> anyhow::Result<reqwest::Client> {
@@ -746,6 +760,16 @@ pub fn id_from_name(name: &str) -> DeviceId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_code_is_not_reported_as_an_unreachable_desk() {
+        let code = encode_code(INVITE_CODE_PREFIX, &serde_json::json!({ "v": 1 }));
+        let e = whole::<InviteCode>(INVITE_CODE_PREFIX, &code[..code.len() - 3]).unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<ErrorBody>().map(|b| b.code),
+            Some(ErrorCode::Invalid)
+        );
+    }
 
     fn refused(code: ErrorCode) -> anyhow::Result<BadgeChain> {
         Err(ErrorBody {
