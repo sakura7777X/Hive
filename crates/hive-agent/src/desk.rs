@@ -226,9 +226,15 @@ pub async fn run(agent: Arc<Agent>) {
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
-        match session(&agent, &id, &server).await {
-            Ok(()) => backoff = 1,
-            Err(e) => tracing::info!("front desk: {e}"),
+        let started = tokio::time::Instant::now();
+        let ended = session(&agent, &id, &server).await;
+        if let Err(e) = &ended {
+            tracing::info!("front desk: {e}");
+        }
+        // The wait grows only while connecting keeps failing, not with every drop of a line
+        // that had worked.
+        if ended.is_ok() || started.elapsed() > STEADY {
+            backoff = 1;
         }
         agent.desk.set_tx(None);
         let jitter = (hive_crypto::new_serial() % 1000) as u64;
@@ -273,6 +279,16 @@ async fn apply_welcome(agent: &Agent, hostname: &str, welcome: ServerFrame) -> a
         ServerFrame::Error { code, .. } => anyhow::bail!("desk refused us: {code:?}"),
         _ => anyhow::bail!("unexpected handshake frame"),
     }
+}
+
+/// A connection that lasted this long had worked.
+const STEADY: Duration = Duration::from_secs(45);
+
+/// Whether the whole machine was paused between two looks at the clocks (cloud sandboxes are,
+/// when idle; a laptop sleeps): its own clock stops, the wall clock does not. The connection
+/// is then usually dead without either end being told, so it is not worth waiting for.
+fn was_paused(own: Duration, wall: Duration) -> bool {
+    wall > own + Duration::from_secs(20)
 }
 
 async fn session(
@@ -342,7 +358,8 @@ async fn session(
     let (road_tx, road_rx) = mpsc::channel::<Vec<hive_proto::net::NetworkAssignment>>(8);
     tokio::spawn(apply_assignments(agent.clone(), tx.clone(), road_rx));
     let mut last_seen = tokio::time::Instant::now();
-    let mut watchdog = tokio::time::interval(Duration::from_secs(15));
+    let mut watchdog = tokio::time::interval(Duration::from_secs(5));
+    let mut clocks = (std::time::Instant::now(), std::time::SystemTime::now());
     loop {
         tokio::select! {
             out = rx.recv() => {
@@ -379,6 +396,11 @@ async fn session(
                 if last_seen.elapsed() > Duration::from_secs(70) {
                     anyhow::bail!("front desk went silent");
                 }
+                let wall = clocks.1.elapsed().unwrap_or_default();
+                if was_paused(clocks.0.elapsed(), wall) {
+                    anyhow::bail!("this machine was paused; connecting again");
+                }
+                clocks = (std::time::Instant::now(), std::time::SystemTime::now());
             }
         }
     }
@@ -667,6 +689,18 @@ mod tests {
     use hive_proto::envelope::Action;
     use hive_proto::exec::{ExecEvent, ExecParams, ExecResult};
     use hive_proto::grant::{AccessRequest, PendingRequest, RequestKind};
+
+    #[test]
+    fn a_paused_machine_is_noticed_by_its_clocks() {
+        let s = Duration::from_secs;
+        assert!(was_paused(s(5), s(125)));
+        assert!(!was_paused(s(5), s(5)));
+        // A busy machine is late by both clocks; a small clock correction is no pause.
+        assert!(!was_paused(s(90), s(90)));
+        assert!(!was_paused(s(5), s(15)));
+        // The wall clock was set back.
+        assert!(!was_paused(s(5), s(0)));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn rekey_burst_applies_only_the_newest_queued_set() {
