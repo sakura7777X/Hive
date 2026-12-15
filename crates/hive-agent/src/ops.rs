@@ -396,3 +396,211 @@ pub async fn meta(agent: &Arc<Agent>, p: MetaSetParams) -> anyhow::Result<serde_
         anyhow::bail!(d.error.map(|e| e.message).unwrap_or_default())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peer_client::fallback_test_harness::{FakePeerMode, FallbackHarness};
+    use hive_proto::envelope::{ErrorBody, ErrorCode};
+
+    #[tokio::test]
+    async fn put_does_not_fallback_on_typed_peer_error_and_falls_back_otherwise() {
+        let h = FallbackHarness::new().await;
+        let payload = b"upload-bytes".to_vec();
+
+        // Typed 403 -> final answer, 0 desk calls.
+        h.set_mode(FakePeerMode::Typed403);
+        let err = put(
+            &h.sender,
+            &h.peer_id,
+            Folder::Public,
+            "note.txt".into(),
+            payload.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ErrorBody>()
+                .expect("typed error expected")
+                .code,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 0);
+
+        // Typed 503 -> final answer, 0 desk calls.
+        h.set_mode(FakePeerMode::Typed503);
+        let err = put(
+            &h.sender,
+            &h.peer_id,
+            Folder::Public,
+            "note.txt".into(),
+            payload.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ErrorBody>()
+                .expect("typed error expected")
+                .code,
+            ErrorCode::Unavailable
+        );
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 0);
+
+        // Plain-text 502 -> falls back to desk once.
+        h.set_mode(FakePeerMode::Plain502);
+        let res = put(
+            &h.sender,
+            &h.peer_id,
+            Folder::Public,
+            "note.txt".into(),
+            payload.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.path, "desk/note.txt");
+        assert_eq!(res.size, payload.len() as u64);
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 1);
+
+        // Connection failure -> falls back to desk once.
+        h.set_mode(FakePeerMode::ConnectionFailed);
+        let res = put(
+            &h.sender,
+            &h.peer_id,
+            Folder::Public,
+            "note.txt".into(),
+            payload.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.path, "desk/note.txt");
+        assert_eq!(res.size, payload.len() as u64);
+        assert_eq!(h.peer_calls(), 0);
+        assert_eq!(h.desk_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_does_not_fallback_on_typed_peer_error_and_falls_back_otherwise() {
+        let h = FallbackHarness::new().await;
+
+        // Typed 403 -> final answer, 0 desk calls.
+        h.set_mode(FakePeerMode::Typed403);
+        let err = get(&h.sender, &h.peer_id, Folder::Public, "doc.txt".into())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ErrorBody>()
+                .expect("typed error expected")
+                .code,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 0);
+
+        // Typed 503 -> final answer, 0 desk calls.
+        h.set_mode(FakePeerMode::Typed503);
+        let err = get(&h.sender, &h.peer_id, Folder::Public, "doc.txt".into())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ErrorBody>()
+                .expect("typed error expected")
+                .code,
+            ErrorCode::Unavailable
+        );
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 0);
+
+        // Plain-text 502 -> falls back to desk once and unseals returned bytes.
+        h.set_mode(FakePeerMode::Plain502);
+        let bytes = get(&h.sender, &h.peer_id, Folder::Public, "doc.txt".into())
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"from-desk-get");
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 1);
+
+        // Connection failure -> falls back to desk once and unseals returned bytes.
+        h.set_mode(FakePeerMode::ConnectionFailed);
+        let bytes = get(&h.sender, &h.peer_id, Folder::Public, "doc.txt".into())
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"from-desk-get");
+        assert_eq!(h.peer_calls(), 0);
+        assert_eq!(h.desk_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn exec_does_not_fallback_on_typed_peer_error_and_falls_back_otherwise() {
+        let h = FallbackHarness::new().await;
+        let params = || -> ExecParams {
+            serde_json::from_value(serde_json::json!({"argv": ["echo", "hi"]})).unwrap()
+        };
+
+        // Typed 403 -> final answer, 0 desk calls, no exit event.
+        h.set_mode(FakePeerMode::Typed403);
+        let mut events = 0;
+        let err = exec(&h.sender, &h.peer_id, params(), |_| events += 1)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ErrorBody>()
+                .expect("typed error expected")
+                .code,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(events, 0);
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 0);
+
+        // Typed 503 -> final answer, 0 desk calls, no exit event.
+        h.set_mode(FakePeerMode::Typed503);
+        let mut events = 0;
+        let err = exec(&h.sender, &h.peer_id, params(), |_| events += 1)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ErrorBody>()
+                .expect("typed error expected")
+                .code,
+            ErrorCode::Unavailable
+        );
+        assert_eq!(events, 0);
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 0);
+
+        // Plain-text 502 -> falls back to desk once and returns ExecResult.
+        h.set_mode(FakePeerMode::Plain502);
+        let mut exits = 0;
+        let res = exec(&h.sender, &h.peer_id, params(), |ev| {
+            if matches!(ev, ExecEvent::Exit { .. }) {
+                exits += 1;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, Some(0));
+        assert_eq!(res.stdout, "from-desk-exec");
+        assert_eq!(exits, 1);
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 1);
+
+        // Connection failure -> falls back to desk once and returns ExecResult.
+        h.set_mode(FakePeerMode::ConnectionFailed);
+        let mut exits = 0;
+        let res = exec(&h.sender, &h.peer_id, params(), |ev| {
+            if matches!(ev, ExecEvent::Exit { .. }) {
+                exits += 1;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, Some(0));
+        assert_eq!(res.stdout, "from-desk-exec");
+        assert_eq!(exits, 1);
+        assert_eq!(h.peer_calls(), 0);
+        assert_eq!(h.desk_calls(), 1);
+    }
+}
