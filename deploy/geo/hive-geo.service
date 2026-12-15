@@ -1,0 +1,15 @@
+[Unit]
+Description=Hive: update the offline DB-IP City Lite database
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=hive-server
+Group=hive-server
+ExecStart=/usr/local/bin/hive-geo-update
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/hive-server
+ProtectHome=true
+PrivateTmp=true

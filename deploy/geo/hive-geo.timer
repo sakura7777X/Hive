@@ -1,0 +1,10 @@
+[Unit]
+Description=Hive: refresh the offline GeoIP database monthly
+
+[Timer]
+OnCalendar=monthly
+RandomizedDelaySec=12h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
