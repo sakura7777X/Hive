@@ -155,6 +155,16 @@ impl Device {
     }
     /// The generation its main network **runs** (D-24): a saved config that EasyTier does
     /// not run, or a stopped road, is no evidence of having moved (review G-02).
+    /// Its road is off, by choice or by configuration: nobody can reach it there.
+    pub fn road_off(&self) -> bool {
+        self.hb
+            .as_ref()
+            .is_some_and(|h| h.road.mode == hive_proto::heartbeat::RoadMode::Stopped)
+    }
+    /// It never joins the road; everything goes through this desk.
+    pub fn desk_only(&self) -> bool {
+        self.hb.as_ref().is_some_and(|h| h.road.desk_only)
+    }
     pub fn reported_generation(&self) -> Option<u64> {
         let road = &self.hb.as_ref()?.road;
         if road.mode == hive_proto::heartbeat::RoadMode::Stopped {
@@ -353,7 +363,9 @@ pub fn directory(db: &Connection) -> Result<Vec<PeerEntry>> {
         .into_iter()
         .filter(Device::main)
         .map(|d| PeerEntry {
-            ipv4: d.ip(),
+            // No address while its road is off: the others then use the desk at once,
+            // instead of first waiting for a connection that cannot succeed.
+            ipv4: if d.road_off() { None } else { d.ip() },
             device_id: d.badge.device_id,
             role: d.badge.role,
             manager: d.badge.manager,
@@ -453,6 +465,17 @@ pub fn report(ctx: &mut Ctx, b: &BadgeBody, lines: Vec<CLineReport>) -> Result<V
     let mut seen = HashSet::new();
     let mut registered = Vec::new();
     for line in lines {
+        // An expired badge registers nothing anyway: a client that was switched off long ago
+        // must not hold up the others either.
+        if line
+            .c_chain
+            .leaf()
+            .and_then(|l| l.decode_unverified().ok())
+            .is_some_and(|c| now() > c.valid_until)
+        {
+            tracing::warn!("skipping client {} with an expired badge", line.c);
+            continue;
+        }
         // Verify the chain without revocations first so a forged entry (wrong manager,
         // mismatched id, invalid name) still rejects the entire report even if revoked.
         let v = hive_crypto::verify_chain(

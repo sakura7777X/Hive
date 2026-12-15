@@ -283,12 +283,7 @@ async fn session(
     let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(DESK_FRAME_MAX))
         .max_frame_size(Some(DESK_FRAME_MAX));
-    let (ws, _) = tokio::time::timeout(
-        Duration::from_secs(20),
-        tokio_tungstenite::connect_async_with_config(url.as_str(), Some(ws_config), true),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("connect timeout"))??;
+    let ws = crate::dial::websocket(&url, ws_config).await?;
     let (mut sink, mut stream) = ws.split();
 
     // --- handshake
@@ -1031,6 +1026,7 @@ mod tests {
                 generation: None,
             }],
             open_ports: Default::default(),
+            desk_only: false,
         };
         let a = reach_signature(&road(link(10, PathKind::Direct), vec![]));
         let b = reach_signature(&road(link(80, PathKind::Fallback), vec![]));

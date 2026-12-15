@@ -5,7 +5,6 @@ use hive_proto::{
     badge::HolderKind,
     device::{DeviceKind, DeviceStatus, DeviceView, compute_light},
     grant::Grant,
-    heartbeat::RoadMode,
     net::{PathKind, RoadAuth, RoadJoin},
     policy::{Capability, Decision, PolicyInput, decide},
     ui::Viewer,
@@ -52,7 +51,7 @@ pub fn view(d: &Device, generation: u64) -> DeviceView {
     };
     let status = if d.revoked {
         DeviceStatus::Revoked
-    } else if h.is_some_and(|h| h.road.mode == RoadMode::Stopped) {
+    } else if d.road_off() && !d.desk_only() {
         DeviceStatus::Disconnected
     } else {
         DeviceStatus::Active
@@ -99,7 +98,7 @@ pub fn view(d: &Device, generation: u64) -> DeviceView {
         metrics,
         busy: h.map(|h| h.busy),
         path,
-        ipv4: d.ip(),
+        ipv4: if d.desk_only() { None } else { d.ip() },
         manager: b.manager.clone(),
         badge_valid_until: Some(b.valid_until),
         viewer_capabilities: vec![],
@@ -114,6 +113,8 @@ pub fn view(d: &Device, generation: u64) -> DeviceView {
                         .any(|n| n.id == line && n.running && n.generation == Some(0))
                 }),
             })
+        } else if d.desk_only() {
+            None
         } else {
             d.assignment.as_ref().map(|a| RoadJoin {
                 card_expires: matches!(a.auth, RoadAuth::Credential { .. }).then_some(d.expires),
@@ -122,6 +123,7 @@ pub fn view(d: &Device, generation: u64) -> DeviceView {
         },
         open_ports: h.map(|h| h.road.open_ports.clone()).unwrap_or_default(),
         pubkey: Some(b.pubkey.clone()),
+        desk_only: d.desk_only(),
     }
 }
 pub fn for_viewer(db: &Connection, d: &Device, viewer: &Viewer) -> Result<DeviceView> {

@@ -108,6 +108,9 @@ pub struct DeviceView {
     /// Extra ports it opened on the road (its own local settings, D-24).
     #[serde(default)]
     pub open_ports: crate::net::OpenPorts,
+    /// It never joins the road and is reached through the front desk only (`desk_only`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desk_only: bool,
 }
 
 /// A point of the 24 h / 30 d history (plan §12.4).

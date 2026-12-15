@@ -86,14 +86,19 @@ pub struct RoadStatus {
     /// Extra ports this device opened on the main network (local settings, D-24).
     #[serde(default)]
     pub open_ports: OpenPorts,
+    /// This device never runs the road, by its own configuration (`desk_only`): everything
+    /// to and from it goes through the front desk. `mode` is then always `Stopped`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desk_only: bool,
 }
 
 impl RoadStatus {
     pub fn ready(&self, main: bool) -> bool {
-        self.mode != RoadMode::Stopped
-            && !self.networks.is_empty()
-            && self.networks.iter().all(|n| n.running)
-            && (!main || self.networks.iter().any(|n| n.id == "main"))
+        self.desk_only
+            || (self.mode != RoadMode::Stopped
+                && !self.networks.is_empty()
+                && self.networks.iter().all(|n| n.running)
+                && (!main || self.networks.iter().any(|n| n.id == "main")))
     }
 }
 

@@ -172,6 +172,10 @@ fn next_slot(agent: &Agent) -> anyhow::Result<u8> {
 pub async fn add(agent: &Arc<Agent>, name: &str) -> anyhow::Result<String> {
     let (id, me) = agent.me()?;
     anyhow::ensure!(me.role == Role::B, "only a standard agent manages clients");
+    anyhow::ensure!(
+        !agent.cfg.desk_only,
+        "this device only uses the front desk; a client needs a private line to it"
+    );
     let main = agent
         .road
         .assignments()

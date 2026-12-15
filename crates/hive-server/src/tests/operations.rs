@@ -192,6 +192,7 @@ pub(super) fn hb(agent: &Agent) -> Heartbeat {
                 generation: None,
             }],
             open_ports: Default::default(),
+            desk_only: false,
         },
         busy: Default::default(),
         clock_skew_secs: None,

@@ -65,8 +65,12 @@ pub fn store(ctx: &mut Ctx, mut d: Device, h: Heartbeat) -> Result<()> {
     d.red_alert = false;
     d.platform = h.platform;
     d.hostname = Some(h.hostname.clone());
+    let was_off = d.road_off();
     d.hb = Some(h);
     d.save(ctx)?;
+    if d.road_off() != was_off {
+        crate::roster::changed(ctx)?; // its address in the directory comes or goes
+    }
     crate::rekey::heartbeat(ctx, &d)?;
     ctx.event(UiEvent::Device {
         device: Box::new(lights::view(&d, crate::road::generation(ctx.db)?)),

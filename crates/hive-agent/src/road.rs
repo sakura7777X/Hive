@@ -312,7 +312,7 @@ impl Road {
             hive_et::config::render_all(nets, &self.config_for(*p, hostname).options)?;
         }
         self.save(&list)?;
-        if self.user_stop.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.kept_off() {
             // Stopped on purpose: keep the newest config for the explicit start, run nothing.
             if let Ok(mut h) = self.hostname.write() {
                 *h = hostname.to_string();
@@ -425,9 +425,7 @@ impl Road {
     /// even if it arrived just as the timeout expired.
     pub async fn resume(&self, hostname: &str) {
         let _guard = self.apply_lock.lock().await;
-        if !self.hostname.read().unwrap().is_empty()
-            || self.user_stop.load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if !self.hostname.read().unwrap().is_empty() || self.kept_off() {
             return;
         }
         let saved = self.assignments();
@@ -471,6 +469,9 @@ impl Road {
     /// Undo 一键断开 with the newest config (saved while stopped, or the saved one when the
     /// stop came before anything ran). `hostname` = our device id.
     pub async fn start(&self, hostname: &str) {
+        if self.cfg.desk_only {
+            return; // also for 全部恢复: this device has no road to bring back
+        }
         let _guard = self.apply_lock.lock().await;
         if self
             .user_stop
@@ -495,8 +496,13 @@ impl Road {
         }
     }
 
+    /// Must not run whatever config arrives: stopped by the user, or never used at all.
+    fn kept_off(&self) -> bool {
+        self.cfg.desk_only || self.user_stop.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn is_stopped(&self) -> bool {
-        self.user_stop.load(std::sync::atomic::Ordering::SeqCst)
+        self.kept_off()
             || self
                 .sup(Process::Own)
                 .is_some_and(|s| s.state().stopped_on_purpose)
@@ -562,6 +568,7 @@ impl Road {
             et_version: version,
             networks: nets,
             open_ports: self.open_ports(),
+            desk_only: self.cfg.desk_only,
         }
     }
 }
@@ -733,6 +740,25 @@ mod tests {
         r.apply("a1", vec![a]).await.unwrap();
         assert!(!current.exists());
         r.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_desk_only_device_keeps_its_config_but_never_runs_the_road() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = road(dir.path());
+        r.cfg.desk_only = true;
+        assert!(!r.apply("b2-7f3a", vec![main(1, "hv-good")]).await.unwrap());
+        // Neither 全部恢复 from the chief agent nor the boot fallback starts anything.
+        r.start("b2-7f3a").await;
+        r.resume("b2-7f3a").await;
+        assert!(r.is_stopped() && r.all_sups().is_empty());
+        assert_eq!(r.assignments()[0].network_name, "hv-good");
+        let st = r.status(None).await;
+        assert!(st.mode == RoadMode::Stopped && st.desk_only);
+        assert!(
+            st.ready(true),
+            "an update on such a device counts as healthy"
+        );
     }
 
     #[tokio::test]

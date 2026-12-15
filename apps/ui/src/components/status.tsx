@@ -77,11 +77,11 @@ export function pathText(p: PathKind | null | undefined, nameOf?: (id: string) =
   }
 }
 
-export function PathChip({ path, nameOf }: { path: PathKind | null | undefined; nameOf?: (id: string) => string }) {
+export function PathChip({ path, nameOf, deskOnly }: { path: PathKind | null | undefined; nameOf?: (id: string) => string; deskOnly?: boolean }) {
   const kind = path?.kind ?? "unknown";
   const tone =
     kind === "direct" ? "text-ok bg-ok/10" : kind === "member" ? "text-accent-text bg-accent-soft" : kind === "unreachable" ? "text-bad bg-bad/10" : kind === "unknown" ? "text-fg-3 bg-surface-3" : "text-warn bg-warn/10";
-  const text = pathText(path, nameOf);
+  const text = deskOnly ? "经前台" : pathText(path, nameOf);
   return (
     <span className={cn("inline-flex h-5 max-w-full items-center rounded-full px-2 text-[11px] font-medium", tone)} title={text}>
       <span className="truncate">{text}</span>

@@ -93,6 +93,8 @@ export interface DeviceView {
   road_join?: RoadJoin | null;
   /** Extra ports it opened on the road itself (its own local settings, D-24). */
   open_ports?: OpenPorts;
+  /** It never joins the road; everything to and from it goes through the front desk. */
+  desk_only?: boolean;
 }
 
 /** D-24: how main-network devices join the road. */

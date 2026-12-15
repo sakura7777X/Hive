@@ -60,6 +60,7 @@ function NameEditor({ device }: { device: DeviceView }) {
 
 /** How it joins the road (D-24): its own pass card, or a secret it shares. */
 function joinText(d: DeviceView): string {
+  if (d.desk_only) return "不组网，只走前台";
   const j = d.road_join;
   if (!j) return "—";
   const how = j.card_expires != null ? `过路卡 · ${new Date(j.card_expires * 1000).toLocaleDateString("zh-CN")} 到期` : d.role === "C" ? "专线密码" : "网络密码";
@@ -209,7 +210,7 @@ export function DevicePage({ id }: { id: string }) {
           <NameEditor device={d} />
         </div>
         <div className="ml-auto flex items-center gap-3">
-          <PathChip path={d.light === "red" || d.light === "gray" ? null : d.path} />
+          <PathChip path={d.light === "red" || d.light === "gray" ? null : d.path} deskOnly={d.desk_only && d.light !== "red" && d.light !== "gray"} />
           <StatusLabel light={d.light} reason={d.light_reason} />
         </div>
       </div>
