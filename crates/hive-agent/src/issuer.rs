@@ -579,6 +579,23 @@ pub fn rollout_targets(
         if matches!(d.status, DeviceStatus::Revoked | DeviceStatus::Pending) {
             return Err(invalid(format!("canary {id} is not an active device")));
         }
+        // The owner's devices only prompt (plan 13): a canary must update by itself.
+        if d.role == Role::X {
+            return Err(invalid(format!(
+                "canary {id} is one of the owner's devices; they only get a prompt, pick another canary"
+            )));
+        }
+        // A device never installs an older version, nor a prerelease while it runs a
+        // stable one (update.rs): such a canary would never report the new version.
+        if let Some(running) = d.agent_version.as_deref()
+            && running != manifest.version
+            && !crate::update::newer_than(&manifest.version, running)
+        {
+            return Err(invalid(format!(
+                "canary {id} runs {running} and would not install {}",
+                manifest.version
+            )));
+        }
         let package = if d.role == Role::C {
             Package::Compact
         } else {

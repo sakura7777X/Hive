@@ -1173,7 +1173,8 @@ fn rollout_targets_name_live_lines_and_check_canary_packages() {
     let devices = vec![
         view("a01", Role::A, here, Active, None),
         view("b01", Role::B, here, Active, None),
-        view("x01", Role::X, elsewhere, Active, None),
+        view("x01", Role::X, here, Active, None),
+        view("b02", Role::B, elsewhere, Active, None),
         view("d01", Role::D, Platform::Other, Active, None),
         view("c01", Role::C, here, Active, Some("b01")),
         view("c02", Role::C, here, Disconnected, Some("b01")),
@@ -1199,12 +1200,27 @@ fn rollout_targets_name_live_lines_and_check_canary_packages() {
     assert_eq!(targets(&["c01"], &manifest).unwrap().lines, vec![id("c02")]);
 
     // A canary on a platform the manifest does not cover would never update.
+    assert_eq!(code(targets(&["b02"], &manifest)), Some(ErrorCode::Invalid));
+    // The owner's devices only prompt, so they cannot be a canary (review N-04).
     assert_eq!(code(targets(&["x01"], &manifest)), Some(ErrorCode::Invalid));
     // Unknown, revoked or unknown-platform canaries.
     assert_eq!(code(targets(&["zz9"], &manifest)), Some(ErrorCode::Invalid));
     assert_eq!(code(targets(&["c03"], &manifest)), Some(ErrorCode::Invalid));
     let t = targets(&["d01"], &manifest).unwrap();
     assert_eq!(t.warnings.len(), 1);
+
+    // A canary that already runs a newer version never installs this one (review N-06);
+    // one that runs exactly this version is fine (it reports it as healthy).
+    let with_version = |running: &str| {
+        let mut d = devices.clone();
+        d.iter_mut()
+            .find(|d| d.device_id == id("b01"))
+            .unwrap()
+            .agent_version = Some(running.into());
+        crate::issuer::rollout_targets(&d, &[id("b01")], &manifest)
+    };
+    assert_eq!(code(with_version("0.3.0")), Some(ErrorCode::Invalid));
+    assert!(with_version("0.2.0").is_ok() && with_version("0.1.1").is_ok());
 
     // Without a compact package the C devices are listed as left out, not silently dropped.
     let mut full_only = release("0.2.0");
