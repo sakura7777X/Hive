@@ -894,3 +894,223 @@ async fn devices_seeing_each_other_only_through_the_vps_main_node_are_cut_off() 
         .unwrap();
     assert!(obs.unreachable.is_empty(), "{obs:?}");
 }
+
+#[tokio::test]
+async fn cline_report_skips_revoked_c_and_registers_healthy_c() {
+    let l = Lab::new().await;
+    let b = l.a.child("manager", Role::B);
+    let c_revoked = b.child("revoked-c", Role::C);
+    let c_good = b.child("healthy-c", Role::C);
+    let mut a_ws = l.connect(&l.a).await;
+    let mut b_ws = l.connect(&b).await;
+
+    let revoked_line = CLineReport {
+        c: c_revoked.id().clone(),
+        network_name: "hv-revoked".into(),
+        c_chain: c_revoked.chain.clone(),
+        b_line_ip: "10.89.1.1".into(),
+        c_line_ip: "10.89.1.2".into(),
+    };
+    let good_line = CLineReport {
+        c: c_good.id().clone(),
+        network_name: "hv-good".into(),
+        c_chain: c_good.chain.clone(),
+        b_line_ip: "10.89.2.1".into(),
+        c_line_ip: "10.89.2.2".into(),
+    };
+
+    // Register c_revoked first so A can revoke it on the desk.
+    send(
+        &mut b_ws,
+        D::ReportCLines {
+            lines: vec![revoked_line.clone()],
+        },
+    )
+    .await;
+    send(
+        &mut b_ws,
+        D::UiQuery {
+            query_ref: 1,
+            path: "/devices".into(),
+        },
+    )
+    .await;
+    until(&mut b_ws, |f| matches!(f, S::UiAnswer { query_ref: 1, .. })).await;
+    assert_eq!(
+        l.device(c_revoked.id()).await.line.as_deref(),
+        Some("hv-revoked")
+    );
+
+    // A revokes c_revoked.
+    send(&mut a_ws, l.a.notice(&c_revoked)).await;
+    until(&mut b_ws, |f| matches!(f, S::Revocations { .. })).await;
+    assert!(l.device(c_revoked.id()).await.revoked);
+
+    // B still reports both c_revoked and c_good: desk skips c_revoked and registers c_good.
+    send(
+        &mut b_ws,
+        D::ReportCLines {
+            lines: vec![revoked_line.clone(), good_line.clone()],
+        },
+    )
+    .await;
+    send(
+        &mut b_ws,
+        D::UiQuery {
+            query_ref: 2,
+            path: "/devices".into(),
+        },
+    )
+    .await;
+    until(&mut b_ws, |f| matches!(f, S::UiAnswer { query_ref: 2, .. })).await;
+
+    let good = l.device(c_good.id()).await;
+    assert!(!good.revoked);
+    assert_eq!(good.line.as_deref(), Some("hv-good"));
+    let rev = l.device(c_revoked.id()).await;
+    assert!(rev.revoked);
+    assert!(rev.line.is_none());
+
+    // Confirm roster::report returns only the registered Cs (what rollout::lines_reported gets).
+    let b_badge = b.b.clone();
+    let reported = l
+        .app
+        .tx(move |ctx| crate::roster::report(ctx, &b_badge, vec![revoked_line, good_line]))
+        .await
+        .unwrap();
+    assert_eq!(reported, vec![c_good.id().clone()]);
+}
+
+#[tokio::test]
+async fn cline_report_rejects_forged_entries_without_changing_anything() {
+    let l = Lab::new().await;
+    let b1 = l.a.child("manager-1", Role::B);
+    let b2 = l.a.child("manager-2", Role::B);
+    let c_existing = b1.child("existing-c", Role::C);
+    let c_new = b1.child("new-c", Role::C);
+    let c_other = b2.child("other-c", Role::C);
+    let mut a_ws = l.connect(&l.a).await;
+    let mut b1_ws = l.connect(&b1).await;
+    let mut b2_ws = l.connect(&b2).await;
+
+    let existing_line = CLineReport {
+        c: c_existing.id().clone(),
+        network_name: "hv-existing".into(),
+        c_chain: c_existing.chain.clone(),
+        b_line_ip: "10.89.1.1".into(),
+        c_line_ip: "10.89.1.2".into(),
+    };
+    send(
+        &mut b1_ws,
+        D::ReportCLines {
+            lines: vec![existing_line],
+        },
+    )
+    .await;
+    send(
+        &mut b1_ws,
+        D::UiQuery {
+            query_ref: 1,
+            path: "/devices".into(),
+        },
+    )
+    .await;
+    until(&mut b1_ws, |f| {
+        matches!(f, S::UiAnswer { query_ref: 1, .. })
+    })
+    .await;
+    assert_eq!(
+        l.device(c_existing.id()).await.line.as_deref(),
+        Some("hv-existing")
+    );
+
+    // Also register c_other under b2 so we can test a revoked foreign-parent entry too.
+    let other_line = CLineReport {
+        c: c_other.id().clone(),
+        network_name: "hv-other".into(),
+        c_chain: c_other.chain.clone(),
+        b_line_ip: "10.89.1.1".into(),
+        c_line_ip: "10.89.1.2".into(),
+    };
+    send(
+        &mut b2_ws,
+        D::ReportCLines {
+            lines: vec![other_line.clone()],
+        },
+    )
+    .await;
+    send(
+        &mut b2_ws,
+        D::UiQuery {
+            query_ref: 1,
+            path: "/devices".into(),
+        },
+    )
+    .await;
+    until(&mut b2_ws, |f| {
+        matches!(f, S::UiAnswer { query_ref: 1, .. })
+    })
+    .await;
+
+    let new_line = CLineReport {
+        c: c_new.id().clone(),
+        network_name: "hv-new".into(),
+        c_chain: c_new.chain.clone(),
+        b_line_ip: "10.89.2.1".into(),
+        c_line_ip: "10.89.2.2".into(),
+    };
+    let id_mismatch = CLineReport {
+        c: "wrong-id".parse().unwrap(),
+        network_name: "hv-mismatch".into(),
+        c_chain: c_existing.chain.clone(),
+        b_line_ip: "10.89.3.1".into(),
+        c_line_ip: "10.89.3.2".into(),
+    };
+
+    for forged in [other_line.clone(), id_mismatch] {
+        send(
+            &mut b1_ws,
+            D::ReportCLines {
+                lines: vec![new_line.clone(), forged],
+            },
+        )
+        .await;
+        until(&mut b1_ws, |f| matches!(f, S::Error { .. })).await;
+        assert_eq!(
+            l.device(c_existing.id()).await.line.as_deref(),
+            Some("hv-existing")
+        );
+        let new_id = c_new.id().clone();
+        assert!(
+            l.app
+                .tx(move |ctx| Device::find(ctx.db, &new_id))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // Even if the foreign C is revoked, b1 forging it must still reject the entire report.
+    send(&mut a_ws, l.a.notice(&c_other)).await;
+    until(&mut b1_ws, |f| matches!(f, S::Revocations { .. })).await;
+    send(
+        &mut b1_ws,
+        D::ReportCLines {
+            lines: vec![new_line, other_line],
+        },
+    )
+    .await;
+    until(&mut b1_ws, |f| matches!(f, S::Error { .. })).await;
+    assert_eq!(
+        l.device(c_existing.id()).await.line.as_deref(),
+        Some("hv-existing")
+    );
+    let new_id = c_new.id().clone();
+    assert!(
+        l.app
+            .tx(move |ctx| Device::find(ctx.db, &new_id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
