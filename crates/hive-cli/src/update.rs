@@ -107,7 +107,13 @@ pub async fn load_manifest(source: &str) -> Result<Signed<ReleaseManifest>> {
     Ok(manifest)
 }
 
-pub async fn push(api: &Api, source: &str, canary: &[String], wait_secs: u64) -> Result<Value> {
+pub async fn push(
+    api: &Api,
+    source: &str,
+    canary: &[String],
+    wait_secs: u64,
+    replace: bool,
+) -> Result<Value> {
     let manifest = load_manifest(source).await?;
     let mut resolved = Vec::with_capacity(canary.len());
     for dev in canary {
@@ -119,6 +125,7 @@ pub async fn push(api: &Api, source: &str, canary: &[String], wait_secs: u64) ->
             "manifest": manifest,
             "canary": resolved,
             "wait_secs": wait_secs,
+            "replace": replace,
         }),
     )
     .await

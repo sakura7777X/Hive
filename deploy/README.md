@@ -86,13 +86,15 @@ sudo HIVE_RELEASE_BASE_URL=<发布地址> bash install.sh
    ```
 
    文件要让 `caddy` 用户读得到（`0644`），否则下载报 403。这里只放公开的发布文件，不放任何钥匙。
-5. A 推送更新（分批、先金丝雀；清单可填本地 `manifest.json` 路径或 `https://` 网址）：
+5. A 推送更新（清单可填本地 `manifest.json` 路径或 `https://` 网址）：
 
    ```sh
    hive update push https://<域名>/releases/v0.2.0/manifest.json --canary <金丝雀设备编号> --wait 30m
-   # 也可以直接推本地文件；省略 --canary 则推给全部设备：
-   hive update push ./manifest.json
+   # 也可以直接推本地文件：
+   hive update push ./manifest.json --canary <金丝雀设备编号>
    ```
+
+   按方案第 13.1 节分三批：先推金丝雀（必须指定），健康满 `--wait` 后推剩下主网设备的 25%，再健康满 `--wait` 后推全部；最后一批同时点名所有在用的专线设备（C），由各自的 B 转交（清单里没有精简版时会提示哪些 C 这次不更新）。签单前 A 会检查清单：版本号要合法、至少有一个完整版包、金丝雀的平台要有对应的包。有推送还没走完时再推会被拒绝；确实要换成新的，加 `--replace`（旧推送里还没装上的设备不再收到旧版本）。
 
    设备只装验证得过签名的版本，装坏了 2 分钟内自动换回（D-10）。
 

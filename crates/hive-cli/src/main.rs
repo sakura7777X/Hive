@@ -197,12 +197,15 @@ enum Update {
     Push {
         /// manifest.json 本地路径或 https:// 网址
         manifest: String,
-        /// 先推给哪些金丝雀设备，可多次指定（支持 me）
-        #[arg(long)]
+        /// 先推给哪台金丝雀设备（必填，可多次指定，支持 me）
+        #[arg(long, required = true)]
         canary: Vec<String>,
-        /// 金丝雀健康多久后再推给其余设备，默认 30m
+        /// 每一批健康多久后再推下一批（金丝雀 → 25% → 全部），默认 30m
         #[arg(long, default_value = "30m", value_parser = access::seconds)]
         wait: u64,
+        /// 替换正在进行的推送（不加时，有推送在进行就拒绝）
+        #[arg(long)]
+        replace: bool,
     },
 }
 
@@ -320,7 +323,8 @@ impl Command {
                 manifest,
                 canary,
                 wait,
-            }) => update::push(api, manifest, canary, *wait).await,
+                replace,
+            }) => update::push(api, manifest, canary, *wait, *replace).await,
             Self::DisconnectAll | Self::ReconnectAll => {
                 let action = if matches!(self, Self::DisconnectAll) {
                     Action::NetDisconnect
