@@ -956,6 +956,16 @@ async fn broadcast(
         .desk
         .letter(letter, None, Duration::from_secs(30))
         .await?;
+    // The desk may refuse the broadcast (e.g. a full queue): that is a failure, not "sent"
+    // (review M-05).
+    if let crate::desk::DeskAnswer::Desk(d) = &a
+        && !d.ok
+    {
+        let refused = d.error.clone().unwrap_or_else(|| {
+            crate::dispatch::err(ErrorCode::Conflict, "the front desk refused the broadcast")
+        });
+        return Err(anyhow::Error::from(refused).into());
+    }
     Ok(Json(
         serde_json::json!({ "sent": true, "answer": format!("{a:?}").chars().take(200).collect::<String>() }),
     ))
