@@ -6,7 +6,7 @@
 //!
 //! Module map:
 //! - state: [`agent`], [`config`], [`paths`], [`identity`], [`store`], [`audit`], [`directory`]
-//! - road & desk: [`road`], [`desk`], [`heartbeat`]
+//! - road & desk: [`road`], [`desk`] (connects through [`dial`]), [`heartbeat`]
 //! - incoming: [`peer_api`] (road, mutual TLS), [`dispatch`] (every letter), [`files`],
 //!   [`exec`], [`grants`], [`requests`]
 //! - outgoing: [`outgoing`], [`peer_client`], [`ops`]
@@ -18,6 +18,7 @@ pub mod audit;
 pub mod config;
 pub mod cside;
 pub mod desk;
+mod dial;
 pub mod directory;
 pub mod dispatch;
 pub mod enroll;
