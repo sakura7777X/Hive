@@ -145,6 +145,7 @@ pub fn begin() -> Result<Option<Trial>> {
         {
             agent.confirmed.store(true, Ordering::Release);
             crate::update::reconcile(&agent);
+            agent.update_ready.notify_one();
             agent.notify(
                 hive_proto::ws::NotifyLevel::Info,
                 "update_done",
@@ -192,6 +193,7 @@ pub(crate) async fn self_check(agent: Arc<Agent>, trial: Option<Trial>) {
                     let _ = trial.0.send(agent);
                 } else {
                     agent.confirmed.store(true, Ordering::Release);
+                    agent.update_ready.notify_one();
                 }
                 return;
             }
