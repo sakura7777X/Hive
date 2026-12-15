@@ -1,7 +1,9 @@
 /** Small status pieces: traffic lights, metric bars, path chips, device avatars. */
 import { Cloud, HardDrive, Laptop, type LucideIcon, Monitor, Server, Smartphone } from "lucide-react";
 import { type CSSProperties, useState } from "react";
+import { useServerName } from "../api/hooks";
 import type { DeviceKind, DeviceView, Light, PathKind, Platform } from "../api/types";
+import { relayName } from "../lib/network";
 import { cn, hueOf, initials } from "../lib/utils";
 
 const LIGHT_TEXT: Record<Light, string> = {
@@ -71,7 +73,8 @@ export function MetricBar({ label, value, detail, stale }: { label: string; valu
   );
 }
 
-export function pathText(p: PathKind | null | undefined, nameOf?: (id: string) => string): string {
+/** `server`: what the owner calls the server that carries or passes on the data. */
+export function pathText(p: PathKind | null | undefined, server: string, nameOf?: (id: string) => string): string {
   if (!p) return "未知";
   switch (p.kind) {
     case "direct":
@@ -79,15 +82,16 @@ export function pathText(p: PathKind | null | undefined, nameOf?: (id: string) =
     case "member":
       return p.via ? `经 ${nameOf ? nameOf(p.via) : p.via}` : "经自己的设备";
     case "public_relay":
-      return "公益中继";
+      return `经 ${relayName(p)}`;
     case "fallback":
-      return "兜底中继";
+      return `经 ${server}`;
     case "unreachable":
       return "不通";
   }
 }
 
 export function PathChip({ path, nameOf, deskOnly, className }: { path: PathKind | null | undefined; nameOf?: (id: string) => string; deskOnly?: boolean; className?: string }) {
+  const server = useServerName();
   const kind = deskOnly ? "desk" : (path?.kind ?? "unknown");
   const tone = {
     direct: "text-ok-ink bg-ok/12",
@@ -98,9 +102,18 @@ export function PathChip({ path, nameOf, deskOnly, className }: { path: PathKind
     desk: "text-fg-2 bg-surface-4/70",
     unknown: "text-fg-3 bg-surface-4/50",
   }[kind];
-  const text = deskOnly ? "经前台" : pathText(path, nameOf);
+  const text = deskOnly ? `经 ${server}` : pathText(path, server, nameOf);
+  const title = {
+    direct: "直连：两台设备直接传",
+    member: `${text} 中转`,
+    public_relay: `${text} 中转（公益节点${path?.kind === "public_relay" && path.uri ? ` ${path.uri}` : ""}）`,
+    fallback: `别的路都不通，由 ${server} 转发`,
+    unreachable: text,
+    desk: `不走道路，由 ${server} 传话和传小文件`,
+    unknown: text,
+  }[kind];
   return (
-    <span className={cn("inline-flex h-5 max-w-full min-w-0 items-center rounded-full px-2 text-[11px] font-medium", tone, className)} title={path?.kind === "public_relay" ? `经 ${path.node} 中转` : path?.kind === "member" ? `${text} 中转` : text}>
+    <span className={cn("inline-flex h-5 max-w-full min-w-0 items-center rounded-full px-2 text-[11px] font-medium", tone, className)} title={title}>
       <span className="truncate">{text}</span>
     </span>
   );

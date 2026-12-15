@@ -105,6 +105,14 @@ pub struct RelayNode {
     /// `host:port`.
     pub name: String,
     pub uri: String,
+    /// On the owner's list and switched on; always true for the VPS's own nodes.
+    pub enabled: bool,
+    /// It accepts secure mode. Without it the node is of no use while devices join with pass
+    /// cards: nobody connects to it then (`expected` is 0).
+    pub secure: bool,
+    /// The owner's remark.
+    #[serde(default)]
+    pub note: String,
     /// Online devices connected to it now, out of those that should be.
     pub connected: u32,
     pub expected: u32,
@@ -122,7 +130,8 @@ pub struct RelaySeen {
 pub struct NetworkLink {
     pub a: DeviceId,
     pub b: DeviceId,
-    /// `None`: through the front desk, because one of them never joins the road.
+    /// `None`: through the front desk, because one of them never joins the road
+    /// (`desk_only`) or the owner wants it so (`prefer_desk`).
     pub path: Option<crate::net::PathKind>,
     pub latency_ms: Option<u32>,
     pub loss_pct: Option<f32>,
@@ -211,6 +220,13 @@ pub struct BrowserInfo {
     pub timezone: String,
 }
 
+/// `GET /ui/v1/auth/entry` (no login needed): what the first login asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebEntry {
+    /// A new browser must also give the fixed PIN set on the server.
+    pub fixed_pin: bool,
+}
+
 /// `POST /ui/v1/auth/enroll`: first login of a new browser with the 64-character key + PIN.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebEnrollBody {
@@ -218,6 +234,9 @@ pub struct WebEnrollBody {
     pub login_token: String,
     /// The PIN chosen for this browser (4–12 digits); stored only as an Argon2id hash.
     pub pin: String,
+    /// The fixed PIN of this web entry, when one is set (see [`WebEntry`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_pin: Option<String>,
     /// Non-extractable P-256 key generated in the browser.
     pub pubkey: PublicKey,
     /// HMAC proof for the issuing A (see `invite::web_proof_message`). The desk cannot

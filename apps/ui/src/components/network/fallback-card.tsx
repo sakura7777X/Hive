@@ -2,7 +2,7 @@
 import { Undo2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { useAction, useBackend, useViewer } from "../../api/hooks";
+import { useAction, useBackend, useServerName, useViewer } from "../../api/hooks";
 import type { FallbackMode, FallbackState, NetworkView } from "../../api/types";
 import { fallbackReason, tally } from "../../lib/network";
 import { useNow } from "../../lib/use-now";
@@ -19,7 +19,7 @@ const MODES: { value: FallbackMode; label: string }[] = [
 const MODE_HINT: Record<FallbackMode, string> = {
   auto: "平时关着。有设备互相连不上时自动打开，用完自动关。",
   force_on: "不会自己关。已经直连的设备照样直连，其余的可以一直走你的服务器，会用它的流量。",
-  force_off: "不会自己开。直连和公益中继都不通的设备，会互相连不上。",
+  force_off: "不会自己开。直连和公益节点都不通的设备，会互相连不上。",
 };
 
 const clock = (at: number) => new Date(at * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -35,6 +35,7 @@ function why(f: FallbackState, cutOff: number): string {
 export function FallbackCard({ view }: { view: NetworkView }) {
   const backend = useBackend();
   const { data: me } = useViewer();
+  const server = useServerName();
   const now = useNow();
   const [confirmOff, setConfirmOff] = useState(false);
   const set = useAction((mode: FallbackMode) => backend.setFallback(mode), { invalidate: [["network"], ["summary"]] });
@@ -50,12 +51,12 @@ export function FallbackCard({ view }: { view: NetworkView }) {
   // "auto" again while it is on: the desk tries to switch it off right away.
   const switchBack = () =>
     set.mutate("auto", {
-      onSuccess: () => toast.success("正在试着切回去", { description: "先关掉兜底中继看看。90 秒内有设备断开的话，会马上重新打开。" }),
+      onSuccess: () => toast.success("正在试着切回去", { description: "先让它停下看看。90 秒内有设备断开的话，会马上重新打开。" }),
     });
 
   return (
     <Card>
-      <CardHeader title="兜底中继" hint="直连和公益中继都不通时，由你自己的服务器顶上。" />
+      <CardHeader title={<span className="wrap-anywhere">由 {server} 转发</span>} hint="直连和公益节点都不通时，由你自己的服务器顶上（兜底中继）。" />
       <div className="px-5 pb-5">
         <p className="flex items-center gap-2.5 text-[17px] font-semibold tracking-[-0.01em] text-fg-1">
           <StatusDot light={f.enabled ? "yellow" : "gray"} className="size-2.5" />
@@ -85,7 +86,7 @@ export function FallbackCard({ view }: { view: NetworkView }) {
 
         {canSet ? (
           <>
-            <Segmented label="兜底中继" value={f.mode} onChange={choose} items={MODES} disabled={set.isPending} className="mt-5 flex w-full" />
+            <Segmented label="由服务器转发" value={f.mode} onChange={choose} items={MODES} disabled={set.isPending} className="mt-5 flex w-full" />
             <p className="mt-2.5 text-xs leading-relaxed text-fg-2">{MODE_HINT[f.mode]}</p>
           </>
         ) : null}
@@ -95,7 +96,7 @@ export function FallbackCard({ view }: { view: NetworkView }) {
       </div>
 
       <Dialog open={confirmOff} onOpenChange={setConfirmOff}>
-        <DialogContent title="让兜底中继一直关着？" description="直连和公益中继都不通的设备，会互相连不上，也不会再自动打开它来救急。设备和前台之间不受影响，你随时可以在这里改回自动。">
+        <DialogContent title="让它一直关着？" description="直连和公益节点都不通的设备，会互相连不上，也不会再自动打开它来救急。设备和服务器之间的联系不受影响，你随时可以在这里改回自动。">
           <div className="flex justify-end gap-2">
             <DialogClose asChild>
               <Button variant="ghost">取消</Button>

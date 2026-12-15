@@ -34,12 +34,14 @@ import type {
   NetworkView,
   ProcessInfo,
   PutResult,
+  RelayConfig,
   RequestKind,
   RoadAdmission,
   SessionInfo,
   Summary,
   UiEvent,
   Viewer,
+  WebEntry,
 } from "./types";
 
 /** The desk relays at most this much per upload (hive-proto `RELAY_FILE_MAX`). */
@@ -113,18 +115,24 @@ export class DeskBackend implements Backend {
     return (await loadBrowserKey()) !== null;
   }
 
-  /** First login on this browser: 64-character key + a new PIN. */
-  async firstLogin(key64: string, pin: string): Promise<SessionInfo> {
+  async entry(): Promise<WebEntry> {
+    return this.get<WebEntry>("/auth/entry");
+  }
+
+  /** First login on this browser: 64-character key + a new PIN (plus fixed PIN if required). */
+  async firstLogin(key64: string, pin: string, fixedPin?: string): Promise<SessionInfo> {
     const key = await generateBrowserKey();
     const inviteId = await webInviteId(key64);
     const info = { ...browserInfo(), fingerprint: await browserFingerprint() };
-    const session = await this.post<SessionInfo>("/auth/enroll", {
+    const body: Record<string, unknown> = {
       login_token: await webLoginToken(key64),
       pin,
       pubkey: key.pubkey,
       proof: await webProof(key64, inviteId, key.pubkey),
       browser: info,
-    });
+    };
+    if (fixedPin !== undefined) body.fixed_pin = fixedPin;
+    const session = await this.post<SessionInfo>("/auth/enroll", body);
     await saveBrowserKey(key);
     this.key = key;
     this.session = session;
@@ -202,6 +210,9 @@ export class DeskBackend implements Backend {
   rekey = (admission?: RoadAdmission) => this.call<RekeyAnswer>("server", "road.rekey", admission ? { admission } : {});
   setFallback = async (mode: FallbackMode) => {
     await this.call("server", "relay.fallback", { mode });
+  };
+  setRelays = async (nodes: RelayConfig[]) => {
+    await this.call("server", "relay.nodes", { nodes });
   };
   ps = (device: string, limit = 60) => this.call<ProcessInfo[]>(device, "ps.list", { limit });
   listFiles = (device: string, folder: FolderRef, path = "") => this.call<FileListing>(device, "files.list", { folder: folderParam(folder), path });

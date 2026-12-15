@@ -5,7 +5,7 @@
 import { Activity, Bell, FolderOpen, Inbox, KeyRound, LayoutGrid, Link2, type LucideIcon, Network, Send, Settings, ShieldAlert } from "lucide-react";
 import { type ReactNode, useId } from "react";
 import { Link, useLocation } from "wouter";
-import { useDeviceName, useSummary, useViewer } from "../api/hooks";
+import { useDeviceName, useServerName, useSummary, useViewer } from "../api/hooks";
 import type { Feature } from "../api/types";
 import { fallbackReason } from "../lib/network";
 import { cn, timeAgo } from "../lib/utils";
@@ -67,9 +67,12 @@ function Sidebar() {
   const { data: summary } = useSummary();
   const { data: me } = useViewer();
   return (
-    <aside className="sticky top-0 hidden h-dvh w-[232px] shrink-0 flex-col border-r border-line bg-surface-1 px-3 py-4 lg:flex">
-      <Logo />
-      <nav className="mt-6 flex flex-col gap-0.5">
+    <aside className="sticky top-0 hidden h-dvh w-[232px] shrink-0 flex-col border-r border-line bg-surface-1 px-3 pb-4 lg:flex">
+      {/* As high as the header, so that both make one bar (the desktop app has no other). */}
+      <div className="flex h-14 shrink-0 items-center pl-[var(--chrome-start,0px)]">
+        <Logo />
+      </div>
+      <nav className="mt-2 flex flex-col gap-0.5">
         {items.map((it) => {
           const active = isActive(location, it.href);
           return (
@@ -166,6 +169,7 @@ function Alerts() {
 /** Thin strip under the title: online count and the fallback relay (plan §12.1). */
 export function StatusStrip() {
   const { data: s } = useSummary();
+  const server = useServerName();
   if (!s) return null;
   return (
     <div className="flex flex-wrap items-center gap-2">
@@ -173,10 +177,10 @@ export function StatusStrip() {
         在线 {s.online}/{s.total}
       </Badge>
       {s.fallback.enabled ? (
-        <Tip content={fallbackReason(s.fallback) ?? "直连和公益中继都不通时，由你的服务器临时中转"}>
+        <Tip content={fallbackReason(s.fallback) ?? `别的路都不通，由 ${server} 临时转发`}>
           <Link href="/network">
             <Badge tone="warn" className="h-6 px-2.5">
-              <ShieldAlert className="size-3" />兜底中继已启用
+              <ShieldAlert className="size-3" />{server} 正在转发
             </Badge>
           </Link>
         </Tip>
@@ -222,14 +226,16 @@ export function AppShell({ children }: { children: ReactNode }) {
       <Sidebar />
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="glass safe-top sticky top-0 z-30 border-b border-line">
-          <div className="flex h-14 items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
-            <div className="lg:hidden">
+          {/* The desktop app has no system title bar: the window is dragged by this one, and
+              `--chrome-end` is the room for the window's own buttons. */}
+          <div data-tauri-drag-region className="flex h-14 items-center justify-between gap-3 px-4 pr-[calc(1rem+var(--chrome-end,0px))] sm:px-6 sm:pr-[calc(1.5rem+var(--chrome-end,0px))] lg:px-8 lg:pr-[calc(2rem+var(--chrome-end,0px))]">
+            <div className="pointer-events-none lg:hidden">
               <Logo />
             </div>
             <div className="hidden lg:block">
               <StatusStrip />
             </div>
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-3">
               <Alerts />
               <EclipseToggle />
             </div>

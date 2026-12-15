@@ -27,12 +27,60 @@ use hive_proto::{
     envelope::{ErrorCode, WebUnbanParams},
     invite::PendingWebEnrollment,
     limits::{WEB_FIRST_LOGIN_MAX_FAILS, WEB_LOGIN_MAX_FAILS, WEB_SESSION_SECS},
-    ui::{SessionInfo, WebChallenge, WebEnrollBody, WebLoginBody, web_login_message},
+    ui::{SessionInfo, WebChallenge, WebEnrollBody, WebEntry, WebLoginBody, web_login_message},
     ws::NotifyLevel,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+const FIXED_PIN_ID: &str = "web_fixed_pin";
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FixedPin {
+    salt: [u8; 16],
+    hash: [u8; 32],
+}
+
+pub fn valid_pin(pin: &str) -> bool {
+    (4..=12).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn hash_pin(pin: &str, salt: [u8; 16]) -> Result<[u8; 32]> {
+    let mut out = [0; 32];
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::default())
+        .hash_password_into(pin.as_bytes(), &salt, &mut out)
+        .map_err(|_| anyhow::anyhow!("pin derivation failed"))?;
+    Ok(out)
+}
+
+pub(crate) fn make_fixed_pin(pin: &str) -> Result<FixedPin> {
+    ensure!(valid_pin(pin), "fixed PIN must be 4-12 ASCII digits");
+    let salt = random_bytes();
+    let hash = hash_pin(pin, salt)?;
+    Ok(FixedPin { salt, hash })
+}
+
+pub(crate) fn save_fixed_pin(db: &Connection, pin: &FixedPin) -> Result<()> {
+    put(db, "system", FIXED_PIN_ID, pin)
+}
+
+pub(crate) fn clear_fixed_pin(db: &Connection) -> Result<()> {
+    db.execute(
+        "DELETE FROM records WHERE bucket=? AND id=?",
+        ["system", FIXED_PIN_ID],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn load_fixed_pin(db: &Connection) -> Result<Option<FixedPin>> {
+    get(db, "system", FIXED_PIN_ID)
+}
+
+pub(crate) fn has_fixed_pin(db: &Connection) -> Result<bool> {
+    Ok(load_fixed_pin(db)?.is_some())
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Browser {
@@ -112,7 +160,7 @@ pub fn unban(ctx: &mut Ctx, actor: Option<&DeviceId>, p: WebUnbanParams) -> Resu
     }
     ctx.audit(AuditKind::Unban, actor, None, "Login block lifted")
 }
-async fn derive(app: &App, pin: String, salt: [u8; 16]) -> Api<[u8; 32]> {
+async fn derive(app: &App, pin: Zeroizing<String>, salt: [u8; 16]) -> Api<[u8; 32]> {
     let permit = app
         .pins
         .clone()
@@ -120,11 +168,39 @@ async fn derive(app: &App, pin: String, salt: [u8; 16]) -> Api<[u8; 32]> {
         .map_err(|_| Fault(ErrorCode::RateLimited))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut out = [0; 32];
-        Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::default())
-            .hash_password_into(pin.as_bytes(), &salt, &mut out)
-            .map_err(|_| Fault(ErrorCode::Internal))?;
-        Ok(out)
+        hash_pin(&pin, salt).map_err(|_| Fault(ErrorCode::Internal))
+    })
+    .await
+    .map_err(|_| Fault(ErrorCode::Internal))?
+}
+
+async fn derive_enroll(
+    app: &App,
+    pin: Zeroizing<String>,
+    salt: [u8; 16],
+    fixed: Option<(FixedPin, Option<Zeroizing<String>>)>,
+) -> Api<([u8; 32], bool)> {
+    let permit = app
+        .pins
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Fault(ErrorCode::RateLimited))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let fixed_ok = match fixed {
+            None => true,
+            Some((expected, provided)) => {
+                let candidate = provided
+                    .as_deref()
+                    .map(String::as_str)
+                    .filter(|p| valid_pin(p));
+                let got = hash_pin(candidate.unwrap_or(""), expected.salt)
+                    .map_err(|_| Fault(ErrorCode::Internal))?;
+                candidate.is_some() && bool::from(expected.hash.ct_eq(&got))
+            }
+        };
+        let hash = hash_pin(&pin, salt).map_err(|_| Fault(ErrorCode::Internal))?;
+        Ok((hash, fixed_ok))
     })
     .await
     .map_err(|_| Fault(ErrorCode::Internal))?
@@ -199,6 +275,13 @@ fn create(ctx: &mut Ctx, b: &Browser, addr: &str) -> Result<Response> {
     )
         .into_response())
 }
+pub async fn entry(State(app): State<App>, headers: HeaderMap) -> Api<Json<WebEntry>> {
+    if !app.rate(format!("entry:{}", ip(&headers)), 60) {
+        return Err(Fault(ErrorCode::RateLimited));
+    }
+    let fixed_pin = app.tx(|ctx| has_fixed_pin(ctx.db)).await?;
+    Ok(Json(WebEntry { fixed_pin }))
+}
 pub async fn enroll_browser(
     State(app): State<App>,
     headers: HeaderMap,
@@ -213,12 +296,32 @@ pub async fn enroll_browser(
     if !app.rate(format!("first:{addr}"), 30) {
         return Err(Fault(ErrorCode::RateLimited));
     }
+    let addr_check = addr.clone();
+    let fp_check = fp.clone();
+    let key_check = key_id(&body.pubkey);
+    let fixed = app
+        .tx(move |ctx| {
+            ensure!(
+                !banned(ctx.db, &addr_check)?
+                    && !banned(ctx.db, &fp_check)?
+                    && !banned(ctx.db, &key_check)?,
+                Fault(ErrorCode::Banned)
+            );
+            load_fixed_pin(ctx.db)
+        })
+        .await?;
     let salt = random_bytes();
-    let valid = (4..=12).contains(&body.pin.len())
-        && body.pin.bytes().all(|b| b.is_ascii_digit())
-        && matches!(body.pubkey, PublicKey::P256(_))
-        && !body.proof.is_empty();
-    let hash = derive(&app, body.pin, salt).await?;
+    let pin = Zeroizing::new(body.pin);
+    let fixed_pin = body.fixed_pin.map(Zeroizing::new);
+    let valid =
+        valid_pin(&pin) && matches!(body.pubkey, PublicKey::P256(_)) && !body.proof.is_empty();
+    let (hash, fixed_ok) = derive_enroll(
+        &app,
+        pin,
+        salt,
+        fixed.clone().map(|expected| (expected, fixed_pin)),
+    )
+    .await?;
     let digest = web_login_hash(&body.login_token);
     app.tx(move |ctx| {
         ensure!(
@@ -227,6 +330,12 @@ pub async fn enroll_browser(
                 && !banned(ctx.db, &key_id(&body.pubkey))?,
             Fault(ErrorCode::Banned)
         );
+        let current_fixed = load_fixed_pin(ctx.db)?;
+        let fixed_valid = match (&fixed, &current_fixed) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a == b && fixed_ok,
+            _ => false,
+        };
         let mut matched = None;
         for e in all::<Entry>(ctx.db, "invite")? {
             if e.pending()
@@ -242,7 +351,7 @@ pub async fn enroll_browser(
         let unique = !all::<Browser>(ctx.db, "browser")?
             .iter()
             .any(|b| b.key == body.pubkey);
-        let Some((mut e, name)) = matched.filter(|_| valid && unique) else {
+        let Some((mut e, name)) = matched.filter(|_| valid && unique && fixed_valid) else {
             failed(ctx, &addr, &fp, WEB_FIRST_LOGIN_MAX_FAILS)?;
             return Ok(None);
         };
@@ -334,7 +443,7 @@ pub async fn login(
         })
         .await?;
     let salt = browser.as_ref().map_or([0; 16], |b| b.salt);
-    let hash = derive(&app, body.pin, salt).await?;
+    let hash = derive(&app, Zeroizing::new(body.pin), salt).await?;
     let signed = SignatureBytes::parse(&body.sig)
         .is_ok_and(|sig| verify_raw(&body.pubkey, &web_login_message(&body.nonce), &sig).is_ok());
     app.tx(move |ctx| {

@@ -32,7 +32,8 @@ export type DeviceKind = "computer" | "server" | "phone" | "browser" | "storage"
 export type PathKind =
   | { kind: "direct" }
   | { kind: "member"; via: DeviceId | null }
-  | { kind: "public_relay"; node: string }
+  /** `uri`: the address on the relay list, when it is one of the device's own connections. */
+  | { kind: "public_relay"; node: string; uri?: string | null }
   | { kind: "fallback" }
   | { kind: "unreachable" };
 
@@ -59,6 +60,8 @@ export interface GeoHint {
   label: string;
   lat_milli: number;
   lon_milli: number;
+  /** Looked up by the desk from the public IP. When sent: forget the owner's choice. */
+  auto?: boolean;
 }
 
 export interface DeviceMeta {
@@ -95,6 +98,8 @@ export interface DeviceView {
   open_ports?: OpenPorts;
   /** It never joins the road; everything to and from it goes through the front desk. */
   desk_only?: boolean;
+  /** The owner sends everything to and from it through the front desk, road or not. */
+  prefer_desk?: boolean;
 }
 
 /** D-24: how main-network devices join the road. */
@@ -179,6 +184,12 @@ export interface RelayNode {
   /** For example "225284.xyz:11010". */
   name: string;
   uri: string;
+  /** Switched on in the owner's list; always true for the server's own two nodes. */
+  enabled: boolean;
+  /** Takes devices that join with pass cards. Others are of use with the shared password only. */
+  secure: boolean;
+  /** The owner's remark. */
+  note: string;
   /** Online devices connected to it now. */
   connected: number;
   /** Online devices that should be. */
@@ -186,10 +197,18 @@ export interface RelayNode {
   seen: { device: DeviceId; up: boolean; latency_ms: number | null }[];
 }
 
+/** One public relay on the owner's list (`POST /road/relays` replaces the whole list). */
+export interface RelayConfig {
+  uri: string;
+  secure: boolean;
+  enabled: boolean;
+  note: string;
+}
+
 export interface NetworkLink {
   a: DeviceId;
   b: DeviceId;
-  /** null: the desk passes things on, because one of the two never joins the road (`desk_only`). */
+  /** null: the desk passes things on, because one of the two never joins the road (`desk_only`) or the owner wants it so (`prefer_desk`). */
   path: PathKind | null;
   latency_ms: number | null;
   loss_pct: number | null;
@@ -428,6 +447,10 @@ export interface LocalSettings {
   notify_file_arrived: boolean;
   /** Extra road ports (D-24). Only this device can set them; changing restarts its road briefly. */
   road_open?: OpenPorts;
+}
+
+export interface WebEntry {
+  fixed_pin: boolean;
 }
 
 export interface SessionInfo {

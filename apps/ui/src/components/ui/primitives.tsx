@@ -151,7 +151,7 @@ export function Switch({ className, ...props }: ComponentProps<typeof SwitchPrim
     >
       <SwitchPrimitive.Thumb
         className={cn(
-          "pointer-events-none block size-[18px] translate-x-[3px] rounded-full bg-[linear-gradient(180deg,#fffdf9,#e6ded3)] shadow-[0_1px_3px_rgb(0_0_0/0.35)] data-[state=checked]:bg-metal-fg data-[state=checked]:bg-none",
+          "pointer-events-none block size-[18px] translate-x-[3px] rounded-full bg-[linear-gradient(180deg,#ffffff,#ececef)] shadow-[0_1px_3px_rgb(0_0_0/0.35)] data-[state=checked]:bg-metal-fg data-[state=checked]:bg-none",
           "transition-transform duration-200 [transition-timing-function:var(--ease-out)] data-[state=checked]:translate-x-[21px]",
         )}
       />
@@ -192,7 +192,7 @@ export const DialogClose = DialogPrimitive.Close;
 export function DialogContent({ title, description, children, className }: { title: ReactNode; description?: ReactNode; children: ReactNode; className?: string }) {
   return (
     <DialogPrimitive.Portal>
-      <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-[rgb(18_12_7/0.5)] backdrop-blur-[3px] data-[state=closed]:animate-[fade-out_140ms_ease-out_forwards] data-[state=open]:animate-[fade-in_180ms_ease-out]" />
+      <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-[rgb(14_14_18/0.42)] backdrop-blur-[3px] data-[state=closed]:animate-[fade-out_140ms_ease-out_forwards] data-[state=open]:animate-[fade-in_180ms_ease-out]" />
       <DialogPrimitive.Content
         className={cn(
           "satin fixed top-1/2 left-1/2 z-50 outline-none max-h-[88dvh] w-[min(92vw,480px)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-[20px] p-6 shadow-pop",

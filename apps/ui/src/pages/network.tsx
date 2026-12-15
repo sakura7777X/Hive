@@ -2,7 +2,7 @@
 import { Grid3x3, List, Network as NetworkIcon } from "lucide-react";
 import { type ReactNode, useCallback, useMemo, useState } from "react";
 import { useLocation } from "wouter";
-import { useDeviceName, useDevices, useNetwork } from "../api/hooks";
+import { useDeviceName, useDevices, useNetwork, useServerName } from "../api/hooks";
 import type { Light } from "../api/types";
 import { DeviceLinks } from "../components/network/device-links";
 import { FallbackCard } from "../components/network/fallback-card";
@@ -35,6 +35,7 @@ export function NetworkPage() {
   const { data: view, isLoading, error, refetch } = useNetwork();
   const { data: devices } = useDevices();
   const nameOf = useDeviceName();
+  const server = useServerName();
   const [, navigate] = useLocation();
   const [picked, setPicked] = useState<Look | null>(() => localStorage.getItem(LOOK_KEY) as Look | null);
   const [narrow] = useState(() => matchMedia("(max-width: 640px)").matches);
@@ -74,7 +75,7 @@ export function NetworkPage() {
     );
   }
 
-  const says = verdict(view);
+  const says = verdict(view, server);
   const counts = tally(view.links);
   const filter = only && counts[only] > 0 ? only : null;
   const look: Look = picked ?? (linked.length > GRID_FIRST_MAX || narrow ? "list" : "grid");

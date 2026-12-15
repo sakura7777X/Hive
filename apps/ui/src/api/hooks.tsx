@@ -126,6 +126,12 @@ export function useDeviceName(): (id: string) => string {
   }, [data]);
 }
 
+/** What the owner calls the server that passes things on (the front desk and standby relay). */
+export function useServerName(): string {
+  const { data: devices } = useDevices();
+  return devices?.find((d) => d.role === "S" && d.status !== "revoked")?.meta.name.trim() || "服务器";
+}
+
 export function useProcesses(id: string, enabled: boolean) {
   const b = useBackend();
   // The task manager refreshes every 2 s while open (plan §12.2).

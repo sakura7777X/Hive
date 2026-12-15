@@ -5,6 +5,7 @@
  * screen readers and the keyboard.
  */
 import { type PointerEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useServerName } from "../../api/hooks";
 import type { DeviceView, NetworkLink } from "../../api/types";
 import { type LinkWay, WAYS, wayOf } from "../../lib/network";
 import { cn } from "../../lib/utils";
@@ -39,6 +40,7 @@ function cellText(way: LinkWay, ms: number | null): string {
 }
 
 export function LinkMatrix({ devices, links, only, nameOf, onOpen }: { devices: DeviceView[]; links: NetworkLink[]; only: LinkWay | null; nameOf: (id: string) => string; onOpen: (id: string) => void }) {
+  const server = useServerName();
   const roomy = devices.length <= ROOMY_MAX;
   const gap = roomy ? 3 : 2;
   const h = roomy ? 36 : 14;
@@ -98,7 +100,7 @@ export function LinkMatrix({ devices, links, only, nameOf, onOpen }: { devices: 
             <span className="text-fg-3">和</span>
             <span className="max-w-[40%] truncate font-medium text-fg-1">{nameOf(ends[1].device_id)}</span>
             <PathChip path={link.path?.kind === "member" ? { kind: "member", via: null } : link.path} deskOnly={!link.path} />
-            <span className="tnum truncate text-xs text-fg-3">{linkDetail(link, nameOf)}</span>
+            <span className="tnum truncate text-xs text-fg-3">{linkDetail(link, nameOf, server)}</span>
           </>
         ) : (
           <span className="text-fg-3">{roomy ? "数字是延迟（毫秒），空着的两台本来就不互通。指到或点一下格子看详情。" : "每一格是一对设备。指到或点一下格子看详情。"}</span>

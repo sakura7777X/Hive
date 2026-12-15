@@ -1,68 +1,88 @@
-import { ArrowDown, ArrowLeft, Check, Cpu, Network, Pencil, ShieldCheck, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, Cpu, ImageUp, Network, Pencil, ShieldCheck } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link, useLocation } from "wouter";
-import { useAction, useBackend, useDevice, useDeviceName, useDevices, useNetwork, useProcesses } from "../api/hooks";
-import type { DeviceView, MetricsPoint } from "../api/types";
+import { useAction, useBackend, useDevice, useDeviceName, useDevices, useNetwork, useProcesses, useServerName, useViewer } from "../api/hooks";
+import type { DeviceView, MetricsPoint, Role } from "../api/types";
 import { ActivityList } from "../components/activity-list";
 import { AreaChart } from "../components/charts";
+import { EditDevice } from "../components/edit-device";
 import { FileBrowser } from "../components/file-browser";
 import { GrantSwitches } from "../components/grant-switches";
 import { PeerGrid } from "../components/network/peers";
 import { DeviceAvatar, MetricBar, PathChip, StatusLabel } from "../components/status";
-import { Button, Card, CardHeader, Empty, Input, Skeleton, Tabs, TabsContent, TabsList } from "../components/ui/primitives";
+import { Button, Card, CardHeader, Empty, Skeleton, Switch, Tabs, TabsContent, TabsList } from "../components/ui/primitives";
 import { linksByDevice, tally, tallyText } from "../lib/network";
+import { placeName } from "../lib/places";
 import { cn, formatBytes, formatRate, formatUptime, pct, portsText, timeAgo } from "../lib/utils";
 
-function NameEditor({ device }: { device: DeviceView }) {
-  const backend = useBackend();
+function Title({ device, canEdit }: { device: DeviceView; canEdit: boolean }) {
   const [editing, setEditing] = useState(false);
-  const [name, setName] = useState(device.meta.name);
-  const [note, setNote] = useState(device.meta.note);
-  const save = useAction(() => backend.setMeta(device.device_id, { name: name.trim(), note: note.trim() }), {
-    success: "已保存",
-    invalidate: [["devices"], ["device", device.device_id]],
-  });
-  if (!editing) {
-    return (
+  const { name, note } = device.meta;
+  const avatar = <DeviceAvatar device={device} size={52} className="rounded-[14px] text-base" />;
+  return (
+    <div className="flex min-w-[min(100%,16rem)] flex-1 items-center gap-4">
+      {canEdit ? (
+        <button type="button" onClick={() => setEditing(true)} className="pressable group relative shrink-0 rounded-[14px]" aria-label="换头像">
+          {avatar}
+          <span className="absolute inset-0 grid place-items-center rounded-[14px] bg-black/45 text-white opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100">
+            <ImageUp className="size-5" />
+          </span>
+        </button>
+      ) : (
+        avatar
+      )}
       <div className="min-w-0 flex-1">
         <div className="flex items-start gap-2">
           {/* The detail page is where the whole name is shown: wrap (two lines at most). */}
-          <h1 className="line-clamp-2 text-[26px] leading-tight font-semibold tracking-[-0.02em] wrap-anywhere" title={device.meta.name || device.device_id}>
-            {device.meta.name || device.device_id}
+          <h1 className="line-clamp-2 text-[26px] leading-tight font-semibold tracking-[-0.02em] wrap-anywhere" title={name || device.device_id}>
+            {name || device.device_id}
           </h1>
-          <Button variant="ghost" size="icon-sm" className="shrink-0" aria-label="修改名称和备注" onClick={() => setEditing(true)}>
-            <Pencil />
-          </Button>
+          {canEdit ? (
+            <Button variant="ghost" size="icon-sm" className="shrink-0" aria-label="修改资料" onClick={() => setEditing(true)}>
+              <Pencil />
+            </Button>
+          ) : null}
         </div>
-        <p className="mt-1 line-clamp-2 text-[13px] text-fg-2 wrap-anywhere" title={device.meta.note || undefined}>{device.meta.note || "没有备注"}</p>
+        <p className="mt-1 line-clamp-2 text-[13px] text-fg-2 wrap-anywhere" title={note || undefined}>
+          {note || "没有备注"}
+        </p>
       </div>
-    );
-  }
+      <EditDevice device={device} open={editing} onOpenChange={setEditing} />
+    </div>
+  );
+}
+
+/** What a permission code stands for. Only the owner sees codes (decision D-26). */
+const ROLE_TEXT: Record<Role, string> = {
+  X: "你自己的设备",
+  A: "总管",
+  B: "agent",
+  C: "外包机，只认它的上级",
+  D: "公共仓库",
+  S: "服务器",
+};
+
+/** Sends everything about this device through the server, for when a borrowed relay is slow. */
+function PreferDesk({ device, server }: { device: DeviceView; server: string }) {
+  const backend = useBackend();
+  const set = useAction((on: boolean) => backend.setMeta(device.device_id, { prefer_desk: on }), {
+    success: "已保存，几秒后生效",
+    invalidate: [["devices"], ["device", device.device_id], ["network"]],
+  });
   return (
-    <form
-      className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-center"
-      onSubmit={(e) => {
-        e.preventDefault();
-        save.mutate(undefined, { onSuccess: () => setEditing(false) });
-      }}
-    >
-      <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="名称" className="h-9 sm:w-56" autoFocus maxLength={64} />
-      <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注" className="h-9 sm:flex-1" maxLength={200} />
-      <div className="flex gap-1">
-        <Button type="submit" variant="primary" size="icon" aria-label="保存" disabled={save.isPending}>
-          <Check />
-        </Button>
-        <Button type="button" variant="ghost" size="icon" aria-label="取消" onClick={() => setEditing(false)}>
-          <X />
-        </Button>
-      </div>
-    </form>
+    <label className="flex items-center justify-between gap-6 border-t border-line px-5 py-4">
+      <span className="min-w-0">
+        <span className="block text-[13px] font-medium text-fg-1 wrap-anywhere">这台设备一律经 {server}</span>
+        <span className="mt-1 block text-xs leading-relaxed text-fg-3">中转太慢、太卡时打开：命令、申请和文件都不走道路，改由 {server} 转交。开着时，超过 50 MB 的文件传不了。</span>
+      </span>
+      <Switch checked={!!device.prefer_desk} disabled={set.isPending} onCheckedChange={(on) => set.mutate(on)} />
+    </label>
   );
 }
 
 /** How it joins the road (D-24): its own pass card, or a secret it shares. */
-function joinText(d: DeviceView): string {
-  if (d.desk_only) return "不组网，只走前台";
+function joinText(d: DeviceView, server: string): string {
+  if (d.desk_only) return `不组网，只经 ${server}`;
   const j = d.road_join;
   if (!j) return "—";
   const how = j.card_expires != null ? `过路卡 · ${new Date(j.card_expires * 1000).toLocaleDateString("zh-CN")} 到期` : d.role === "C" ? "专线密码" : "网络密码";
@@ -193,6 +213,8 @@ export function DevicePage({ id }: { id: string }) {
   const { data, isLoading, error } = useDevice(id);
   const [tab, setTab] = useState("overview");
   const nameOf = useDeviceName();
+  const server = useServerName();
+  const { data: me } = useViewer();
   const { data: devices } = useDevices();
   const { data: network } = useNetwork();
   const [, navigate] = useLocation();
@@ -212,6 +234,7 @@ export function DevicePage({ id }: { id: string }) {
   const d = data.device;
   const caps = new Set(d.viewer_capabilities);
   const canView = caps.has("view");
+  const owner = me?.role === "X";
   const tabs = [
     { value: "overview", label: "概览" },
     ...(network ? [{ value: "links", label: "连接" }] : []),
@@ -226,23 +249,22 @@ export function DevicePage({ id }: { id: string }) {
         <ArrowLeft className="size-4" />看板
       </Link>
       <div className="mb-6 flex flex-wrap items-center gap-4">
-        <div className="flex min-w-[min(100%,16rem)] flex-1 items-center gap-4">
-          <DeviceAvatar device={d} size={52} className="rounded-[14px] text-base" />
-          <NameEditor device={d} />
-        </div>
+        <Title device={d} canEdit={owner || me?.role === "A"} />
         <div className="ml-auto flex items-center gap-3">
-          {d.light === "red" || d.light === "gray" ? null : <PathChip path={d.path} nameOf={nameOf} deskOnly={d.desk_only} />}
+          {d.light === "red" || d.light === "gray" ? null : <PathChip path={d.path} nameOf={nameOf} deskOnly={d.desk_only || d.prefer_desk} />}
           <StatusLabel light={d.light} reason={d.light_reason} />
         </div>
       </div>
-      <dl className="satin mb-6 grid grid-cols-2 gap-x-4 gap-y-4 rounded-card px-5 py-4 sm:grid-cols-4">
+      <dl className="satin mb-6 grid grid-cols-2 gap-x-4 gap-y-4 rounded-card px-5 py-4 sm:grid-cols-3 lg:grid-cols-5">
         <Fact label="主机名" value={d.hostname ?? "—"} />
         <Fact label="系统" value={{ linux: "Linux", windows: "Windows", macos: "macOS", ios: "iOS", web: "网页", other: "其他" }[d.platform]} />
         <Fact label="虚拟地址" value={d.ipv4 ?? "—"} />
         <Fact label="版本" value={d.agent_version ? `${d.agent_version}${d.update_available ? ` → ${d.update_available}` : ""}` : "—"} />
+        <Fact label="位置" value={d.meta.location ? `${placeName(d.meta.location)}${d.meta.location.auto ? "（按 IP）" : ""}` : "不知道"} />
         <Fact label="最后心跳" value={timeAgo(d.last_seen)} />
         <Fact label="工牌有效期" value={d.badge_valid_until ? new Date(d.badge_valid_until * 1000).toLocaleDateString("zh-CN") : "—"} />
-        <Fact label="入网方式" value={joinText(d)} wrap />
+        {owner ? <Fact label="权限" value={`${d.role} · ${ROLE_TEXT[d.role]}`} wrap /> : null}
+        <Fact label="入网方式" value={joinText(d, server)} wrap />
         <Fact label="道路上开放的端口" value={portsText(d.open_ports)} wrap />
       </dl>
       <Tabs value={tab} onValueChange={setTab}>
@@ -254,7 +276,7 @@ export function DevicePage({ id }: { id: string }) {
           <Card>
             <CardHeader
               title="和别的设备怎么连"
-              hint={peers.length ? `${tallyText(tally(peers))}。没打通的会一直在后台再试，成功了自动换成直连。` : undefined}
+              hint={peers.length ? `${tallyText(tally(peers), server)}。没打通的会一直在后台再试，成功了自动换成直连。` : undefined}
               action={
                 <Button asChild size="sm">
                   <Link href="/network">看全部设备</Link>
@@ -266,6 +288,7 @@ export function DevicePage({ id }: { id: string }) {
             ) : (
               <Empty icon={<Network />} title="现在没有连接" hint={d.light === "red" || d.light === "gray" ? "这台设备不在线。它回来以后，这里会显示它怎么连到别的设备。" : "还没有别的在线设备可以连。"} />
             )}
+            {owner && me?.can_sign && !d.desk_only && d.status === "active" && d.role !== "C" && d.role !== "S" ? <PreferDesk device={d} server={server} /> : null}
           </Card>
         </TabsContent>
         <TabsContent value="tasks">{tab === "tasks" ? <TaskManager id={d.device_id} /> : null}</TabsContent>

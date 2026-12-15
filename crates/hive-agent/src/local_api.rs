@@ -107,7 +107,8 @@ pub fn router(agent: Arc<Agent>) -> Router {
         .route("/local/update/apply", post(update_apply))
         .route("/local/road/{what}", post(road_switch))
         .route("/road/rekey", post(road_rekey))
-        .route("/road/fallback", post(road_fallback));
+        .route("/road/fallback", post(road_fallback))
+        .route("/road/relays", post(road_relays));
     let cli = Router::new()
         .route("/directory", get(directory))
         .route("/status/{id}", get(remote_status))
@@ -342,6 +343,7 @@ fn cached_view(viewer: Option<&(DeviceId, Role)>, p: &hive_proto::ws::PeerEntry)
         open_ports: Default::default(),
         pubkey: Some(p.pubkey.clone()),
         desk_only: false,
+        prefer_desk: false,
     }
 }
 
@@ -934,6 +936,14 @@ async fn road_fallback(
     Json(p): Json<hive_proto::envelope::RelayFallbackParams>,
 ) -> ApiResult<Json<serde_json::Value>> {
     owner_letter(&agent, Action::RelayFallback, &p).await
+}
+
+/// Replace the list of public relays (A or X).
+async fn road_relays(
+    State(agent): State<AppState>,
+    Json(p): Json<hive_proto::envelope::RelayNodesParams>,
+) -> ApiResult<Json<serde_json::Value>> {
+    owner_letter(&agent, Action::RelayNodes, &p).await
 }
 
 /// Sign a letter to the desk and pass its answer on; a refusal becomes a 409.

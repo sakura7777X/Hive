@@ -48,6 +48,8 @@ pub const DESK_FRAME_MAX: usize = DESK_JSON_MAX + RELAY_BODY_MAX;
 pub const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 /// Avatar size limit (bytes of the data URL).
 pub const AVATAR_MAX: usize = 96 * 1024;
+/// Public relays on the owner's list.
+pub const RELAY_NODES_MAX: usize = 32;
 
 /// Default per-sender quota on someone else's public shelf (plan §10.5).
 pub const QUOTA_PUBLIC_PER_SENDER: u64 = 10 * 1024 * 1024 * 1024;

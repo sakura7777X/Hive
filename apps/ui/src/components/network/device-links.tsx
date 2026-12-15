@@ -1,6 +1,7 @@
 /** Every device with the mix of its connections; open one to see them one by one. */
 import { ChevronDown } from "lucide-react";
 import { useMemo, useState } from "react";
+import { useServerName } from "../../api/hooks";
 import type { DeviceView } from "../../api/types";
 import { type LinkWay, type PeerLink, byUrgency, tally, tallyText, wayOf } from "../../lib/network";
 import { cn } from "../../lib/utils";
@@ -15,6 +16,7 @@ const FIRST = 12;
 export function DeviceLinks({ devices, links, only, nameOf, onOpen }: { devices: DeviceView[]; links: Map<string, PeerLink[]>; only: LinkWay | null; nameOf: (id: string) => string; onOpen: (id: string) => void }) {
   const [open, setOpen] = useState<string | null>(null);
   const [all, setAll] = useState(false);
+  const server = useServerName();
   const rows = useMemo(
     () =>
       devices
@@ -45,7 +47,7 @@ export function DeviceLinks({ devices, links, only, nameOf, onOpen }: { devices:
                   <span className="block truncate text-[13px] font-medium text-fg-1" title={nameOf(id)}>
                     {nameOf(id)}
                   </span>
-                  <span className="tnum block truncate text-xs text-fg-3">{tallyText(t)}</span>
+                  <span className="tnum block truncate text-xs text-fg-3">{tallyText(t, server)}</span>
                 </span>
                 <WayBar tally={t} className="w-16 shrink-0 sm:w-40" />
                 <ChevronDown className={cn("size-4 shrink-0 text-fg-4 transition-transform duration-200 ease-out", expanded && "rotate-180")} />

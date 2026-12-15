@@ -31,6 +31,7 @@ const CSS = `
 .drop{box-shadow:0 calc(14 * var(--u)) calc(34 * var(--u)) calc(-10 * var(--u)) #0b070575,0 calc(3 * var(--u)) calc(8 * var(--u)) #0b070538}
 .bezel{box-shadow:0 0 calc(3 * var(--u)) #22170f40;
   background:conic-gradient(from 0deg,#a4a19f,#f8f6f1 36deg,#97928e 54deg,#444041 68deg,#484545 76deg,#f7f1e9 94deg,#a29484 100deg,#fffefa 104deg 119deg,#f4ede7 139deg,#887e76 159deg,#b9b2ad 184deg,#e8e2d9 225deg,#aca398 237deg,#58514d 251deg,#d8d0c8 268deg,#dfd6cb 282deg,#fffcf8 291deg,#fff 308deg,#a29c94 320deg,#85807d 340deg,#a4a19f)}
+.bezel-day{background:linear-gradient(180deg,#a9a9b3,#c9c9d1 45%,#f3f3f6)}
 .well{inset:calc(5.5 * var(--u));overflow:hidden;background:#100e10}
 .well>*{inset:0}
 .sat-night{background:
@@ -40,12 +41,8 @@ const CSS = `
   radial-gradient(ellipse 34% 70% at 21% 15%,#201e1e 16%,transparent 100%),
   radial-gradient(ellipse 62.6% 160% at 61.7% -5.4%,#100e10 56%,#131112 76%,#1c1918 85%,#322c29 94%,#473f39 100%,#675f57 109%,#6f665e 115%,#554c46 130%)}
 .sat-day{background:
-  repeating-linear-gradient(22deg,#fff8f006,#4d3e3203 .6%,transparent 1.1%),
-  radial-gradient(ellipse 22% 90% at 96% 55%,#f6ede2 0%,#e8dfd69c 45%,transparent 84%),
-  radial-gradient(ellipse 40% 70% at 48% 62%,#cbc6c1 0%,#d3cfca 38%,transparent 85%),
-  radial-gradient(ellipse 30% 60% at 52% 20%,#f7eee5 4%,#efe6dc 32%,transparent 99%),
-  radial-gradient(ellipse 49% 90% at 25% 110%,#a2978b 0%,transparent 74%),
-  linear-gradient(147deg,#d6ccc2 3%,#ebe6e0 35%,#e4dfd9 70%,#efe3d8 86%,#d9d0c6)}
+  radial-gradient(ellipse 30% 90% at 92% 60%,#f1f1f4 0%,transparent 80%),
+  linear-gradient(180deg,#c6c6ce,#d5d5dc 34%,#dfdfe5 72%,#e9e9ee)}
 .dust{opacity:0}
 .dust circle{fill:#fff}
 .shade{background:#08080bd6;opacity:0}
@@ -79,15 +76,10 @@ const CSS = `
   radial-gradient(ellipse 66% 52% at 53% 10%,#46413b 0%,#312b25 29%,transparent 71%),
   linear-gradient(165deg,#1c1918 0%,#060506 46%,#060506 70%,#1c1713);
   box-shadow:inset 0 calc(6 * var(--u)) calc(22 * var(--u)) #ffe5c12b,inset 0 calc(-18 * var(--u)) calc(30 * var(--u)) #e8d7cb57,inset calc(-10 * var(--u)) calc(-9 * var(--u)) calc(12 * var(--u)) #895e3047}
-.clear{opacity:1;background:conic-gradient(#eee5da,#84766c 31deg,#837a72 59deg,#ad9f93 90deg,#fff 114deg 172deg,#f5e4d7 190deg,#9b897b 228deg,#c1afa0 272deg,#fff 304deg 344deg,#eee5da)}
-.clear::before{background:
-  repeating-linear-gradient(22deg,#fff5ea03,#48392e02 .44%,transparent .8%),
-  radial-gradient(ellipse 74% 75% at 22% 80%,#ebded2 0%,transparent 73%),
-  radial-gradient(ellipse 43% 64% at 2% 55%,#c9bbae 0%,transparent 100%),
-  radial-gradient(ellipse 54% 46% at 85% 4%,#cdc2b7 0%,transparent 82%),
-  linear-gradient(150deg,#a89e95,#a39a91 48%,#9b948d 72%,#b9afa5);
-  box-shadow:inset 0 calc(12 * var(--u)) calc(12 * var(--u)) #3c332c80,inset 0 calc(-10 * var(--u)) calc(9 * var(--u)) #806953a1,inset 0 calc(-24 * var(--u)) calc(20 * var(--u)) #ffefe3b8,inset calc(-12 * var(--u)) 0 calc(15 * var(--u)) #54493c47,inset calc(15 * var(--u)) 0 calc(11 * var(--u)) #4c3b2fb8,inset calc(25 * var(--u)) 0 calc(17 * var(--u)) #fbf4eab3}
-.caustic{inset:calc(12 * var(--u));box-shadow:inset 0 0 calc(7 * var(--u)) calc(3 * var(--u)) #47332499,0 0 calc(8 * var(--u)) #fff4d8b8;mask-image:linear-gradient(134deg,#0008,transparent 35% 47%,black 91%);-webkit-mask-image:linear-gradient(134deg,#0008,transparent 35% 47%,black 91%);filter:blur(calc(3 * var(--u)));opacity:.7}
+.clear{opacity:1;background:linear-gradient(180deg,#ffffff,#a9b9cb)}
+.clear::before{background:linear-gradient(168deg,#bcd7f2 0%,#d8e8f8 48%,#f4f9fe 100%);
+  box-shadow:inset 0 calc(-10 * var(--u)) calc(18 * var(--u)) #9db6d044,inset 0 calc(7 * var(--u)) calc(11 * var(--u)) #ffffffcc}
+.caustic{inset:calc(12 * var(--u));box-shadow:inset 0 0 calc(7 * var(--u)) calc(3 * var(--u)) #56525299,0 0 calc(8 * var(--u)) #f7f6f3b8;mask-image:linear-gradient(134deg,#24242688,transparent 35% 47%,black 91%);-webkit-mask-image:linear-gradient(134deg,#24242688,transparent 35% 47%,black 91%);filter:blur(calc(3 * var(--u)));opacity:.7}
 .orbit{inset:calc(3 * var(--u));overflow:hidden}
 .orbit svg{position:absolute;inset:0;width:100%;height:100%;display:block}
 .reflection{overflow:hidden;transform-origin:50% 50%}
@@ -158,6 +150,7 @@ function markup(uid: string): string {
   <div class="control"><div class="stage">
     <div class="drop"></div>
     <div class="bezel"></div>
+    <div class="abs bezel-day" data-k="rim"></div>
     <div class="well">
       <div class="sat-night"></div>
       <div class="sat-day" data-k="day"></div>
@@ -166,7 +159,7 @@ function markup(uid: string): string {
       <div class="sheen" data-k="sheen"></div>
       <div class="halo cool" data-k="haloCool"></div>
       <div class="halo warm" data-k="haloWarm"></div>
-      <div class="abs lip"></div>
+      <div class="abs lip" data-k="lip"></div>
     </div>
     <div class="traveler" data-k="traveler">
       <div class="lens" data-k="lens">
@@ -177,7 +170,7 @@ function markup(uid: string): string {
       </div>
       <div class="orbit"><svg viewBox="${-LENS_W / 2} ${-LENS_H / 2} ${LENS_W} ${LENS_H}" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
         <defs>
-          <radialGradient id="${id("sun")}" cx=".42" cy=".38" r=".72"><stop offset="0" stop-color="#fffefa"/><stop offset=".55" stop-color="#fff4d6"/><stop offset=".9" stop-color="#ffe0a0"/><stop offset="1" stop-color="#f6c677"/></radialGradient>
+          <radialGradient id="${id("sun")}" cx=".42" cy=".38" r=".72"><stop offset="0" stop-color="#fffdf4"/><stop offset=".4" stop-color="#ffe9ae"/><stop offset=".8" stop-color="#ffcb62"/><stop offset="1" stop-color="#f9b440"/></radialGradient>
           <radialGradient id="${id("bloom")}"><stop offset="0" stop-color="#fff6dc" stop-opacity=".95"/><stop offset=".3" stop-color="#ffeac0" stop-opacity=".42"/><stop offset=".62" stop-color="#ffdca0" stop-opacity=".12"/><stop offset="1" stop-color="#ffd088" stop-opacity="0"/></radialGradient>
           <radialGradient id="${id("aureole")}"><stop stop-color="#ffd488" stop-opacity=".05"/><stop offset=".28" stop-color="#ffce80" stop-opacity=".14"/><stop offset=".35" stop-color="#ffda94" stop-opacity=".3"/><stop offset=".39" stop-color="#ffdb9c" stop-opacity=".18"/><stop offset=".49" stop-color="#ffd688" stop-opacity=".08"/><stop offset="1" stop-color="#f0bd74" stop-opacity="0"/></radialGradient>
           <radialGradient id="${id("corona")}"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".44" stop-color="#fff" stop-opacity="1"/><stop offset=".47" stop-color="#fffaf0" stop-opacity=".85"/><stop offset=".54" stop-color="#ffeccb" stop-opacity=".42"/><stop offset=".68" stop-color="#ffd7a0" stop-opacity=".14"/><stop offset="1" stop-color="#ffc888" stop-opacity="0"/></radialGradient>
@@ -278,10 +271,14 @@ export function paint(scene: Scene, { p, speed }: Pick<EclipseMotion, "p" | "spe
   scene.reflection.style.setProperty("--shine-y", `${f(p * 14)}%`);
   fade("clear", (1 - smooth(0.1, 0.42, p)) * (1 - 0.45 * halo));
   fade("amber", smooth(0, 0.28, p) * (1 - smooth(0.66, 0.9, p)));
-  fade("caustic", 0.35 + 0.4 * night);
+  // The knob's glass tricks belong to the dark: on white they only blur its outline.
+  fade("caustic", 0.75 * night);
+  fade("reflection", night);
 
   // The track: day and night satin cross-fade; totality darkens it; the light follows the lens.
   fade("day", 1 - night);
+  fade("rim", 1 - night);
+  fade("lip", 0.4 + 0.6 * night);
   fade("dust", smooth(0.62, 0.98, p));
   fade("shade", 0.94 * dark);
   move("sheen", `translateX(${f((p - 0.5) * -26)}%)`);
@@ -302,6 +299,8 @@ export function paint(scene: Scene, { p, speed }: Pick<EclipseMotion, "p" | "spe
   // One disc all the way: it covers the sun, then grows and is lit from its lower left edge.
   const angle = 118 + 8 * smooth(0.62, 0.97, p);
   attr("moon", "transform", `translate(${f(offset + 2.6 * grow)} ${f(-2.6 * grow)})`);
+  // By full day it waits beside the sun; on the white knob its edge would show as a dark sliver.
+  attr("moon", "opacity", f(smooth(0.015, 0.09, p)));
   attr("moonRot", "transform", `rotate(${f(angle)}) scale(${(1 + (NIGHT_MOON_R / MOON_R - 1) * grow).toFixed(3)})`);
   attr("darkDisk", "opacity", f(1 - smooth(0.71, 0.82, p)));
   attr("eclRim", "opacity", f(1 - grow));

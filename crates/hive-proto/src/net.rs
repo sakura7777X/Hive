@@ -169,7 +169,12 @@ pub enum PathKind {
     },
     /// Through a public (community) relay node.
     PublicRelay {
+        /// The node's own EasyTier name.
         node: String,
+        /// The address we reach it at, as in the relay list; `None` when the relay in use is
+        /// not one of our own connections.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
     },
     /// Through the VPS last-resort relay.
     Fallback,

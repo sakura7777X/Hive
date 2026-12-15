@@ -9,7 +9,7 @@ use hive_proto::{
     DeviceId, Role,
     audit::AuditKind,
     badge::{BadgeBody, BadgeChain, HolderKind},
-    device::DeviceMeta,
+    device::{DeviceMeta, GeoHint},
     heartbeat::Heartbeat,
     ids::Platform,
     limits::{CREDENTIAL_TTL_SECS, PEER_API_PORT},
@@ -48,6 +48,12 @@ pub struct Device {
     /// The port its peer API listens on, as it said in its hello (review F-21).
     #[serde(default)]
     pub peer_port: Option<u16>,
+    /// Location looked up from the public IP on connect (owner's `meta.location` wins).
+    #[serde(default)]
+    pub auto_location: Option<GeoHint>,
+    /// The owner wants everything to and from this device to go through the front desk.
+    #[serde(default)]
+    pub prefer_desk: bool,
 }
 
 impl Device {
@@ -117,7 +123,15 @@ impl Device {
             red_alert: false,
             relay: None,
             peer_port: None,
+            auto_location: None,
+            prefer_desk: false,
         })
+    }
+    pub fn effective_location(&self) -> Option<GeoHint> {
+        self.meta
+            .location
+            .clone()
+            .or_else(|| self.auto_location.clone())
     }
     pub fn ip(&self) -> Option<String> {
         self.assignment
@@ -250,7 +264,7 @@ impl Device {
                 .auth
                 .clone()
         };
-        let peers = bootstrap_peers(ctx, vps, secure_mode);
+        let peers = bootstrap_peers(ctx, vps, secure_mode)?;
         // The VPS's main node never carries data, for the main network or for private lines:
         // it introduces devices to each other. Carrying data is the standby relay's job.
         let mut a = NetworkAssignment {
@@ -358,14 +372,18 @@ pub fn applied(ctx: &mut Ctx, id: &DeviceId, network: String, revision: u64) -> 
     ctx.after(|s| s.cleanup.notify_one());
     ctx.audit(AuditKind::Rekey, Some(id), None, "Assignment applied")
 }
-pub fn directory(db: &Connection) -> Result<Vec<PeerEntry>> {
-    Ok(Device::all(db)?
+fn directory_from(devices: Vec<Device>) -> Vec<PeerEntry> {
+    devices
         .into_iter()
         .filter(Device::main)
         .map(|d| PeerEntry {
-            // No address while its road is off: the others then use the desk at once,
-            // instead of first waiting for a connection that cannot succeed.
-            ipv4: if d.road_off() { None } else { d.ip() },
+            // No address while its road is off or it prefers the desk: the others then
+            // use the desk at once, instead of first waiting for a road connection.
+            ipv4: if d.road_off() || d.prefer_desk {
+                None
+            } else {
+                d.ip()
+            },
             device_id: d.badge.device_id,
             role: d.badge.role,
             manager: d.badge.manager,
@@ -375,11 +393,46 @@ pub fn directory(db: &Connection) -> Result<Vec<PeerEntry>> {
             peer_port: d.peer_port.unwrap_or(PEER_API_PORT),
             revoked: d.revoked,
         })
-        .collect())
+        .collect()
+}
+fn strip_ips(mut peers: Vec<PeerEntry>) -> Vec<PeerEntry> {
+    for p in &mut peers {
+        p.ipv4 = None;
+    }
+    peers
+}
+pub fn directory(db: &Connection) -> Result<Vec<PeerEntry>> {
+    Ok(directory_from(Device::all(db)?))
+}
+pub fn directory_for(db: &Connection, recipient: &Device) -> Result<Vec<PeerEntry>> {
+    let peers = directory(db)?;
+    Ok(if recipient.prefer_desk {
+        strip_ips(peers)
+    } else {
+        peers
+    })
 }
 pub fn changed(ctx: &mut Ctx) -> Result<()> {
-    ctx.broadcast(ServerFrame::Directory {
-        peers: directory(ctx.db)?,
+    let devices = Device::all(ctx.db)?;
+    let prefer_desk: HashSet<DeviceId> = devices
+        .iter()
+        .filter(|d| d.prefer_desk)
+        .map(|d| d.badge.device_id.clone())
+        .collect();
+    let normal = directory_from(devices);
+    let masked = (!prefer_desk.is_empty()).then(|| ServerFrame::Directory {
+        peers: strip_ips(normal.clone()),
+    });
+    let normal_frame = ServerFrame::Directory { peers: normal };
+    ctx.after(move |app| {
+        app.live.lock().unwrap().retain(|id, tx| {
+            let frame = if prefer_desk.contains(id) {
+                masked.as_ref().unwrap_or(&normal_frame)
+            } else {
+                &normal_frame
+            };
+            tx.try_send(frame.clone()).is_ok()
+        });
     });
     Ok(())
 }
@@ -388,7 +441,7 @@ pub fn changed(ctx: &mut Ctx) -> Result<()> {
 /// standby relay. Both VPS nodes are reached through the desk's own domain (decision 3:
 /// everything goes by name, the VPS address changes). The VPS itself gets only the public
 /// nodes.
-fn bootstrap_peers(ctx: &Ctx, vps: bool, secure_mode: bool) -> Vec<BootstrapPeer> {
+fn bootstrap_peers(ctx: &Ctx, vps: bool, secure_mode: bool) -> Result<Vec<BootstrapPeer>> {
     let road = &ctx.app.config.road;
     let host = ctx.app.config.public_url.host_str().unwrap_or_default();
     let ours = |p: &BootstrapPeer| {
@@ -397,13 +450,19 @@ fn bootstrap_peers(ctx: &Ctx, vps: bool, secure_mode: bool) -> Vec<BootstrapPeer
             .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(host)))
             .unwrap_or(false)
     };
-    let mut peers: Vec<BootstrapPeer> = road
-        .peers
-        .iter()
-        .filter(|p| !secure_mode || p.secure)
-        .map(|p| BootstrapPeer {
-            uri: p.uri.clone(),
-            public_key: p.public_key.clone(),
+    let mut peers: Vec<BootstrapPeer> = crate::relay_nodes::load(ctx)?
+        .into_iter()
+        .filter(|p| p.enabled && (!secure_mode || p.secure))
+        .map(|p| {
+            let public_key = road
+                .peers
+                .iter()
+                .find(|cfg| cfg.uri == p.uri)
+                .and_then(|cfg| cfg.public_key.clone());
+            BootstrapPeer {
+                uri: p.uri,
+                public_key,
+            }
         })
         .filter(|p| !(vps && ours(p)))
         .collect();
@@ -425,7 +484,7 @@ fn bootstrap_peers(ctx: &Ctx, vps: bool, secure_mode: bool) -> Vec<BootstrapPeer
     }
     let mut seen = HashSet::new();
     peers.retain(|p| seen.insert(p.uri.clone()));
-    peers
+    Ok(peers)
 }
 /// Networks the standby relay carries data for: the main network and every private line.
 fn relay_whitelist(db: &Connection, main: &str) -> Result<Vec<String>> {

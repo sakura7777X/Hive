@@ -1142,7 +1142,22 @@ async fn the_network_view_shows_every_way_between_devices() {
     for d in &all {
         lines.push(l.connect(d).await);
     }
-    let relayed = PathKind::PublicRelay { node: "p1".into() };
+    let relayed = PathKind::PublicRelay {
+        node: "p1".into(),
+        uri: None,
+    };
+    l.app
+        .tx(|ctx| {
+            let listed = vec![hive_proto::envelope::RelayConfig {
+                uri: "tcp://p1.example:11010".into(),
+                secure: true,
+                enabled: true,
+                note: String::new(),
+            }];
+            crate::db::put(ctx.db, "system", "relay_nodes", &listed)
+        })
+        .await
+        .unwrap();
     // Both ends of b-one ↔ b-two report; b-two still has the worse opinion.
     let reports = [
         (&all[0], Some((&all[1], PathKind::Direct, 12)), true),
@@ -1162,6 +1177,8 @@ async fn the_network_view_shows_every_way_between_devices() {
             }];
             net.nodes = [
                 ("tcp://p1.example:11010", public_up),
+                // Taken off the owner's list a moment ago: still reported, no longer shown.
+                ("tcp://gone.example:11010", true),
                 ("tcp://hive.example.com:11010", true),
                 ("tcp://hive.example.com:11020", false),
             ]

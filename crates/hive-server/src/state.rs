@@ -2,8 +2,9 @@ use crate::{
     audit,
     config::Config,
     db::{self, Db},
+    geo::{GeoLookup, MmdbLookup},
     mailbox::{Completions, Waiting},
-    now,
+    now, relay_nodes,
     road::RoadAdmin,
 };
 use anyhow::{Result, ensure};
@@ -24,6 +25,7 @@ pub struct AppState {
     pub config: Config,
     pub db: Db,
     pub road: Arc<dyn RoadAdmin>,
+    pub geo: Arc<dyn GeoLookup>,
     pub replay: Mutex<ReplayCache>,
     pub revocations: Mutex<RevocationSet>,
     pub live: Mutex<HashMap<DeviceId, Channel>>,
@@ -52,8 +54,16 @@ pub struct Ctx<'a> {
 impl AppState {
     pub async fn new(config: Config, road: Arc<dyn RoadAdmin>) -> Result<App> {
         let db = Db::open(config.path(), false).await?;
+        let geo: Arc<dyn GeoLookup> = Arc::new(MmdbLookup::new(config.geo_db_path()));
+        let init_peers = relay_nodes::initial(&config.road);
         let set = db
-            .run(|db| {
+            .run(move |db| {
+                if db::get::<Vec<hive_proto::envelope::RelayConfig>>(db, "system", "relay_nodes")?
+                    .is_none()
+                    && !init_peers.is_empty()
+                {
+                    db::put(db, "system", "relay_nodes", &init_peers)?;
+                }
                 Ok(match db::get::<String>(db, "system", "revocations")? {
                     Some(s) => RevocationSet::from_json(&s)?,
                     None => RevocationSet::new(),
@@ -64,6 +74,7 @@ impl AppState {
             db,
             config,
             road,
+            geo,
             revocations: Mutex::new(set),
             replay: Mutex::new(ReplayCache::new(65536)),
             live: Mutex::default(),

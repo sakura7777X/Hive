@@ -11,6 +11,7 @@ import { feature } from "topojson-client";
 import type { GeometryCollection, Topology } from "topojson-specification";
 import landTopo from "world-atlas/land-110m.json";
 import type { DeviceView } from "../api/types";
+import { placeName } from "../lib/places";
 import { cn } from "../lib/utils";
 
 const W = 960;
@@ -40,19 +41,26 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
 
   const located = devices.filter((d) => d.meta.location);
   const unplaced = devices.filter((d) => !d.meta.location);
-  const point = (d: DeviceView): [number, number] => {
-    const l = d.meta.location!;
-    return [l.lon_milli / 1000, l.lat_milli / 1000];
-  };
+  const spots = useMemo(
+    () =>
+      spread(
+        located.flatMap((d) => {
+          const l = d.meta.location!;
+          const xy = projection([l.lon_milli / 1000, l.lat_milli / 1000]);
+          return xy ? [{ id: d.device_id, x: xy[0], y: xy[1] }] : [];
+        }),
+      ),
+    [located, projection],
+  );
 
   const [focus, setFocus] = useState<string | null>(null);
 
   // Where the map is wider than the screen, start in the middle of the devices.
   const scroller = useRef<HTMLDivElement>(null);
   const middle = useMemo(() => {
-    const xs = located.flatMap((d) => projection(point(d))?.[0] ?? []);
+    const xs = [...spots.values()].map(([x]) => x);
     return xs.length ? (Math.min(...xs) + Math.max(...xs)) / 2 / W : 0.5;
-  }, [located, projection]);
+  }, [spots]);
   const centred = useRef(false);
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -72,8 +80,8 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
         const busy = traffic(a) > 100_000 && traffic(b) > 100_000;
         const focused = focus !== null && (a.device_id === focus || b.device_id === focus);
         if (!busy && !focused) continue;
-        const pa = projection(point(a));
-        const pb = projection(point(b));
+        const pa = spots.get(a.device_id);
+        const pb = spots.get(b.device_id);
         if (!pa || !pb) continue;
         out.push({
           key: `${a.device_id}-${b.device_id}`,
@@ -84,12 +92,12 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
       }
     }
     return out;
-  }, [located, projection, focus]);
+  }, [located, spots, focus]);
 
   const labels = useMemo(() => placeLabels(located.flatMap((d) => {
-    const xy = projection(point(d));
+    const xy = spots.get(d.device_id);
     return xy ? [{ id: d.device_id, name: d.meta.name || d.device_id, x: xy[0], y: xy[1] }] : [];
-  })), [located, projection]);
+  })), [located, spots]);
 
   return (
     <div className={cn("satin overflow-hidden rounded-card", className)}>
@@ -119,7 +127,7 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
             />
           ))}
           {located.map((d) => {
-            const xy = projection(point(d));
+            const xy = spots.get(d.device_id);
             const label = labels.get(d.device_id);
             if (!xy || !label) return null;
             return (
@@ -131,7 +139,7 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
                 onPointerEnter={() => setFocus(d.device_id)}
                 onPointerLeave={() => setFocus((f) => (f === d.device_id ? null : f))}
               >
-                <title>{d.meta.name || d.device_id}</title>
+                <title>{`${d.meta.name || d.device_id} · ${placeName(d.meta.location!)}`}</title>
                 <circle r={14} fill="url(#dot-glow)" />
                 <circle r={4} fill={LIGHT_FILL[d.light]} stroke="var(--surface-2)" strokeWidth={1.5} />
                 <text x={label.dx} y={label.dy} textAnchor={label.anchor} className={cn("pointer-events-none fill-fg-1 text-[11px] font-medium", label.hidden && focus !== d.device_id && "opacity-0")} style={{ paintOrder: "stroke", stroke: "var(--surface-2)", strokeWidth: 3 }}>
@@ -142,14 +150,39 @@ export function WorldMap({ devices, onOpen, className }: { devices: DeviceView[]
           })}
         </svg>
       </div>
-      {unplaced.length > 0 ? (
-        <div className="border-t border-line px-4 py-2.5 text-xs text-fg-3">
-          位置未知：{unplaced.map((d) => d.meta.name || d.device_id).join("、")}
-          <span className="ml-1 text-fg-3">（在设备详情里可以设置大致位置）</span>
-        </div>
-      ) : null}
+      <div className="flex flex-wrap justify-between gap-x-6 gap-y-1 border-t border-line px-4 py-2.5 text-xs leading-relaxed text-fg-3">
+        {unplaced.length > 0 ? (
+          <span className="wrap-anywhere">
+            不知道在哪：{unplaced.map((d) => d.meta.name || d.device_id).join("、")}。点开设备，用名字旁边的铅笔可以自己选。
+          </span>
+        ) : (
+          <span>位置只到城市，走代理的设备显示代理出口。</span>
+        )}
+        {/* The licence of the data asks for this line (CC BY 4.0). */}
+        {located.some((d) => d.meta.location?.auto) ? <span>IP 位置数据：db-ip.com</span> : null}
+      </div>
     </div>
   );
+}
+
+/** Devices in one city would cover each other: they stand in a small ring around it instead. */
+function spread(dots: { id: string; x: number; y: number }[]): Map<string, [number, number]> {
+  const groups: { x: number; y: number; ids: string[] }[] = [];
+  for (const d of dots) {
+    const near = groups.find((g) => Math.hypot(g.x - d.x, g.y - d.y) < 5);
+    if (near) near.ids.push(d.id);
+    else groups.push({ x: d.x, y: d.y, ids: [d.id] });
+  }
+  const out = new Map<string, [number, number]>();
+  for (const g of groups) {
+    const n = g.ids.length;
+    const r = n === 1 ? 0 : Math.max(6, (n * 10) / (2 * Math.PI));
+    g.ids.forEach((id, i) => {
+      const a = (i / n) * 2 * Math.PI - Math.PI / 2;
+      out.set(id, [g.x + r * Math.cos(a), g.y + r * Math.sin(a)]);
+    });
+  }
+  return out;
 }
 
 type Anchor = "middle" | "start" | "end";
