@@ -209,48 +209,79 @@ pub fn observe(ctx: &Ctx, d: &Device, h: &Heartbeat, t: i64) -> Result<()> {
     Ok(())
 }
 
-pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
-    let Some(mut p) = get::<Progress>(ctx.db, "system", "rollout")? else {
-        return Ok(());
+/// The rollout in progress with its verified order and issuer, or `None` when there is
+/// none or it is paused (issuer revoked, release key removed or rotated).
+fn running(ctx: &Ctx) -> Result<Option<(Progress, RolloutOrder, Device)>> {
+    let Some(p) = get::<Progress>(ctx.db, "system", "rollout")? else {
+        return Ok(None);
     };
     let issuer = p.params.order.decode_unverified()?.issuer;
     let a = Device::load(ctx.db, &issuer)?;
     if a.revoked || ctx.app.verify(&a.chain).is_err() {
-        return Ok(());
+        return Ok(None);
     }
     // A removed or rotated release key pauses this plan; it must not prevent
     // device handshakes or other maintenance from committing.
     let Ok(order) = verify(ctx, &a.badge, &p.params) else {
-        return Ok(());
+        return Ok(None);
     };
-    let frame = |stage, target: &DeviceId| ServerFrame::Rollout {
+    Ok(Some((p, order, a)))
+}
+
+fn frame(p: &Progress, a: &Device, stage: usize, target: &DeviceId) -> ServerFrame {
+    ServerFrame::Rollout {
         manifest: p.params.manifest.clone(),
         order: p.params.order.clone(),
         stage: Some(stage),
         targets: vec![target.clone()],
         issuer_chain: Some(a.chain.clone()),
-    };
-    if let Some(id) = reconnect {
-        for d in Device::all(ctx.db)?.iter().filter(|d| {
-            p.sent.contains(d.id())
-                && !d.revoked
-                && d.update.as_ref() == Some(&order.version)
-                && d.version.as_ref() != Some(&order.version)
-                && d.badge.manager.as_ref().unwrap_or(d.id()) == id
-        }) {
-            let stage = p.sent_stage.get(d.id()).copied().or_else(|| {
-                order
-                    .stages
-                    .iter()
-                    .take(p.stage)
-                    .position(|s| s.devices.contains(d.id()) || (d.main() && s.percent > 0))
-            });
-            if let Some(stage) = stage {
-                ctx.send(id, frame(stage, d.id()));
-            }
-        }
-        return Ok(());
     }
+}
+
+/// Hand the update again to devices that were sent it but have not installed it, through
+/// `via` (a B for its C devices, or the device itself): every such device behind `via`, or
+/// only those in `only`.
+fn redeliver(ctx: &mut Ctx, via: &DeviceId, only: Option<&[DeviceId]>) -> Result<()> {
+    let Some((p, order, a)) = running(ctx)? else {
+        return Ok(());
+    };
+    for d in Device::all(ctx.db)?.iter().filter(|d| {
+        p.sent.contains(d.id())
+            && only.is_none_or(|ids| ids.contains(d.id()))
+            && !d.revoked
+            && d.update.as_ref() == Some(&order.version)
+            && d.version.as_ref() != Some(&order.version)
+            && d.badge.manager.as_ref().unwrap_or(d.id()) == via
+    }) {
+        let stage = p.sent_stage.get(d.id()).copied().or_else(|| {
+            order
+                .stages
+                .iter()
+                .take(p.stage)
+                .position(|s| s.devices.contains(d.id()) || (d.main() && s.percent > 0))
+        });
+        if let Some(stage) = stage {
+            ctx.send(via, frame(&p, &a, stage, d.id()));
+        }
+    }
+    Ok(())
+}
+
+/// A B reported its lines: the C devices on them that were named while their line was
+/// unknown here (or while the B could not read it) are handed the update again, as on a
+/// reconnect, but only those, not the B or its other lines (reviews M-04, P-07).
+pub fn lines_reported(ctx: &mut Ctx, b: &DeviceId, lines: &[DeviceId]) -> Result<()> {
+    redeliver(ctx, b, Some(lines))
+}
+
+pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
+    if let Some(id) = reconnect {
+        return redeliver(ctx, id, None);
+    }
+    let Some((mut p, order, a)) = running(ctx)? else {
+        return Ok(());
+    };
+    let issuer = a.id().clone();
     let Some(stage) = order.stages.get(p.stage) else {
         return Ok(());
     };
@@ -289,7 +320,7 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
                 d.save(ctx)?;
                 ctx.send(
                     d.badge.manager.as_ref().unwrap_or(d.id()),
-                    frame(p.stage, d.id()),
+                    frame(&p, &a, p.stage, d.id()),
                 );
                 ctx.audit(
                     AuditKind::Update,

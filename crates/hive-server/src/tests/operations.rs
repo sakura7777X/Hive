@@ -470,6 +470,41 @@ async fn a_line_reported_after_its_batch_is_handed_the_update_again() {
 }
 
 #[tokio::test]
+async fn a_line_report_hands_over_only_the_lines_it_reports() {
+    // Review P-07: a reconnect hands every waiting device behind the B over again; a line
+    // report only the C devices it names, not the B itself or its other lines.
+    let (app, a, _, update, _) = Lab::offline_parts().await;
+    let b = a.child("worker", Role::B);
+    let first = b.child("first", Role::C);
+    let second = b.child("second", Role::C);
+    let reported = first.id().clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    app.live.lock().unwrap().insert(b.id().clone(), tx);
+    app.tx(move |ctx| {
+        for agent in [&a, &b, &first, &second] {
+            let mut d = Device::register(ctx, agent.b.clone(), agent.chain.clone())?;
+            if agent.b.role == Role::C {
+                d.line = Some("test".into());
+            }
+            d.save(ctx)?;
+        }
+        let order = plan(&a, &update, vec![batch(&[&b, &first, &second], 0)]);
+        rollout::start(ctx, &a.b, order)?;
+        rollout::lines_reported(ctx, b.id(), &[first.id().clone()])
+    })
+    .await
+    .unwrap();
+    let targets: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|f| match f {
+            S::Rollout { targets, .. } => Some(targets),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets.len(), 4, "{targets:?}");
+    assert_eq!(targets[3], vec![reported]);
+}
+
+#[tokio::test]
 async fn a_running_rollout_is_replaced_only_on_purpose() {
     use crate::holds::Outcome;
     let (app, a, _, update, _) = Lab::offline_parts().await;
