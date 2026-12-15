@@ -640,7 +640,10 @@ pub async fn heartbeat_loop(agent: Arc<Agent>) {
     let mut last_sent: Option<tokio::time::Instant> = None;
     let mut last_sig = String::new();
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = agent.road.probe_changed() => {}
+        }
         let road = agent.road_status().await;
         let sig = reach_signature(&road);
         let due = last_sent.is_none_or(|t| t.elapsed() >= Duration::from_secs(HEARTBEAT_SECS));
@@ -1456,5 +1459,61 @@ mod tests {
         assert_eq!(reported_ids, vec![c2]);
         assert!(rx.try_recv().is_err());
         b.road.stop().await;
+    }
+
+    #[test]
+    fn reach_signature_notices_probe_driven_unreachable_and_recovery() {
+        use hive_proto::DeviceId;
+        use hive_proto::heartbeat::{NetStatus, PeerLink, RoadMode, RoadStatus};
+        use hive_proto::net::PathKind;
+
+        let peer = DeviceId::parse("b2-0002").unwrap();
+        let raw_road = |store: &crate::probe::ProbeStore| {
+            let mut main = NetStatus {
+                id: "main".into(),
+                running: true,
+                ipv4: Some("10.88.0.1".into()),
+                peers: vec![PeerLink {
+                    device: Some(peer.clone()),
+                    ipv4: Some("10.88.0.2".into()),
+                    path: PathKind::PublicRelay {
+                        node: "r1".into(),
+                        uri: Some("tcp://r1.example:11010".into()),
+                    },
+                    latency_ms: Some(200),
+                    loss_pct: None,
+                }],
+                nodes: vec![],
+                relays: vec!["r1".into()],
+                generation: Some(1),
+            };
+            store.update_and_apply(&mut main);
+            RoadStatus {
+                mode: RoadMode::Tun,
+                et_version: None,
+                networks: vec![main],
+                open_ports: Default::default(),
+                desk_only: false,
+            }
+        };
+
+        let store = crate::probe::ProbeStore::new();
+        let initial = reach_signature(&raw_road(&store));
+        assert!(initial.contains("main>b2-0002"));
+
+        // First failure does not change reachability.
+        let epoch = store.epoch();
+        assert!(!store.record(epoch, peer.clone(), None));
+        assert_eq!(reach_signature(&raw_road(&store)), initial);
+
+        // Second consecutive failure removes the peer from reach_signature.
+        assert!(store.record(epoch, peer.clone(), None));
+        let down = reach_signature(&raw_road(&store));
+        assert_ne!(down, initial);
+        assert!(!down.contains("main>b2-0002"));
+
+        // Subsequent success restores reachability in reach_signature.
+        assert!(store.record(epoch, peer.clone(), Some(38)));
+        assert_eq!(reach_signature(&raw_road(&store)), initial);
     }
 }

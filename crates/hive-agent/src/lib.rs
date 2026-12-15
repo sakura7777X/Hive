@@ -6,7 +6,7 @@
 //!
 //! Module map:
 //! - state: [`agent`], [`config`], [`paths`], [`identity`], [`store`], [`audit`], [`directory`]
-//! - road & desk: [`road`], [`desk`] (connects through [`dial`]), [`heartbeat`]
+//! - road & desk: [`road`], [`probe`], [`desk`] (connects through [`dial`]), [`heartbeat`]
 //! - incoming: [`peer_api`] (road, mutual TLS), [`dispatch`] (every letter), [`files`],
 //!   [`exec`], [`relayed`] (commands via the desk run once), [`grants`], [`requests`]
 //! - outgoing: [`outgoing`], [`peer_client`], [`ops`]
@@ -41,6 +41,7 @@ pub mod outgoing;
 pub mod paths;
 pub mod peer_api;
 pub mod peer_client;
+pub mod probe;
 mod relayed;
 pub mod requests;
 pub mod road;
@@ -123,7 +124,11 @@ async fn role_workers(agent: Arc<agent::Agent>) {
         if role == Role::B {
             lines::refresh(&agent);
         }
-        tokio::join!(desk::run(agent.clone()), desk::heartbeat_loop(agent));
+        tokio::join!(
+            desk::run(agent.clone()),
+            desk::heartbeat_loop(agent.clone()),
+            probe::run(agent),
+        );
     }
 }
 

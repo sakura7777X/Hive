@@ -118,6 +118,8 @@ pub struct Road {
     /// `--secure-mode`; nobody pins them yet.
     key: SecureKey,
     relay_key: SecureKey,
+    /// Cached TCP probe outcomes for non-direct main-net peers (D-26).
+    pub(crate) probe: crate::probe::ProbeStore,
 }
 
 impl crate::agent::Agent {
@@ -211,11 +213,30 @@ impl Road {
             applies: Default::default(),
             key: secure_key(),
             relay_key: secure_key(),
+            probe: crate::probe::ProbeStore::new(),
         }
     }
 
     pub fn no_tun(&self) -> bool {
         self.no_tun
+    }
+
+    pub(crate) fn dial_mode(&self) -> crate::probe::DialMode {
+        if self.no_tun {
+            crate::probe::DialMode::Socks5 {
+                base_port: self.cfg.peer_port,
+            }
+        } else {
+            crate::probe::DialMode::Direct
+        }
+    }
+
+    pub(crate) fn probe_raw_main(&self) -> Option<NetStatus> {
+        self.probe.raw_main()
+    }
+
+    pub(crate) async fn probe_changed(&self) {
+        self.probe.notified().await;
     }
 
     fn open_ports(&self) -> OpenPorts {
@@ -320,6 +341,7 @@ impl Road {
             if let Ok(mut a) = self.assignments.write() {
                 *a = list;
             }
+            self.probe.clear();
             return Ok(false);
         }
         #[cfg(test)]
@@ -357,6 +379,9 @@ impl Road {
         // Do not report the new generation while the old EasyTier can still answer RPC.
         if let Ok(mut a) = self.assignments.write() {
             *a = list;
+        }
+        if changed {
+            self.probe.clear();
         }
         Ok(changed)
     }
@@ -451,6 +476,7 @@ impl Road {
         if own.iter().any(|a| a.kind == NetKind::Main) {
             self.apply_process(Process::Own, &hostname, own, true)
                 .await?;
+            self.probe.clear();
         }
         Ok(())
     }
@@ -464,6 +490,7 @@ impl Road {
         for s in self.all_sups() {
             s.stop().await;
         }
+        self.probe.clear();
     }
 
     /// Undo 一键断开 with the newest config (saved while stopped, or the saved one when the
@@ -533,6 +560,9 @@ impl Road {
                 .filter(|ip| !ip.is_empty())
                 .map(String::from);
             if !sup.state().running {
+                if a.kind == NetKind::Main {
+                    self.probe.clear();
+                }
                 nets.push(NetStatus {
                     id: a.id.clone(),
                     running: false,
@@ -564,6 +594,9 @@ impl Road {
             };
             let mut st = net_status(&a.id, running, my_ip, &peers, &routes, &connectors, &hints);
             st.generation = Some(a.generation);
+            if a.kind == NetKind::Main {
+                self.probe.update_and_apply(&mut st);
+            }
             nets.push(st);
         }
         RoadStatus {
@@ -781,5 +814,33 @@ mod tests {
                 .is_err()
         );
         r.stop().await;
+    }
+
+    #[tokio::test]
+    async fn road_stop_and_config_change_clear_probe_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = road(dir.path());
+        r.apply("b2-7f3a", vec![main(1, "hv-one")]).await.unwrap();
+
+        let peer = hive_proto::DeviceId::parse("a1-0001").unwrap();
+        let epoch = r.probe.epoch();
+        r.probe.record(epoch, peer.clone(), None);
+        r.probe.record(epoch, peer.clone(), None);
+        assert!(!r.probe.is_empty());
+
+        // Re-applying the identical rendered config does not restart EasyTier or clear probes.
+        assert!(!r.apply("b2-7f3a", vec![main(2, "hv-one")]).await.unwrap());
+        assert!(!r.probe.is_empty());
+
+        // Applying a changed config reloads the road and clears stale probe state.
+        assert!(r.apply("b2-7f3a", vec![main(3, "hv-two")]).await.unwrap());
+        assert!(r.probe.is_empty());
+
+        // Stopping the road also clears probe state.
+        let epoch = r.probe.epoch();
+        r.probe.record(epoch, peer, Some(42));
+        assert!(!r.probe.is_empty());
+        r.stop().await;
+        assert!(r.probe.is_empty());
     }
 }
