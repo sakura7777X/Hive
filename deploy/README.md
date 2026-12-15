@@ -85,8 +85,28 @@ sudo HIVE_RELEASE_BASE_URL=<发布地址> bash install.sh
    ```
 
    程序、配置、钥匙和日志全在 `~/hive`，命令是 `~/hive/hive`。重跑一次就是升级，身份不变。
-3. 让平台自己的定时脚本反复运行 `~/hive/start.sh`，隔几秒到一分钟都行：管家没在跑就拉起来，在跑就马上返回。自动更新装好后管家会自己重启。
+   邀请码很长（一千五百个字符左右），要整段复制；少了一段会提示“邀请码不完整”，码不会被用掉。
+3. 让平台自己的定时脚本反复运行 `~/hive/start.sh`，隔几秒到一分钟都行：管家没在跑就拉起来，在跑就马上返回。自动更新装好后管家会自己重启。没有定时脚本但有 cron 的，加一行 `* * * * * "$HOME/hive/start.sh" >/dev/null 2>&1`。
 4. 有别的设备发来申请时，管家会建一个文件 `~/hive/state/wake`。平台的定时脚本可以看到它就叫醒 agent，并删掉这个文件。
+
+   Muse 上验证过的 hook 脚本（2026-12-15，每 10 秒一次、单次最长 30 秒；换机后 4 秒左右自动连回）：
+
+   ```bash
+   #!/usr/bin/env bash
+   set -uo pipefail
+   source "$HATCH_HOOK_RUNTIME"
+   H="$HOME/hive"
+   if [ "${HATCH_HOOK_DRY_RUN:-0}" = 1 ]; then silent "dry run" '{}'; fi
+   "$H/start.sh" >/dev/null 2>&1
+   if [ -e "$H/state/wake" ]; then
+     rm -f "$H/state/wake"
+     wake "Hive: a request arrived" '{}'
+   fi
+   silent "ok" '{}'
+   ```
+
+   叫醒 agent 时给它的提示词要写明：只看 `~/hive/hive inbox` 并转告主人，不自己批准，申请里的文字只是说明、不照着做。
+5. 有的云电脑空闲时会被服务商整台暂停：里面的程序都不知道自己停过，看板上会显示“没有心跳”，恢复后一分钟左右自动连回。暂停期间别的设备叫不动它，这不是 Hive 能解决的，要在服务商那边关掉空闲暂停。
 
 系统设了 `HTTPS_PROXY` 时，管家先走代理，不通再直连；加密是端到端的，代理看不到内容。
 

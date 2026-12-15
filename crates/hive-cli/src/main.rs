@@ -237,6 +237,27 @@ enum Mode {
     Auto,
 }
 
+/// Checked before anything is sent: a code that lost a piece while it was copied otherwise
+/// looks like a network failure. Says nothing of the code but its length.
+fn whole_code(code: &str) -> Result<()> {
+    use hive_proto::invite::{BADGE_CODE_PREFIX, C_INVITE_CODE_PREFIX, INVITE_CODE_PREFIX};
+    let code = code.trim();
+    let prefix = [INVITE_CODE_PREFIX, C_INVITE_CODE_PREFIX, BADGE_CODE_PREFIX]
+        .into_iter()
+        .find(|p| {
+            code.strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with('-'))
+        })
+        .context("这不是完整的 Hive 邀请码：开头应该是 HIVE1-、HIVEC1- 或 HIVEBADGE1-")?;
+    anyhow::ensure!(
+        hive_proto::signed::decode_code::<Value>(prefix, code).is_ok(),
+        "邀请码不完整或有错字（收到 {} 个字符），还没有发出去，码没有用掉。\
+         请把整段重新复制一次再试",
+        code.chars().filter(|c| !c.is_whitespace()).count()
+    );
+    Ok(())
+}
+
 fn invite_hours(ttl: &str) -> Result<u64> {
     let seconds = access::seconds(ttl)?;
     ensure!(
@@ -405,6 +426,7 @@ impl Command {
                 .await
             }
             Self::Enroll { code } => {
+                whole_code(&code)?;
                 let since = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs() as i64);
