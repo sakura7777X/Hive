@@ -52,7 +52,8 @@ impl SignedType for ReleaseManifest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RolloutStage {
-    /// Explicit devices for this stage (e.g. the canary), or empty when using `percent`.
+    /// Explicit devices for this stage (e.g. the canary, or the C devices next to the
+    /// last 100 % batch). Desks before 0.1.2 accept either devices or `percent`, not both.
     #[serde(default)]
     pub devices: Vec<DeviceId>,
     /// Percentage of the remaining eligible devices (0–100).

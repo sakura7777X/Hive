@@ -285,6 +285,36 @@ async fn the_last_batch_reaches_named_lines_next_to_the_whole_main_network() {
 }
 
 #[tokio::test]
+async fn the_owners_devices_wait_for_the_last_batch() {
+    let (app, a, _, update, _) = Lab::offline_parts().await;
+    let b = a.child("worker", Role::B);
+    let x = a.child("laptop", Role::X);
+    app.tx(move |ctx| {
+        for agent in [&a, &b, &x] {
+            Device::register(ctx, agent.b.clone(), agent.chain.clone())?.save(ctx)?;
+        }
+        let share = |percent| RolloutStage {
+            devices: vec![],
+            percent,
+            wait_secs: 0,
+        };
+        // A share of the main network before the last batch leaves X out: it only
+        // prompts, and others would wait on it (review N-04).
+        rollout::start(ctx, &a.b, plan(&a, &update, vec![share(100), share(100)]))?;
+        assert_eq!(Device::load(ctx.db, b.id())?.update.as_deref(), Some("2"));
+        assert!(Device::load(ctx.db, x.id())?.update.is_none());
+        // The last batch reaches it.
+        let mut last = plan(&a, &update, vec![share(100)]);
+        last.replace = true;
+        rollout::start(ctx, &a.b, last)?;
+        assert_eq!(Device::load(ctx.db, x.id())?.update.as_deref(), Some("2"));
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_running_rollout_is_replaced_only_on_purpose() {
     use crate::holds::Outcome;
     let (app, a, _, update, _) = Lab::offline_parts().await;

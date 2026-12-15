@@ -128,6 +128,15 @@ impl Api {
             }
             bail!("HTTP 409：当前状态不允许此操作");
         }
+        // These routes answer 422 with the agent's own fixed reason (what its check found),
+        // never with echoed input, so it is shown (review N-17).
+        if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            let err: Value = response.json().await.unwrap_or(Value::Null);
+            if let Some(why) = err["message"].as_str().filter(|s| !s.is_empty()) {
+                bail!("请求没通过检查：{why}");
+            }
+            bail!("HTTP 422：请检查参数和完整设备编号");
+        }
         check_status(response.status())?;
         parse_json(response).await
     }

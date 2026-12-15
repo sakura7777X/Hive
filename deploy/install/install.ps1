@@ -118,10 +118,14 @@ try {
   Write-Host ""
   Write-Host "Done. The Hive agent runs as a Windows service."
   # Running the installer again upgrades: an enrolled device keeps its identity.
-  $enrolled = $false
-  try { $enrolled = [bool]((& (Join-Path $prefix "hive.exe") --json status 2>$null | Out-String | ConvertFrom-Json).enrolled) } catch { }
-  if ($enrolled) {
+  $status = $null
+  try { $status = & (Join-Path $prefix "hive.exe") --json status 2>$null | Out-String | ConvertFrom-Json } catch { }
+  if ($null -eq $status) {
+    Write-Host "Could not read the agent's status yet; check with: hive status"
+  } elseif ($status.enrolled -eq $true) {
     Write-Host "This device was already enrolled and keeps its identity; nothing else to do."
+  } elseif ($null -ne $status.pending_since) {
+    Write-Host "This device is still waiting for its enrollment to be approved; check with: hive status"
   } else {
     Write-Host "Next (new terminal): hive enroll <the invite code you were given>"
   }

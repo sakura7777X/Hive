@@ -86,8 +86,13 @@ install -m 0755 "$tmp/hive-$T" /usr/local/bin/hive
 echo
 echo "Done. The Hive agent runs as a system service."
 # Running the installer again upgrades: an enrolled device keeps its identity.
-if /usr/local/bin/hive --json status 2>/dev/null | grep -Eq '"enrolled": ?true'; then
+status="$(/usr/local/bin/hive --json status 2>/dev/null || true)"
+if printf '%s' "$status" | grep -Eq '"enrolled": ?true'; then
   echo "This device was already enrolled and keeps its identity; nothing else to do."
-else
+elif printf '%s' "$status" | grep -Eq '"pending_since": ?[0-9]'; then
+  echo "This device is still waiting for its enrollment to be approved; check with: sudo hive status"
+elif printf '%s' "$status" | grep -Eq '"enrolled": ?false'; then
   echo "Next: sudo hive enroll <the invite code you were given>"
+else
+  echo "Could not read the agent's status yet; check with: sudo hive status"
 fi

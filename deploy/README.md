@@ -73,7 +73,7 @@ sudo HIVE_RELEASE_BASE_URL=<发布地址> bash install.sh
 
 1. 只做一次：在你自己的电脑上 `cargo run -p hive-release -- keygen update-seed.txt`。把文件内容存进 GitHub 仓库的 **Secret** `HIVE_UPDATE_SEED`，然后删掉文件；把打印的公钥存进仓库 **Variable** `HIVE_UPDATE_PUBKEY`，也写进前台配置的 `update_pubkey`。
 2. 只做一次（私有仓库必填）：在 GitHub 仓库 **Variable** 里设置下载根地址 `HIVE_RELEASE_BASE_URL`，例如 `https://<域名>/releases`（**只填根地址，不带版本标签**）。CI 签发 `manifest.json` 时会自动在后面拼上 `/<标签>`（如 `https://<域名>/releases/v0.2.0`），以后发新版本不用再改这个变量。不填则默认使用 GitHub 发布页——**仓库是私有的话设备下载不到**。
-3. 发版前先改版本号再打标签：把根 `Cargo.toml` 里 `[workspace.package]` 的 `version` 改成要发布的版本并提交（例如准备发 `v0.2.0` 时，先把 `Cargo.toml` 改成 `0.2.0`）。然后打一致的标签 `git tag v0.2.0 && git push origin v0.2.0`——CI 会先核对标签和 `Cargo.toml` 版本号是否一致，不一致会直接拒绝构建。核对通过后，GitHub 自动编译各平台程序和桌面安装包，用更新钥匙签名 `manifest.json`，生成 `SHA256SUMS`，发到发布页。
+3. 发版前先改版本号再打标签：把根 `Cargo.toml` 里 `[workspace.package]` 的 `version` 改成要发布的版本，运行一次 `cargo build`（让 `Cargo.lock` 里各个包的版本跟着更新；发布构建用 `--locked`，锁文件不同步会直接失败），把 `Cargo.toml` 和 `Cargo.lock` 一起提交（例如准备发 `v0.2.0` 时，先把 `Cargo.toml` 改成 `0.2.0`）。然后打一致的标签 `git tag v0.2.0 && git push origin v0.2.0`——CI 会先核对标签和 `Cargo.toml` 版本号是否一致，不一致会直接拒绝构建。核对通过后，GitHub 自动编译各平台程序和桌面安装包，用更新钥匙签名 `manifest.json`，生成 `SHA256SUMS`，发到发布页。
 4. 放发布文件并供设备下载（如果用 VPS 的 Caddy 提供下载，`deploy/caddy/Caddyfile` 已带 `/releases/*` 路由，2026-12-15 真机试运行就是这样装的）：把这一版的发布文件放到 `<根地址>/<标签>/` 对应的目录里。注意区分：**仓库变量 `HIVE_RELEASE_BASE_URL` 填根地址，设备运行安装脚本时的环境变量 `HIVE_RELEASE_BASE_URL` 填带标签的子目录**：
 
    ```sh
@@ -94,7 +94,9 @@ sudo HIVE_RELEASE_BASE_URL=<发布地址> bash install.sh
    hive update push ./manifest.json --canary <金丝雀设备编号>
    ```
 
-   按方案第 13.1 节分三批：先推金丝雀（必须指定），健康满 `--wait` 后推剩下主网设备的 25%，再健康满 `--wait` 后推全部；最后一批同时点名所有在用的专线设备（C），由各自的 B 转交（清单里没有精简版时会提示哪些 C 这次不更新）。签单前 A 会检查清单：版本号要合法、至少有一个完整版包、金丝雀的平台要有对应的包。有推送还没走完时再推会被拒绝；确实要换成新的，加 `--replace`（旧推送里还没装上的设备不再收到旧版本）。
+   按方案第 13.1 节分三批：先推金丝雀（必须指定），健康满 `--wait` 后推剩下主网设备的 25%，再健康满 `--wait` 后推全部；最后一批同时点名所有在用的专线设备（C），由各自的 B 转交（清单里没有精简版时会提示哪些 C 这次不更新）。签单前 A 会检查清单：版本号要合法、至少有一个完整版包、金丝雀的平台要有对应的包。有推送还没走完时再推会被拒绝；确实要换成新的，加 `--replace`：旧推送不再往下发批次，前台也不再给还没装的设备补发旧版本；但已经收到旧版本通知的设备（或替 C 存着旧通知的 B）仍可能在空闲时装上旧版本——设备只会往更新的版本升，新推送到了照样会升上去。你自己的设备（X）只会收到提示、不自动装，所以既不能当金丝雀，也不进 25% 那一批，只在最后一批收到提示。
+
+   **升级顺序**：先升级前台（`hive-server`，手动换文件重启），再升级 A 的管家和命令行，最后才用新版 A 推送。旧前台不认“最后一批同时点名 C”的订单，会整单拒收。
 
    设备只装验证得过签名的版本，装坏了 2 分钟内自动换回（D-10）。
 

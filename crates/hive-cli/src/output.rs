@@ -210,22 +210,31 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
         DisconnectAll | ReconnectAll => println!("已发出通知"),
         Update(crate::Update::Push { canary, wait, .. }) => {
             let version = text(&v["version"]);
-            let count = |key: &str| v[key].as_array().map_or(0, Vec::len);
+            let ids = |key: &str| {
+                v[key]
+                    .as_array()
+                    .map(|a| a.iter().map(text).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            };
             println!(
-                "已开始推送 {version}：先给 {} 台金丝雀；每批健康 {}后，再推 25% 的主网设备，最后推全部",
+                "已开始推送 {version}：先给 {} 台金丝雀；每批健康 {}后，再推 25% 的主网设备，最后推全部（你自己的设备只在最后一批收到提示）",
                 canary.len(),
                 wait_text(*wait)
             );
-            if count("lines") > 0 {
+            let lines = ids("lines");
+            if !lines.is_empty() {
                 println!(
-                    "最后一批同时推给 {} 台专线设备（由各自的上级转交）",
-                    count("lines")
+                    "最后一批同时推给 {} 台专线设备（由各自的上级转交）：{}",
+                    lines.len(),
+                    lines.join("、")
                 );
             }
-            if count("lines_without_package") > 0 {
+            let left_out = ids("lines_without_package");
+            if !left_out.is_empty() {
                 println!(
-                    "注意：清单里没有精简版，{} 台专线设备这次不会更新",
-                    count("lines_without_package")
+                    "注意：清单里没有精简版，{} 台专线设备这次不会更新：{}",
+                    left_out.len(),
+                    left_out.join("、")
                 );
             }
             for w in v["warnings"].as_array().into_iter().flatten() {
