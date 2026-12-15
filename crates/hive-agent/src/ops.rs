@@ -236,10 +236,14 @@ pub(crate) async fn put_during(
             Err(e) => tracing::info!("road upload to {to} failed ({e}); using the front desk"),
         }
     }
-    anyhow::ensure!(
-        data.len() as u64 <= RELAY_FILE_MAX,
-        "file too large for the front desk while the road is down"
-    );
+    if data.len() as u64 > RELAY_FILE_MAX {
+        // Its own code, so that the caller hears "too large" and not "could not reach it".
+        return Err(hive_proto::envelope::ErrorBody {
+            code: hive_proto::envelope::ErrorCode::TooLarge,
+            message: "file too large for the front desk while the road is down".into(),
+        }
+        .into());
+    }
     let enc = agent
         .directory
         .get(to)

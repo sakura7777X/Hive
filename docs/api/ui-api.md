@@ -18,6 +18,7 @@ Errors: HTTP status + `{"code": ErrorCode, "message": "..."}` (`hive_proto::enve
 
 | Method | Path | Body → Response |
 | --- | --- | --- |
+| GET | `/auth/entry` | no login → `WebEntry` `{ "fixed_pin": bool }`: whether a first login must also send `fixed_pin` |
 | POST | `/auth/enroll` | `WebEnrollBody` → `SessionInfo` + cookie |
 | POST | `/auth/challenge` | `{"pubkey": "p256:…"}` → `WebChallenge` |
 | POST | `/auth/login` | `WebLoginBody` → `SessionInfo` + cookie |

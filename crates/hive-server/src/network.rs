@@ -105,8 +105,14 @@ pub fn rank(p: &PathKind) -> u8 {
 }
 
 fn node_name(uri: &str, url: Option<&Url>) -> String {
-    url.and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port()?)))
-        .unwrap_or_else(|| uri.to_string())
+    url.and_then(|u| {
+        let host = u.host_str()?;
+        Some(
+            u.port()
+                .map_or_else(|| host.to_string(), |port| format!("{host}:{port}")),
+        )
+    })
+    .unwrap_or_else(|| uri.to_string())
 }
 
 fn nodes(ctx: &Ctx, online: &[&Device]) -> Result<Vec<RelayNode>> {
@@ -153,13 +159,16 @@ fn nodes(ctx: &Ctx, online: &[&Device]) -> Result<Vec<RelayNode>> {
                 true => RelayNodeKind::Introducer,
                 false => RelayNodeKind::Public,
             };
+            // A device can still report a relay for a moment after the owner removed it.
+            if kind == RelayNodeKind::Public && !found.contains_key(&node.uri) {
+                continue;
+            }
             let entry = found.entry(node.uri.clone()).or_insert_with(|| RelayNode {
                 kind,
                 name: node_name(&node.uri, url.as_ref()),
                 uri: node.uri.clone(),
                 enabled: true,
-                secure: kind != RelayNodeKind::Public
-                    || configured.iter().any(|p| p.uri == node.uri && p.secure),
+                secure: true,
                 note: String::new(),
                 connected: 0,
                 expected: 0,

@@ -294,7 +294,15 @@ pub async fn run(agent: Arc<Agent>) {
         let Some(raw_main) = agent.road.probe_raw_main() else {
             continue;
         };
-        let targets = select_targets(&raw_main, |id| peer_port(&agent, id));
+        let mut targets = select_targets(&raw_main, |id| peer_port(&agent, id));
+        // An owner's computer may refuse incoming connections (its own firewall) while its
+        // road works. It probes the others itself, so a broken way still shows from its side.
+        targets.retain(|t| {
+            agent
+                .directory
+                .get(&t.device)
+                .is_none_or(|e| e.role != hive_proto::Role::X)
+        });
         if targets.is_empty() {
             continue;
         }
