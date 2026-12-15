@@ -85,4 +85,9 @@ install -m 0755 "$tmp/hive-$T" /usr/local/bin/hive
 "$PREFIX/hive-agent" install
 echo
 echo "Done. The Hive agent runs as a system service."
-echo "Next: sudo hive enroll <the invite code you were given>"
+# Running the installer again upgrades: an enrolled device keeps its identity.
+if /usr/local/bin/hive --json status 2>/dev/null | grep -Eq '"enrolled": ?true'; then
+  echo "This device was already enrolled and keeps its identity; nothing else to do."
+else
+  echo "Next: sudo hive enroll <the invite code you were given>"
+fi
