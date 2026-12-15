@@ -9,9 +9,12 @@ use hive_proto::{
     envelope::{Envelope, Reply, WebInviteResult, WebUnbanParams},
     invite::WebInvite,
     signed::signing_input,
-    ui::{BrowserInfo, Viewer, WebChallenge, WebEnrollBody, WebLoginBody, web_login_message},
+    ui::{
+        BrowserInfo, Viewer, WebChallenge, WebEnrollBody, WebEntry, WebLoginBody, web_login_message,
+    },
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use zeroize::Zeroizing;
 
 #[tokio::test]
 async fn owner_requires_matching_root_countersignature() {
@@ -80,7 +83,9 @@ async fn hidden_entry_and_headers() {
     for path in [
         "/",
         "/ui/v1/me",
+        "/ui/v1/auth/entry",
         "/_p/wrong/ui/v1/me",
+        "/_p/wrong/ui/v1/auth/entry",
         "/index.html",
         "/api/v1/no",
     ] {
@@ -310,4 +315,291 @@ async fn relay_files(l: &Lab, ws: &mut Socket, sk: &SigningKey, key: &PublicKey,
         }
     }
     assert!(l.app.waiting.lock().unwrap().is_empty());
+}
+
+async fn request_from(l: &Lab, path: &str, body: Option<Value>, forwarded_for: &str) -> Response {
+    let path = if let Some(suffix) = path.strip_prefix('@') {
+        format!("/_p/{}/ui/v1/{}", l.app.config.web.entry_token, suffix)
+    } else {
+        path.to_string()
+    };
+    let req = Request::builder()
+        .uri(path)
+        .method(if body.is_some() { "POST" } else { "GET" })
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", forwarded_for)
+        .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+        .unwrap();
+    l.router.clone().oneshot(req).await.unwrap()
+}
+
+async fn invite_browser(
+    l: &Lab,
+    ws: &mut Socket,
+    name: &str,
+) -> (SigningKey, PublicKey, WebEnrollBody) {
+    let sk = SigningKey::from_slice(&hive_crypto::random_bytes::<32>()).unwrap();
+    let key = PublicKey::P256(sk.verifying_key().to_sec1_point(false).as_bytes().to_vec());
+    let secret = new_web_key64();
+    let token = web_login_token(&secret);
+    let id = new_nonce();
+    let invite = WebInvite {
+        v: 1,
+        id: id.clone(),
+        device_id: name.parse().unwrap(),
+        name: name.into(),
+        login_hash: web_login_hash(&token),
+        issuer: l.a.id().clone(),
+        issued_at: now(),
+        expires_at: now() + 600,
+    };
+    let reply = desk_reply(
+        ws,
+        &l.a,
+        Action::WebInvite,
+        json!({"invite": l.a.key.sign(&invite)}),
+    )
+    .await;
+    assert!(reply.ok);
+    let req = WebEnrollBody {
+        pubkey: key.clone(),
+        proof: web_proof(&secret, &id, &key),
+        login_token: token,
+        pin: "1357".into(),
+        fixed_pin: None,
+        browser: BrowserInfo {
+            fingerprint: format!("fp-{name}"),
+            ..Default::default()
+        },
+    };
+    (sk, key, req)
+}
+
+#[tokio::test]
+async fn web_pin_storage_live_reload_and_entry_endpoint() {
+    let l = Lab::new().await;
+    let config_path = l.app.config.data_dir.join("hive-server.toml");
+
+    // Initially not set; entry endpoint reports false without authentication.
+    assert!(
+        !crate::web_pin_status(Config::load(&config_path).unwrap())
+            .await
+            .unwrap()
+    );
+    let entry: WebEntry = body(l.request("@auth/entry", None, "").await).await;
+    assert!(!entry.fixed_pin);
+
+    // Invalid PIN formats are rejected.
+    for bad in ["", "123", "1234567890123", "12ab", "12 34"] {
+        assert!(
+            crate::set_web_pin(
+                Config::load(&config_path).unwrap(),
+                Zeroizing::new(bad.into()),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    // Set fixed PIN via a separate DB handle while the server has hive.db open.
+    crate::set_web_pin(
+        Config::load(&config_path).unwrap(),
+        Zeroizing::new("246810".into()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        crate::web_pin_status(Config::load(&config_path).unwrap())
+            .await
+            .unwrap()
+    );
+
+    // Live reload: running server sees it immediately without restart.
+    let entry: WebEntry = body(l.request("@auth/entry", None, "").await).await;
+    assert!(entry.fixed_pin);
+
+    // Raw DB row stores only Argon2id hash + salt, never the plaintext PIN.
+    let raw_doc: String = l
+        .app
+        .tx(|ctx| {
+            Ok(ctx.db.query_row(
+                "SELECT doc FROM records WHERE bucket='system' AND id='web_fixed_pin'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(!raw_doc.contains("246810"));
+
+    // Clearing takes effect immediately as well.
+    crate::clear_web_pin(Config::load(&config_path).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        !crate::web_pin_status(Config::load(&config_path).unwrap())
+            .await
+            .unwrap()
+    );
+    let entry: WebEntry = body(l.request("@auth/entry", None, "").await).await;
+    assert!(!entry.fixed_pin);
+
+    // Entry route is rate-limited per IP.
+    for _ in 0..60 {
+        assert_eq!(
+            request_from(&l, "@auth/entry", None, "198.51.100.77")
+                .await
+                .status(),
+            200
+        );
+    }
+    assert_eq!(
+        request_from(&l, "@auth/entry", None, "198.51.100.77")
+            .await
+            .status(),
+        429
+    );
+}
+
+#[tokio::test]
+async fn fixed_pin_enroll_cases_preserve_key_and_hide_reason() {
+    let l = Lab::new().await;
+    let config_path = l.app.config.data_dir.join("hive-server.toml");
+    let mut ws = l.connect(&l.a).await;
+
+    // When no fixed PIN is set, extra fixed_pin is ignored and enroll behaves as before.
+    let (_sk0, _key0, mut req0) = invite_browser(&l, &mut ws, "browser-no-pin").await;
+    req0.fixed_pin = Some("999999".into());
+    assert_eq!(
+        request_from(&l, "@auth/enroll", Some(json!(req0)), "198.51.100.1")
+            .await
+            .status(),
+        200
+    );
+
+    // Enable fixed PIN on the running server.
+    crate::set_web_pin(
+        Config::load(&config_path).unwrap(),
+        Zeroizing::new("654321".into()),
+    )
+    .await
+    .unwrap();
+
+    let (sk1, key1, mut req1) = invite_browser(&l, &mut ws, "browser-with-pin").await;
+
+    // Capture exact response for a wrong login key (with right fixed PIN).
+    let mut wrong_key = req1.clone();
+    wrong_key.login_token = "wrong-token".into();
+    wrong_key.fixed_pin = Some("654321".into());
+    wrong_key.browser.fingerprint = "fp-wrong-key".into();
+    let wrong_key_res =
+        request_from(&l, "@auth/enroll", Some(json!(wrong_key)), "198.51.100.2").await;
+    let wrong_key_status = wrong_key_res.status();
+    let wrong_key_body = to_bytes(wrong_key_res.into_body(), 1024).await.unwrap();
+    assert_eq!(wrong_key_status, 401);
+
+    // Missing fixed_pin fails with the exact same status and body.
+    req1.fixed_pin = None;
+    let missing_res = request_from(&l, "@auth/enroll", Some(json!(req1)), "198.51.100.3").await;
+    assert_eq!(missing_res.status(), wrong_key_status);
+    assert_eq!(
+        to_bytes(missing_res.into_body(), 1024).await.unwrap(),
+        wrong_key_body
+    );
+
+    // Wrong fixed_pin fails with the exact same status and body.
+    req1.fixed_pin = Some("739182".into());
+    let wrong_pin_res = request_from(&l, "@auth/enroll", Some(json!(req1)), "198.51.100.3").await;
+    assert_eq!(wrong_pin_res.status(), wrong_key_status);
+    assert_eq!(
+        to_bytes(wrong_pin_res.into_body(), 1024).await.unwrap(),
+        wrong_key_body
+    );
+
+    // After missing/wrong fixed_pin, the 64-char key is still usable and succeeds with the right fixed_pin.
+    req1.fixed_pin = Some("654321".into());
+    assert_eq!(
+        request_from(&l, "@auth/enroll", Some(json!(req1)), "198.51.100.3")
+            .await
+            .status(),
+        200
+    );
+
+    // Enrolled browser later logs in with only its own browser PIN (unaffected by fixed PIN).
+    assert_eq!(login(&l, &sk1, &key1, "1357").await.status(), 200);
+
+    // Audit records never contain either the fixed PIN or wrong attempts.
+    let audit_rows: Vec<String> = l
+        .app
+        .tx(|ctx| {
+            let mut stmt = ctx.db.prepare("SELECT event FROM audit")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    for row in &audit_rows {
+        assert!(!row.contains("654321"));
+        assert!(!row.contains("739182"));
+    }
+}
+
+#[tokio::test]
+async fn fixed_pin_three_wrong_attempts_trigger_ban() {
+    let l = Lab::new().await;
+    let config_path = l.app.config.data_dir.join("hive-server.toml");
+    let mut ws = l.connect(&l.a).await;
+
+    crate::set_web_pin(
+        Config::load(&config_path).unwrap(),
+        Zeroizing::new("2468".into()),
+    )
+    .await
+    .unwrap();
+
+    let (_sk, _key, mut req) = invite_browser(&l, &mut ws, "browser-ban").await;
+    req.fixed_pin = Some("1111".into());
+    for _ in 0..3 {
+        assert_eq!(
+            request_from(&l, "@auth/enroll", Some(json!(req)), "198.51.100.50")
+                .await
+                .status(),
+            401
+        );
+    }
+
+    // 4th attempt from the banned IP is rejected with 403 even with the right fixed PIN.
+    req.fixed_pin = Some("2468".into());
+    let mut same_ip_new_fp = req.clone();
+    same_ip_new_fp.browser.fingerprint = "other-fp".into();
+    assert_eq!(
+        request_from(
+            &l,
+            "@auth/enroll",
+            Some(json!(same_ip_new_fp)),
+            "198.51.100.50"
+        )
+        .await
+        .status(),
+        403
+    );
+
+    // Same fingerprint from a different IP is also banned.
+    assert_eq!(
+        request_from(&l, "@auth/enroll", Some(json!(req)), "198.51.100.51")
+            .await
+            .status(),
+        403
+    );
+
+    // The 64-char key itself was never consumed, so a fresh unbanned client still succeeds.
+    req.browser.fingerprint = "clean-fp".into();
+    assert_eq!(
+        request_from(&l, "@auth/enroll", Some(json!(req)), "198.51.100.52")
+            .await
+            .status(),
+        200
+    );
 }

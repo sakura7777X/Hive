@@ -1182,6 +1182,7 @@ dependencies = [
  "ipnet",
  "p256",
  "reqwest",
+ "rpassword",
  "rusqlite",
  "rustls",
  "serde",
@@ -1198,6 +1199,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
