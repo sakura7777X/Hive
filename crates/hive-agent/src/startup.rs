@@ -174,6 +174,12 @@ fn ready(
                 && expected.all(|id| road.networks.iter().any(|n| n.id == id))))
 }
 
+/// May the running version stay? A desk-only device has no other line: a new version that
+/// cannot open it must be rolled back, or nobody could ever repair the device.
+fn reachable(trial: bool, desk_only: bool, desk_connected: bool) -> bool {
+    !trial || !desk_only || desk_connected
+}
+
 pub(crate) async fn self_check(agent: Arc<Agent>, trial: Option<Trial>) {
     loop {
         if let Some(mut id) = agent.identity()
@@ -188,6 +194,10 @@ pub(crate) async fn self_check(agent: Arc<Agent>, trial: Option<Trial>) {
                 role,
                 &road,
                 agent.road.assignments().into_iter().map(|a| a.id),
+            ) && reachable(
+                trial.is_some(),
+                agent.cfg.desk_only,
+                agent.desk.is_connected(),
             ) {
                 if let Some(trial) = trial {
                     let _ = trial.0.send(agent);
@@ -253,5 +263,15 @@ mod tests {
         road.mode = RoadMode::Stopped;
         assert!(!ready(false, Role::B, &road, std::iter::empty()));
         assert!(ready(true, Role::B, &road, std::iter::empty()));
+    }
+
+    #[test]
+    fn a_desk_only_device_keeps_a_new_version_only_if_it_reaches_the_desk() {
+        assert!(!reachable(true, true, false));
+        assert!(reachable(true, true, true));
+        // Every other case stays independent of the desk (D-10).
+        for (trial, desk_only) in [(false, true), (true, false), (false, false)] {
+            assert!(reachable(trial, desk_only, false));
+        }
     }
 }

@@ -6,7 +6,8 @@
 //! - Non-owner devices install when idle; the owner's devices only show "new version".
 //! - Swap: download → verify → keep the old binary as `.old` → replace → restart.
 //!   The new process must mark itself healthy within 2 minutes (local self-check only —
-//!   not dependent on the desk); after 3 failed starts it puts the old binary back.
+//!   not dependent on the desk, except on a desk-only device, whose only line it is);
+//!   after 3 failed starts it puts the old binary back.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
