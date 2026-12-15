@@ -673,7 +673,12 @@ async fn a_c_asking_its_b_again_gets_the_same_badge_and_no_one_else_does() {
     manager(&b);
     let c = empty(&dir.path().join("client"));
     let mut lines = Vec::new();
-    for (name, expires) in [("child", now() + 600), ("late", now() - 1)] {
+    for (name, expires) in [
+        ("child", now() + 600),
+        ("late", now() - 1),
+        ("racer", now() + 600),
+        ("faulty", now() + 600),
+    ] {
         let child = Identity::create(&c.paths, name.parse().unwrap(), name.into()).unwrap();
         let (invite, secret) = (
             hive_crypto::new_nonce(),
@@ -743,7 +748,7 @@ async fn a_c_asking_its_b_again_gets_the_same_badge_and_no_one_else_does() {
     let (status, first) = ask(child, &lines[0]).await;
     assert_eq!(status, 200, "{first}");
     // The answer was lost on the way: asking again with the same key gets the same badge.
-    assert_eq!(ask(child, &lines[0]).await, (200, first));
+    assert_eq!(ask(child, &lines[0]).await, (200, first.clone()));
     // Someone else with the (now used) code gets nothing.
     let elsewhere = empty(&dir.path().join("intruder"));
     let other =
@@ -754,6 +759,226 @@ async fn a_c_asking_its_b_again_gets_the_same_badge_and_no_one_else_does() {
     // An expired code says so, so the C can show "expired" instead of "rejected".
     let (status, late) = ask(&lines[1].0, &lines[1]).await;
     assert_eq!((status, late["code"].as_str()), (410, Some("expired")));
+
+    // Two requests racing for one code: the first to save wins, the other is handed what
+    // it saved — never a second badge (review R-02).
+    use crate::lines::{Commit, commit_badge};
+    let saved: hive_proto::badge::BadgeChain = serde_json::from_value(first).unwrap();
+    let racer = &lines[2];
+    assert_eq!(
+        commit_badge(&b, &racer.1, &racer.0.device_id, &saved).unwrap(),
+        Commit::Saved
+    );
+    assert_eq!(
+        commit_badge(
+            &b,
+            &racer.1,
+            &racer.0.device_id,
+            &hive_proto::badge::BadgeChain(vec![])
+        )
+        .unwrap(),
+        Commit::Taken(Some(saved))
+    );
+
+    // Saving the badge fails: the code stays unused and nothing is handed out, so the
+    // same request succeeds once the database works again (review R-02, R-05).
+    b.store
+        .with(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER broken BEFORE UPDATE ON clines BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+        })
+        .unwrap();
+    let faulty = &lines[3];
+    let (status, busy) = ask(&faulty.0, faulty).await;
+    assert_eq!((status, busy["code"].as_str()), (503, Some("unavailable")));
+    let used: i64 = b
+        .store
+        .with(|db| {
+            db.query_row(
+                "SELECT used FROM invites WHERE id = ?1",
+                [faulty.1.as_str()],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(used, 0);
+    b.store
+        .with(|db| db.execute_batch("DROP TRIGGER broken;"))
+        .unwrap();
+    assert_eq!(ask(&faulty.0, faulty).await.0, 200);
+}
+
+/// A C waiting for its B, as saved on disk: its identity, the code it redeems and B.
+fn waiting_c(dir: &Path, root: &RootKey, b: &Identity) -> hive_proto::ids::Nonce {
+    let c = empty(dir);
+    let invite = hive_crypto::new_nonce();
+    let mut id = Identity::create(&c.paths, "child".parse().unwrap(), "child".into()).unwrap();
+    id.root = Some(root.public());
+    id.manager_link = Some(ManagerLink {
+        b: b.device_id.clone(),
+        b_pubkey: b.key.public(),
+        b_ip: "10.89.4.1".into(),
+        b_port: 7443,
+    });
+    id.pending = Some(Pending::Line {
+        invite_id: invite.clone(),
+        proof: "p".into(),
+        since: now(),
+    });
+    c.update_identity(|_| Some(id)).unwrap();
+    invite
+}
+
+/// The badge B issues to the C that is waiting in `c`, `issued_at` moved by `shift`.
+fn c_badge(c: &Agent, b: &Identity, shift: i64) -> hive_proto::badge::BadgeChain {
+    let id = c.identity().unwrap();
+    let mut body = badge(&id, Role::C);
+    body.issued_at += shift;
+    issue_badge(
+        IssuerKey::Device {
+            key: &b.key,
+            chain: b.chain.as_ref().unwrap(),
+        },
+        body,
+    )
+    .unwrap()
+}
+
+fn quick() -> enroll::Backoff {
+    enroll::Backoff {
+        first: Duration::from_millis(10),
+        max: Duration::from_millis(20),
+    }
+}
+
+#[tokio::test]
+async fn a_c_waiting_for_its_b_survives_a_restart_and_installs_once() {
+    use std::sync::Mutex;
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let b = manager_with_root(&empty(&dir.path().join("manager")), &root);
+    let invite = waiting_c(&dir.path().join("client"), &root, &b);
+    // The agent that saved the wait is gone; a new one reads it back (review R-17).
+    let c = empty(&dir.path().join("client"));
+    assert!(matches!(
+        c.identity().unwrap().pending,
+        Some(Pending::Line { .. })
+    ));
+    let good = c_badge(&c, &b, 0);
+    let future = c_badge(&c, &b, 3600);
+
+    // B is away twice, fails once, then hands a badge dated in the future (this clock is
+    // behind), then the right one: the C keeps asking and installs exactly once.
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let answers = Arc::new(Mutex::new(vec![
+        Ok(good),
+        Ok(future),
+        Err(hive_proto::envelope::ErrorCode::Internal),
+        Err(hive_proto::envelope::ErrorCode::Unavailable),
+        Err(hive_proto::envelope::ErrorCode::Unavailable),
+    ]));
+    let ask = {
+        let (asked, answers) = (asked.clone(), answers.clone());
+        move |_ip, _port, req: hive_proto::invite::EnrollRequest| {
+            asked.lock().unwrap().push(req.invite_id);
+            let next = answers.lock().unwrap().pop().unwrap();
+            async move {
+                next.map_err(|code| {
+                    anyhow::Error::from(hive_proto::envelope::ErrorBody {
+                        code,
+                        message: String::new(),
+                    })
+                })
+            }
+        }
+    };
+    // Only one asker at a time: while another holds the turn, this one asks nothing.
+    {
+        let _other = c.enroll_asker.lock().await;
+        enroll::serve_pending(&c, quick(), ask.clone()).await;
+        assert!(asked.lock().unwrap().is_empty());
+    }
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        enroll::serve_pending(&c, quick(), ask.clone()),
+    )
+    .await
+    .unwrap();
+    let id = c.identity().unwrap();
+    assert!(id.is_ready() && id.pending.is_none());
+    assert_eq!(*asked.lock().unwrap(), vec![invite; 5]);
+    // Nothing waits any more: a later start asks nobody.
+    enroll::serve_pending(&c, quick(), ask).await;
+    assert_eq!(asked.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn a_c_follows_a_newer_code_and_ignores_the_answer_about_the_old_one() {
+    use std::sync::Mutex;
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let b = manager_with_root(&empty(&dir.path().join("manager")), &root);
+    let first = waiting_c(&dir.path().join("client"), &root, &b);
+    let c = empty(&dir.path().join("client"));
+    let old_badge = c_badge(&c, &b, 0);
+    let second = hive_crypto::new_nonce();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let ask = {
+        let (asked, c, second) = (asked.clone(), c.clone(), second.clone());
+        move |_ip, _port, req: hive_proto::invite::EnrollRequest| {
+            let round = {
+                let mut asked = asked.lock().unwrap();
+                asked.push((req.invite_id.clone(), req.pubkey.clone()));
+                asked.len()
+            };
+            if round == 1 {
+                // While B is answering, the user enters a new code (a new key, too).
+                c.update_identity(|cur| {
+                    let cur = cur.unwrap();
+                    let mut next =
+                        Identity::create(&c.paths, cur.device_id.clone(), cur.name.clone())
+                            .unwrap();
+                    next.root = cur.root.clone();
+                    next.manager_link = cur.manager_link.clone();
+                    next.pending = Some(Pending::Line {
+                        invite_id: second.clone(),
+                        proof: "p2".into(),
+                        since: now(),
+                    });
+                    Some(next)
+                })
+                .unwrap();
+            }
+            let answer = if round == 1 {
+                Ok(old_badge.clone())
+            } else {
+                Err(anyhow::Error::from(hive_proto::envelope::ErrorBody {
+                    code: hive_proto::envelope::ErrorCode::Forbidden,
+                    message: String::new(),
+                }))
+            };
+            async move { answer }
+        }
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        enroll::serve_pending(&c, quick(), ask),
+    )
+    .await
+    .unwrap();
+    let asked = asked.lock().unwrap();
+    let id = c.identity().unwrap();
+    // The late badge about the first code installed nothing; the new code was asked about
+    // with the new key, and B's refusal ended it with a reason.
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].0, first);
+    assert_eq!(asked[1], (second, id.key.public()));
+    assert!(!id.is_ready() && id.pending.is_none());
+    assert_eq!(
+        id.enroll_failed.map(|f| f.reason),
+        Some(EnrollFailReason::Rejected)
+    );
 }
 
 #[cfg(feature = "manage")]

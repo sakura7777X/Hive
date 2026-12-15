@@ -298,6 +298,10 @@ async fn finish_main(
         .read()
         .map(|s| s.clone())
         .unwrap_or_default();
+    let lapsed = chain
+        .leaf()
+        .and_then(|b| b.decode_unverified().ok())
+        .is_some_and(|b| b.valid_until < crate::now());
     let mut refused = None;
     let installed = agent.update_identity(|cur| {
         let mut next = cur.filter(|c| waiting_for(c, invite_id))?.clone();
@@ -310,7 +314,22 @@ async fn finish_main(
         }
     })?;
     if let Some(e) = refused {
-        return Err(e);
+        // A badge dated in the future (this clock is behind) installs once the clock is
+        // right: keep waiting. Anything else will never install: end it and say why, so
+        // nothing is left waiting with no one asking (review R-05). Never loosen the check.
+        if matches!(
+            e.downcast_ref::<hive_crypto::CryptoError>(),
+            Some(hive_crypto::CryptoError::NotYetValid)
+        ) {
+            return Err(e.context("the badge is not valid yet; check this device's clock"));
+        }
+        tracing::warn!("the issued badge cannot be installed: {e}");
+        let reason = if lapsed {
+            EnrollFailReason::Expired
+        } else {
+            EnrollFailReason::Rejected
+        };
+        return end_enrollment(agent, invite_id, reason);
     }
     let id = agent
         .identity()
@@ -402,38 +421,71 @@ async fn line_invite(agent: &Arc<Agent>, code: CInviteCode) -> anyhow::Result<En
         "invalid private line; ask the managing device for a new code"
     );
 
-    let mut id = Identity::create(&agent.paths, code.device_id.clone(), code.name.clone())?;
-    id.root = Some(code.root.clone());
-    id.server = None;
-    id.manager_link = Some(ManagerLink {
-        b: b.device_id().clone(),
-        b_pubkey: b.pubkey().clone(),
-        b_ip: code.b_line_ip.clone(),
-        b_port: code.b_peer_port,
+    // The same code again (`hive enroll` re-run while it waits): keep the key the request
+    // was made with; a new key would be refused once B has answered the first (R-04).
+    let again = agent.identity().is_some_and(|i| {
+        matches!(&i.pending, Some(Pending::Line { invite_id, .. }) if invite_id == &code.invite_id)
     });
-    let proof = hive_crypto::proofs::enroll_proof(
-        &code.secret,
-        &code.invite_id,
-        &id.key.public(),
-        &id.enc.public(),
-    )
-    .ok_or_else(|| anyhow::anyhow!("damaged code"))?;
-    id.pending = Some(Pending::Line {
-        invite_id: code.invite_id.clone(),
-        proof,
-        since: now,
-    });
-    let device = id.device_id.clone();
-    install_unless_joined(agent, id)?;
-    pin_manager(agent);
-    agent
-        .road
-        .apply(device.as_str(), vec![code.line.clone()])
-        .await?;
-    // The line may take a while to come up (hole punching / relay). After these 5 minutes
-    // the daemon keeps asking in the background (`resume`), so a C whose B was asleep or
-    // unreachable still joins once it answers.
-    ask_manager(agent, Some(60)).await
+    if !again {
+        let mut id = Identity::create(&agent.paths, code.device_id.clone(), code.name.clone())?;
+        id.root = Some(code.root.clone());
+        id.server = None;
+        id.manager_link = Some(ManagerLink {
+            b: b.device_id().clone(),
+            b_pubkey: b.pubkey().clone(),
+            b_ip: code.b_line_ip.clone(),
+            b_port: code.b_peer_port,
+        });
+        let proof = hive_crypto::proofs::enroll_proof(
+            &code.secret,
+            &code.invite_id,
+            &id.key.public(),
+            &id.enc.public(),
+        )
+        .ok_or_else(|| anyhow::anyhow!("damaged code"))?;
+        id.pending = Some(Pending::Line {
+            invite_id: code.invite_id.clone(),
+            proof,
+            since: now,
+        });
+        let device = id.device_id.clone();
+        install_unless_joined(agent, id)?;
+        pin_manager(agent);
+        agent
+            .road
+            .apply(device.as_str(), vec![code.line.clone()])
+            .await?;
+    }
+    // One background task asks B (R-04); this call only waits for the answer about this
+    // code, for a fixed time (R-13). The line may take a while to come up (hole punching,
+    // relay) and B may be asleep: after that the task keeps asking, and this says "waiting".
+    tokio::spawn(resume(agent.clone()));
+    agent.enroll_kick.notify_one();
+    wait_for_answer(agent, &code.invite_id, LINE_FOREGROUND_WAIT).await
+}
+
+/// How long `hive enroll` with a line code waits in the foreground.
+const LINE_FOREGROUND_WAIT: Duration = Duration::from_secs(300);
+
+/// Wait until the request for `invite_id` is answered (or replaced), for at most `limit`.
+async fn wait_for_answer(
+    agent: &Arc<Agent>,
+    invite_id: &Nonce,
+    limit: Duration,
+) -> anyhow::Result<EnrollOutcome> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let id = agent
+            .identity()
+            .ok_or_else(|| anyhow::anyhow!("not set up"))?;
+        if !waiting_for(&id, invite_id) {
+            return settled(&id);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(EnrollOutcome::Pending);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 /// The request a waiting C sends its B, rebuilt from what the identity keeps (so it
@@ -472,22 +524,51 @@ fn line_answer(answer: anyhow::Result<BadgeChain>) -> LineAnswer {
     match answer {
         Ok(chain) => LineAnswer::Badge(chain),
         Err(e) => match e.downcast_ref::<ErrorBody>().map(|b| b.code) {
-            None | Some(ErrorCode::Unavailable | ErrorCode::Busy | ErrorCode::Timeout) => {
-                LineAnswer::Later(e)
-            }
+            // B failed while answering (e.g. its database was busy): ask again (R-05).
+            None
+            | Some(
+                ErrorCode::Unavailable | ErrorCode::Busy | ErrorCode::Timeout | ErrorCode::Internal,
+            ) => LineAnswer::Later(e),
             Some(ErrorCode::Expired) => LineAnswer::Ended(EnrollFailReason::Expired),
             Some(_) => LineAnswer::Ended(EnrollFailReason::Rejected),
         },
     }
 }
 
-/// A C asks its B for the badge until B gives a definite answer: `rounds` tries 5 s apart
-/// (the foreground enroll), or for as long as it takes with a growing pause (the daemon).
-/// Stops by itself when this request is no longer the one waiting (joined, replaced).
-async fn ask_manager(agent: &Arc<Agent>, rounds: Option<u32>) -> anyhow::Result<EnrollOutcome> {
-    let mut pause = Duration::from_secs(5);
-    let mut last = None;
-    let mut tries = 0;
+/// Pauses between a C's questions to its B: short at first, then growing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Backoff {
+    pub first: Duration,
+    pub max: Duration,
+}
+
+const LINE_BACKOFF: Backoff = Backoff {
+    first: Duration::from_secs(5),
+    max: Duration::from_secs(60),
+};
+
+/// Sleep, unless a new code wakes us first.
+async fn pause(agent: &Agent, d: Duration) {
+    tokio::select! {
+        _ = tokio::time::sleep(d) => {}
+        _ = agent.enroll_kick.notified() => {}
+    }
+}
+
+/// A C asks its B about the line request that is waiting **now**, until B gives a definite
+/// answer or no line request waits any more. A newer code starts again with a short pause;
+/// an answer about a replaced code installs nothing (`finish_main`/`end_enrollment` check).
+async fn ask_line<F, Fut>(
+    agent: &Arc<Agent>,
+    backoff: Backoff,
+    ask: &F,
+) -> anyhow::Result<EnrollOutcome>
+where
+    F: Fn(std::net::IpAddr, u16, EnrollRequest) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<BadgeChain>>,
+{
+    let mut wait = backoff.first;
+    let mut asking: Option<Nonce> = None;
     loop {
         let id = agent
             .identity()
@@ -495,29 +576,71 @@ async fn ask_manager(agent: &Arc<Agent>, rounds: Option<u32>) -> anyhow::Result<
         let Some((ip, port, invite_id, req)) = line_request(&id) else {
             return settled(&id);
         };
-        if let Some(pc) = agent.peers() {
-            let answer = pc
-                .line_post::<_, BadgeChain>(ip, port, "/peer/v1/line/enroll", &req)
-                .await;
-            match line_answer(answer) {
-                LineAnswer::Badge(chain) => {
-                    return finish_main(agent, &invite_id, chain, vec![]).await;
-                }
-                LineAnswer::Ended(reason) => return end_enrollment(agent, &invite_id, reason),
-                LineAnswer::Later(e) => last = Some(e),
+        if asking.as_ref() != Some(&invite_id) {
+            wait = backoff.first;
+            asking = Some(invite_id.clone());
+        }
+        match line_answer(ask(ip, port, req).await) {
+            LineAnswer::Badge(chain) => {
+                return finish_main(agent, &invite_id, chain, vec![]).await;
+            }
+            LineAnswer::Ended(reason) => return end_enrollment(agent, &invite_id, reason),
+            LineAnswer::Later(e) => {
+                tracing::info!("the managing device has not answered yet: {e}");
             }
         }
-        tries += 1;
-        if rounds.is_some_and(|r| tries >= r) {
-            return Err(last.unwrap_or_else(|| {
-                anyhow::anyhow!(
-                    "could not reach the managing device; still trying in the background"
-                )
-            }));
+        pause(agent, wait).await;
+        wait = (wait * 2).min(backoff.max);
+    }
+}
+
+/// The background task (one per device, review R-04): keeps asking about whatever
+/// enrollment is waiting — a main one at the desk, a C's at its B — until none is. Every
+/// start of the agent and every `hive enroll` calls it; a second call returns at once
+/// while the first runs, and the running one follows a newer code by itself.
+pub async fn resume(agent: Arc<Agent>) {
+    let ask = |ip, port, req: EnrollRequest| {
+        let agent = agent.clone();
+        async move {
+            let pc = agent
+                .peers()
+                .ok_or_else(|| anyhow::anyhow!("peer connections are not ready yet"))?;
+            pc.line_post::<_, BadgeChain>(ip, port, "/peer/v1/line/enroll", &req)
+                .await
         }
-        tokio::time::sleep(pause).await;
-        if rounds.is_none() {
-            pause = (pause * 2).min(Duration::from_secs(60));
+    };
+    serve_pending(&agent, LINE_BACKOFF, ask).await;
+}
+
+pub(crate) async fn serve_pending<F, Fut>(agent: &Arc<Agent>, backoff: Backoff, ask: F)
+where
+    F: Fn(std::net::IpAddr, u16, EnrollRequest) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<BadgeChain>>,
+{
+    let Ok(_only) = agent.enroll_asker.try_lock() else {
+        return;
+    };
+    let mut served: Option<Nonce> = None;
+    loop {
+        let Some(id) = agent.identity() else { return };
+        let waiting = match &id.pending {
+            Some(Pending::Main { invite_id, .. } | Pending::Line { invite_id, .. }) => {
+                invite_id.clone()
+            }
+            _ => return,
+        };
+        // The same request again right after an answer means it could not be settled
+        // (e.g. a badge dated in the future, a disk error): do not spin.
+        if served.as_ref() == Some(&waiting) {
+            pause(agent, backoff.max).await;
+        }
+        served = Some(waiting);
+        let result = match &id.pending {
+            Some(Pending::Main { .. }) => poll_pending(agent, None).await,
+            _ => ask_line(agent, backoff, &ask).await,
+        };
+        if let Err(e) = result {
+            tracing::warn!("enrollment: {e}");
         }
     }
 }
@@ -545,20 +668,6 @@ pub fn pin_manager(agent: &Agent) {
         peer_port: link.b_port,
         revoked: false,
     }]);
-}
-
-/// Resume an unfinished main enrollment in the background (daemon start).
-pub async fn resume(agent: Arc<Agent>) {
-    let result = match agent.identity().and_then(|i| i.pending) {
-        Some(Pending::Main { .. }) => poll_pending(&agent, None).await,
-        // A C keeps asking its B (review: before, an interrupted line enrollment waited
-        // forever and needed a new code).
-        Some(Pending::Line { .. }) => ask_manager(&agent, None).await,
-        _ => return,
-    };
-    if let Err(e) = result {
-        tracing::warn!("enrollment: {e}");
-    }
 }
 
 /// Used by tests and the root tool: make a device id from a name.
@@ -589,6 +698,7 @@ mod tests {
             refused(ErrorCode::Unavailable),
             refused(ErrorCode::Busy),
             refused(ErrorCode::Timeout),
+            refused(ErrorCode::Internal),
         ] {
             assert!(matches!(line_answer(later), LineAnswer::Later(_)));
         }

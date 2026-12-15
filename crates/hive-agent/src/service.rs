@@ -161,11 +161,11 @@ pub fn uninstall() -> anyhow::Result<()> {
 #[cfg(windows)]
 pub fn install(exe: &Path, config: &Path) -> anyhow::Result<()> {
     use std::ffi::OsString;
+    use windows_service::service::ServiceState;
     use windows_service::service::{
         ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceType,
     };
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-    use windows_service::service::ServiceState;
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
