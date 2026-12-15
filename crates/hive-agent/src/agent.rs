@@ -208,8 +208,12 @@ impl Agent {
             paths,
             store,
         });
+        // Taken as read, not saved again: opening must never write (a `status` run next to
+        // the service would put back what it read over what the service saved since, review
+        // P-02), and a record an older version wrote stays as it was until the next real
+        // change (an automatic rollback finds its own layout, review P-05).
         if let Some(id) = identity {
-            agent.set_identity(id);
+            agent.activate_identity(id);
         }
         Ok(agent)
     }

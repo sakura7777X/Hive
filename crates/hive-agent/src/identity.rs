@@ -129,9 +129,12 @@ impl Identity {
         let chain = if file.format >= FORMAT {
             file.chain
         } else {
+            // Only a missing file means "no badge". Any other error (locked, no access) is
+            // reported, never taken as a device that has no badge (review P-01).
             match std::fs::read_to_string(paths.chain()) {
                 Ok(t) => Some(serde_json::from_str(&t)?),
-                Err(_) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
             }
         };
         let mut id = Identity {
@@ -152,18 +155,23 @@ impl Identity {
     }
 
     /// Bring what was read to one consistent state before anything uses it: whether this
-    /// device has joined, which request it waits for and which role it runs (review M-01,
-    /// M-02). Records this version saved are consistent already (`save` writes the badge
-    /// and the request together). Older versions wrote two files one after the other and
-    /// could leave a badge saved next to a record still waiting:
-    /// - a badge for this device and key is the answer to that wait: the wait is over;
-    /// - a badge for another device is left from a request a newer code replaced after
-    ///   the badge was written: it is never activated, and the newer request keeps waiting.
+    /// device has joined, which request it waits for and which role it runs (reviews M-01,
+    /// M-02, P-03). Records this version saved are consistent already (`save` writes the
+    /// badge and the request together). Older versions wrote two files one after the other
+    /// and could leave a badge saved next to a record still waiting. That badge ends the
+    /// wait only if it is the answer to it (`answers`); otherwise it is left from a request
+    /// a newer one replaced, or the rest of its answer was never saved: it is not
+    /// activated, and the request keeps waiting (an appointment code can be entered again).
     fn settle(&mut self) {
         self.badge = None;
         let Some(chain) = &self.chain else { return };
-        match chain.leaf().and_then(|b| b.decode_unverified().ok()) {
-            Some(b) if b.device_id == self.device_id && b.pubkey == self.key.public() => {
+        let leaf = chain.leaf().and_then(|b| b.decode_unverified().ok());
+        match leaf {
+            Some(b)
+                if b.device_id == self.device_id
+                    && b.pubkey == self.key.public()
+                    && self.pending.as_ref().is_none_or(|p| self.answers(p, &b)) =>
+            {
                 if self.pending.take().is_some() {
                     tracing::info!("enrollment finished: its badge was saved before a restart");
                 }
@@ -175,6 +183,27 @@ impl Identity {
                 self.chain = None;
             }
         }
+    }
+
+    /// Is `badge` (for this device and key) the answer to `pending`, with everything the
+    /// device needs to run in that role saved next to it? The same device number can come
+    /// back in another kind of request (an appointment reuses it), so the kind must match.
+    fn answers(&self, pending: &Pending, badge: &BadgeBody) -> bool {
+        let line = self.manager_link.as_ref().map(|l| &l.b);
+        self.root.is_some()
+            && match pending {
+                Pending::Line { .. } => {
+                    badge.role == Role::C && line.is_some() && badge.manager.as_ref() == line
+                }
+                Pending::Main { .. } => {
+                    matches!(badge.role, Role::X | Role::B | Role::D | Role::S)
+                        && line.is_none()
+                        && self.server.is_some()
+                }
+                Pending::Appoint { .. } => {
+                    badge.role == Role::A && line.is_none() && self.server.is_some()
+                }
+            }
     }
 
     pub fn save(&self, paths: &Paths) -> anyhow::Result<()> {
@@ -189,6 +218,16 @@ impl Identity {
             enroll_failed: self.enroll_failed.clone(),
             chain: self.chain.clone(),
         };
+        // `chain.json` is where versions before 0.1.3 look for the badge, so that an
+        // automatic rollback finds the device as it is now. Only a copy: this version reads
+        // it only from a record an older version wrote (where `settle` checks it), so it is
+        // written before the record, and a copy that cannot be written is only logged.
+        if let Some(c) = &self.chain
+            && let Err(e) =
+                write_private(&paths.chain(), serde_json::to_string_pretty(c)?.as_bytes())
+        {
+            tracing::warn!("the badge copy for older versions was not updated: {e}");
+        }
         // One file, replaced in one step: the badge and the request it answers are saved
         // together or not at all. Two files written one after the other could pair one
         // request's badge with another request's wait after a crash or a failed write
@@ -197,18 +236,12 @@ impl Identity {
             &paths.identity(),
             serde_json::to_string_pretty(&file)?.as_bytes(),
         )?;
-        // Where versions before 0.1.3 look for the badge, so an automatic rollback finds the
-        // device as it is now. Only a copy: this version never reads it, and the record above
-        // is already saved, so a copy that cannot be written is only logged.
-        let copy = match &self.chain {
-            Some(c) => write_private(&paths.chain(), serde_json::to_string_pretty(c)?.as_bytes()),
-            None => match std::fs::remove_file(paths.chain()) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            },
-        };
-        if let Err(e) = copy {
-            tracing::warn!("the badge copy for older versions was not updated: {e}");
+        // No badge: the copy goes only once the record without it is saved.
+        if self.chain.is_none()
+            && let Err(e) = std::fs::remove_file(paths.chain())
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("the badge copy for older versions was not removed: {e}");
         }
         Ok(())
     }

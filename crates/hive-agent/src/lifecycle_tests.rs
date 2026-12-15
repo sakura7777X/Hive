@@ -1320,7 +1320,9 @@ async fn a_new_code_after_an_unsaved_badge_runs_the_new_role_after_a_restart() {
     // enters a main-network code for another device number, and the machine restarts.
     // The new request must come back alone, and the device must run as what the new
     // badge says, never as the old C (review M-01). `old` repeats it with the two files
-    // an older version wrote, the C's badge already in its own file.
+    // an older version wrote, the C's badge already in its own file. The desk's approval is
+    // faked: whether a real desk approves a second number for a key it knows as a C is
+    // another question (review P-06).
     for old in [false, true] {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
@@ -1376,8 +1378,10 @@ async fn a_new_code_after_an_unsaved_badge_runs_the_new_role_after_a_restart() {
                 .await
                 .is_err()
         );
-        // ...and the C's badge is not left where an automatic rollback would pick it up.
-        assert!(!c.paths.chain().exists(), "old={old}");
+        // ...and nothing was written on start: an old layout stays as it was until the
+        // next real change (the copy of the C's badge with it); the new layout never had
+        // a copy of a badge it never saved.
+        assert_eq!(c.paths.chain().exists(), old);
 
         assert_eq!(
             enroll::poll_pending(&c, Some(Duration::from_secs(5)))
@@ -1387,8 +1391,13 @@ async fn a_new_code_after_an_unsaved_badge_runs_the_new_role_after_a_restart() {
         );
         assert_eq!(c.wait_role().await, Role::B, "old={old}");
         let id = c.identity().unwrap();
-        assert_eq!(id.chain, Some(main_chain));
+        assert_eq!(id.chain, Some(main_chain.clone()));
         assert!(id.pending.is_none() && id.manager_link.is_none());
+        // An automatic rollback now finds the new badge, not the C's.
+        assert_eq!(
+            std::fs::read_to_string(c.paths.chain()).unwrap(),
+            serde_json::to_string_pretty(&main_chain).unwrap()
+        );
     }
 }
 
@@ -1413,10 +1422,246 @@ async fn a_badge_an_older_version_saved_ends_its_wait_on_start() {
     let status = local_status(&c).await;
     assert!(status.enrolled && status.pending_since.is_none() && status.enroll_failed.is_none());
     assert_eq!(c.wait_role().await, Role::C);
-    // Saved again in this version's layout on start: one record holding the badge.
-    let saved: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(c.paths.identity()).unwrap()).unwrap();
-    assert_eq!(saved["format"], 2);
-    assert!(saved.get("pending").is_none_or(|p| p.is_null()));
-    assert_eq!(saved["chain"], serde_json::to_value(&chain).unwrap());
+    // Opening wrote nothing: an automatic rollback right after the update finds its own
+    // layout (review P-05).
+    let saved = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(c.paths.identity()).unwrap()).unwrap()
+    };
+    assert!(saved().get("format").is_none());
+    assert!(c.paths.chain().exists());
+    // The next change saves this version's layout: one record holding the badge, and the
+    // copy next to it.
+    c.update_identity(|cur| cur.cloned()).unwrap();
+    assert_eq!(saved()["format"], 2);
+    assert!(saved().get("pending").is_none_or(|p| p.is_null()));
+    assert_eq!(saved()["chain"], serde_json::to_value(&chain).unwrap());
+    // An older version rewrites the record in its own layout (it drops the fields it does
+    // not know) and reads the copy; this version then reads that again (review P-05).
+    let copy: hive_proto::badge::BadgeChain =
+        serde_json::from_str(&std::fs::read_to_string(c.paths.chain()).unwrap()).unwrap();
+    assert_eq!(copy, chain);
+    old_layout(&c, Some(&copy));
+    drop(c);
+    let c = empty(&dir.path().join("client"));
+    let id = c.identity().unwrap();
+    assert!(id.is_ready() && id.chain == Some(chain));
+}
+
+#[tokio::test]
+async fn an_unreadable_old_badge_file_stops_the_start_and_changes_nothing() {
+    // A joined device in the old layout whose badge file cannot be read for a moment (here
+    // a folder in its place): the start fails instead of taking the device for one without
+    // a badge, nothing is rewritten or removed, and the next start finds it joined
+    // (review P-01).
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let b = manager_with_root(&empty(&dir.path().join("manager")), &root);
+    waiting_c(&dir.path().join("client"), &root, &b);
+    let c = empty(&dir.path().join("client"));
+    let chain = c_badge(&c, &b, 0);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        enroll::serve_pending(&c, quick(), always(chain.clone())),
+    )
+    .await
+    .unwrap();
+    old_layout(&c, Some(&chain));
+    let paths = c.paths.clone();
+    drop(c);
+    let record = std::fs::read(paths.identity()).unwrap();
+    let held = paths.chain().with_extension("held");
+    std::fs::rename(paths.chain(), &held).unwrap();
+    std::fs::create_dir(paths.chain()).unwrap();
+    let cfg = || AgentConfig {
+        state_dir: Some(dir.path().join("client")),
+        depot_dir: Some(dir.path().join("client").join("depot")),
+        ..Default::default()
+    };
+    assert!(Agent::open(cfg()).is_err());
+    assert_eq!(std::fs::read(paths.identity()).unwrap(), record);
+
+    std::fs::remove_dir(paths.chain()).unwrap();
+    std::fs::rename(&held, paths.chain()).unwrap();
+    let c = Agent::open(cfg()).unwrap();
+    assert!(c.identity().unwrap().is_ready());
+    assert_eq!(c.wait_role().await, Role::C);
+}
+
+#[tokio::test]
+async fn an_old_badge_never_ends_a_wait_of_another_kind() {
+    // Review P-03. An older version saved a C's badge, failed to save the record, and the
+    // device then asked to be appointed chief agent, which keeps the device number. The
+    // C's badge must not end the appointment or start the C loop.
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let b = manager_with_root(&empty(&dir.path().join("manager")), &root);
+    waiting_c(&dir.path().join("client"), &root, &b);
+    let c = empty(&dir.path().join("client"));
+    let c_chain = c_badge(&c, &b, 0);
+    c.update_identity(|cur| {
+        // What the older version saved: the request switched, the rest kept.
+        let mut next = cur.unwrap().clone();
+        next.pending = Some(Pending::Appoint { since: now() });
+        Some(next)
+    })
+    .unwrap();
+    old_layout(&c, Some(&c_chain));
+    drop(c);
+    let c = empty(&dir.path().join("client"));
+    let id = c.identity().unwrap();
+    assert!(!id.is_ready() && id.chain.is_none());
+    assert!(matches!(id.pending, Some(Pending::Appoint { .. })));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), c.wait_role())
+            .await
+            .is_err()
+    );
+    // Asking again now also drops the line the old request left behind.
+    enroll::appoint_request(&c, "chief").unwrap();
+    assert!(c.identity().unwrap().manager_link.is_none());
+
+    // A first appointment whose badge an older version saved, but not the root and desk
+    // address that came with it: still waiting, so the code can be entered again.
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let a = empty(dir.path());
+    enroll::appoint_request(&a, "chief").unwrap();
+    let a_chain = issue_badge(
+        IssuerKey::Root(&root),
+        badge(&a.identity().unwrap(), Role::A),
+    )
+    .unwrap();
+    old_layout(&a, Some(&a_chain));
+    drop(a);
+    let a = empty(dir.path());
+    let id = a.identity().unwrap();
+    assert!(!id.is_ready() && id.chain.is_none());
+    assert!(matches!(id.pending, Some(Pending::Appoint { .. })));
+    let code = appointment(&root, a_chain);
+    assert_eq!(
+        enroll::enroll(&a, &code).await.unwrap(),
+        enroll::EnrollOutcome::Done
+    );
+    assert_eq!(a.wait_role().await, Role::A);
+}
+
+/// The owner's appointment code for `chain`.
+fn appointment(root: &RootKey, chain: hive_proto::badge::BadgeChain) -> String {
+    encode_code(
+        BADGE_CODE_PREFIX,
+        &BadgeCode {
+            v: 1,
+            root: root.public(),
+            server: "https://desk.invalid".into(),
+            chain,
+        },
+    )
+}
+
+#[tokio::test]
+async fn an_appointment_code_installs_only_on_the_appointment_it_answers() {
+    // Review P-04. While the code is entered, a newer request replaces the appointment:
+    // the code is refused and the newer request stays.
+    let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let a = empty(dir.path());
+    enroll::appoint_request(&a, "chief").unwrap();
+    let code = appointment(
+        &root,
+        issue_badge(
+            IssuerKey::Root(&root),
+            badge(&a.identity().unwrap(), Role::A),
+        )
+        .unwrap(),
+    );
+    // The newer request keeps the device number and key, so only the check of what is
+    // waiting now can tell the code does not answer it.
+    a.update_identity(|cur| {
+        let mut next = cur.unwrap().clone();
+        next.server = Some("http://unused.invalid".into());
+        next.pending = Some(Pending::Main {
+            invite_id: hive_crypto::new_nonce(),
+            proof: "proof".into(),
+            since: now(),
+        });
+        Some(next)
+    })
+    .unwrap();
+    assert!(enroll::enroll(&a, &code).await.is_err());
+    let id = a.identity().unwrap();
+    assert!(!id.is_ready() && matches!(id.pending, Some(Pending::Main { .. })));
+
+    // A badge that cannot be saved is not reported as installed, and nothing changes.
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let a = empty(dir.path());
+    enroll::appoint_request(&a, "chief").unwrap();
+    let code = appointment(
+        &root,
+        issue_badge(
+            IssuerKey::Root(&root),
+            badge(&a.identity().unwrap(), Role::A),
+        )
+        .unwrap(),
+    );
+    let blocker = a.paths.identity().with_extension("tmp-write");
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(enroll::enroll(&a, &code).await.is_err());
+    assert!(matches!(
+        a.identity().unwrap().pending,
+        Some(Pending::Appoint { .. })
+    ));
+    std::fs::remove_dir(&blocker).unwrap();
+    assert_eq!(
+        enroll::enroll(&a, &code).await.unwrap(),
+        enroll::EnrollOutcome::Done
+    );
+}
+
+#[tokio::test]
+async fn tools_next_to_the_running_service_never_save_over_it() {
+    // Review P-02. `hive-agent status` opens the same folder while the service runs: it
+    // writes nothing, so what the service saves afterwards stays. `hive-agent
+    // appoint-request` is made by the running service itself.
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let service = empty(dir.path());
+    waiting(&service, "http://first.invalid");
+    // Opening only reads: the record is not replaced (a replaced file gets a new time).
+    let written = || {
+        std::fs::metadata(service.paths.identity())
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let before = written();
+    std::thread::sleep(Duration::from_millis(50));
+    let status = empty(dir.path());
+    assert_eq!(written(), before);
+    waiting(&service, "http://second.invalid");
+    drop(status);
+    let reopened = Identity::load(&service.paths).unwrap().unwrap();
+    assert_eq!(reopened.server.as_deref(), Some("http://second.invalid"));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let api = local_api::router(service.clone());
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let code = enroll::standalone_appoint(
+        AgentConfig {
+            state_dir: Some(dir.path().into()),
+            depot_dir: Some(dir.path().join("depot")),
+            local_port: port,
+            ..Default::default()
+        },
+        "chief".into(),
+    )
+    .await
+    .unwrap();
+    assert!(!code.is_empty());
+    assert!(matches!(
+        service.identity().unwrap().pending,
+        Some(Pending::Appoint { .. })
+    ));
+    assert!(matches!(
+        Identity::load(&service.paths).unwrap().unwrap().pending,
+        Some(Pending::Appoint { .. })
+    ));
 }

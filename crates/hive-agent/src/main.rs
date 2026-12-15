@@ -153,8 +153,7 @@ fn main() -> anyhow::Result<()> {
                 Ok(())
             }
             Cmd::AppointRequest { name } => {
-                let agent = Agent::open(cfg)?;
-                let code = hive_agent::enroll::appoint_request(&agent, &name)?;
+                let code = hive_agent::enroll::standalone_appoint(cfg, name).await?;
                 println!(
                     "Give this code to the owner (they sign it with the root key):\n\n{code}\n"
                 );
