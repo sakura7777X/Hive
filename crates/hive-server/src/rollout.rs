@@ -59,12 +59,18 @@ fn verify(ctx: &Ctx, a: &BadgeBody, p: &RolloutStartParams) -> Result<RolloutOrd
 }
 pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result<Outcome> {
     let order = verify(ctx, a, &params)?;
-    for id in order.stages.iter().flat_map(|s| &s.devices) {
-        let d = Device::load(ctx.db, id)?;
-        ensure!(!d.revoked && d.badge.holder == HolderKind::Agent);
-        if let Some(manager) = &d.badge.manager {
-            let b = Device::load(ctx.db, manager)?;
-            ensure!(!b.revoked && b.badge.role == Role::B && d.line.is_some());
+    for (i, stage) in order.stages.iter().enumerate() {
+        for id in &stage.devices {
+            let d = Device::load(ctx.db, id)?;
+            ensure!(!d.revoked && d.badge.holder == HolderKind::Agent);
+            if let Some(manager) = &d.badge.manager {
+                let b = Device::load(ctx.db, manager)?;
+                // The first batch starts now, so its C devices must be reachable through
+                // their B. A C named for a later batch whose line B has not reported yet
+                // must not sink the whole order (review N-07): its B hands the update over
+                // once the line is known.
+                ensure!(!b.revoked && b.badge.role == Role::B && (i > 0 || d.line.is_some()));
+            }
         }
     }
     ensure!(get::<bool>(ctx.db, "order", order.id.as_str())?.is_none());
@@ -246,11 +252,16 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
     } else if now() - *p.healthy_since.get_or_insert_with(now) >= stage.wait_secs as i64 {
         // Only explicit C ids can be resolved by B from the frozen signed order.
         // Percentage stages count main-network agents, in stable device-id order.
+        // The owner's devices (X) only get a prompt and install when the owner says so
+        // (plan 13): in a batch that others wait on they would hold everything up, so a
+        // share of the main network leaves them for the last batch.
+        let last = p.stage + 1 == order.stages.len();
         let remaining: Vec<_> = devices
             .into_iter()
             .filter(|d| {
                 !d.revoked
-                    && (d.main() || stage.devices.contains(d.id()))
+                    && (stage.devices.contains(d.id())
+                        || (d.main() && (last || d.badge.role != Role::X)))
                     && !p.sent.contains(d.id())
             })
             .collect();
