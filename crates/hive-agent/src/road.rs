@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use hive_et::cli::ConnectorRow;
 use hive_et::config::{NodeOptions, SecureKey, credential_file_name, instance_name_for};
 use hive_et::status::{PathHints, has_public_relay_hop, net_status};
 use hive_et::supervisor::{Supervisor, SupervisorConfig};
@@ -120,7 +121,21 @@ pub struct Road {
     relay_key: SecureKey,
     /// Cached TCP probe outcomes for non-direct main-net peers (D-26).
     pub(crate) probe: crate::probe::ProbeStore,
+    slow_facts: std::sync::Mutex<SlowFacts>,
 }
+
+/// What EasyTier said that hardly ever changes. Every question starts a process, and on a
+/// small server that is throttled by its provider those alone used up its share of the CPU.
+#[derive(Default)]
+struct SlowFacts {
+    version: Option<String>,
+    /// Network instance → its relay connections and when they were read.
+    connectors: HashMap<String, (std::time::Instant, Vec<ConnectorRow>)>,
+}
+
+/// How old the list of relay connections may be: about one heartbeat. Whom we reach is asked
+/// every time; that is what the standby relay is switched by.
+const CONNECTORS_FOR: std::time::Duration = std::time::Duration::from_secs(25);
 
 impl crate::agent::Agent {
     pub(crate) async fn set_settings(
@@ -214,6 +229,7 @@ impl Road {
             key: secure_key(),
             relay_key: secure_key(),
             probe: crate::probe::ProbeStore::new(),
+            slow_facts: Default::default(),
         }
     }
 
@@ -382,6 +398,7 @@ impl Road {
         }
         if changed {
             self.probe.clear();
+            *self.slow_facts.lock().unwrap() = SlowFacts::default();
         }
         Ok(changed)
     }
@@ -574,15 +591,41 @@ impl Road {
                 });
                 continue;
             }
-            let (peers, routes, connectors) =
-                tokio::join!(cli.peers(), cli.routes(), cli.connectors());
-            if version.is_none() && process == Process::Own {
-                version = cli.node_info().await.ok().map(|n| n.version);
-            }
+            let (peers, routes) = tokio::join!(cli.peers(), cli.routes());
             let running = peers.is_ok();
+            if !running {
+                // It is starting or gone: read everything anew once it answers.
+                *self.slow_facts.lock().unwrap() = SlowFacts::default();
+            }
+            if version.is_none() && process == Process::Own {
+                version = self.slow_facts.lock().unwrap().version.clone();
+                if version.is_none() && running {
+                    version = cli.node_info().await.ok().map(|n| n.version);
+                    self.slow_facts.lock().unwrap().version = version.clone();
+                }
+            }
+            let known = self
+                .slow_facts
+                .lock()
+                .unwrap()
+                .connectors
+                .get(&a.id)
+                .cloned();
+            let connectors = match known {
+                Some((at, rows)) if at.elapsed() < CONNECTORS_FOR => rows,
+                _ if running => {
+                    let rows = cli.connectors().await.unwrap_or_default();
+                    self.slow_facts
+                        .lock()
+                        .unwrap()
+                        .connectors
+                        .insert(a.id.clone(), (std::time::Instant::now(), rows.clone()));
+                    rows
+                }
+                _ => vec![],
+            };
             let peers = peers.unwrap_or_default();
             let routes = routes.unwrap_or_default();
-            let connectors = connectors.unwrap_or_default();
             let peer_remotes = if has_public_relay_hop(&routes, vps_hostname.as_deref()) {
                 cli.peer_remotes().await.unwrap_or_default()
             } else {

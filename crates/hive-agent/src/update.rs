@@ -303,9 +303,10 @@ pub(crate) async fn automatic(agent: Arc<Agent>) {
                 && available(&agent).is_some()
                 && crate::idle::eligible(&agent)
                 && agent.busy.reserve().is_some()
-                && install(&agent, true).await.is_err()
+                && let Err(e) = install(&agent, true).await
             {
-                tracing::warn!("automatic update deferred");
+                // Our own fixed words, never an address or a token.
+                tracing::warn!("automatic update deferred: {e}");
             }
         }
         tokio::select! {
@@ -528,9 +529,15 @@ async fn fetch(art: &Artifact) -> anyhow::Result<reqwest::Response> {
 }
 
 async fn fetch_url(url: &str) -> anyhow::Result<reqwest::Response> {
-    reqwest::Client::new()
+    // Slow lines exist (25 KB/s between two clouds, seen 2026-12-16): as long as bytes keep
+    // coming, half an hour is fine. A line that went dead is given up after a minute.
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|_| anyhow::anyhow!("download failed"))?
         .get(url)
-        .timeout(Duration::from_secs(300))
+        .timeout(Duration::from_secs(1800))
         .send()
         .await
         .map_err(|_| anyhow::anyhow!("download failed"))

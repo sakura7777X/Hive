@@ -337,7 +337,7 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
         // (plan 13): in a batch that others wait on they would hold everything up, so a
         // share of the main network leaves them for the last batch.
         let last = p.stage + 1 == order.stages.len();
-        let remaining: Vec<_> = devices
+        let mut remaining: Vec<_> = devices
             .into_iter()
             .filter(|d| {
                 !d.revoked
@@ -346,6 +346,10 @@ pub fn tick(ctx: &mut Ctx, reconnect: Option<&DeviceId>) -> Result<()> {
                     && !p.sent.contains(d.id())
             })
             .collect();
+        // Devices that are not here now go last: in an early batch they would hold up
+        // everybody behind them until they come back.
+        let t = now();
+        remaining.sort_by_key(|d| d.seen.is_none_or(|s| t - s > GREEN_WITHIN_SECS));
         let count = (remaining.len() * stage.percent as usize).div_ceil(100);
         for (i, mut d) in remaining.into_iter().enumerate() {
             if i < count || stage.devices.contains(d.id()) {

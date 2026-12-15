@@ -287,6 +287,34 @@ async fn the_last_batch_reaches_named_lines_next_to_the_whole_main_network() {
 }
 
 #[tokio::test]
+async fn a_device_that_is_not_here_does_not_hold_up_an_early_batch() {
+    let (app, a, _, update, _) = Lab::offline_parts().await;
+    // In id order the absent one comes first.
+    let gone = a.child("aa-asleep", Role::B);
+    let here = a.child("zz-awake", Role::B);
+    app.tx(move |ctx| {
+        for agent in [&a, &gone, &here] {
+            let mut d = Device::register(ctx, agent.b.clone(), agent.chain.clone())?;
+            if agent.id() != gone.id() {
+                d.seen = Some(crate::now());
+            }
+            d.save(ctx)?;
+        }
+        let share = |percent| RolloutStage {
+            devices: vec![],
+            percent,
+            wait_secs: 0,
+        };
+        rollout::start(ctx, &a.b, plan(&a, &update, vec![share(50), share(100)]))?;
+        assert!(Device::load(ctx.db, here.id())?.update.is_some());
+        assert!(Device::load(ctx.db, gone.id())?.update.is_none());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn the_owners_devices_wait_for_the_last_batch() {
     let (app, a, _, update, _) = Lab::offline_parts().await;
     let b = a.child("worker", Role::B);
