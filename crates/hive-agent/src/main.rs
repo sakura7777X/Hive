@@ -104,7 +104,7 @@ fn main() -> anyhow::Result<()> {
     rt.block_on(async move {
         match cli.cmd {
             Cmd::Run => {
-                let agent = Agent::open(cfg)?;
+                let agent = Agent::open_service(cfg).await?;
                 tokio::select! {
                     _ = hive_agent::run_service(agent, trial) => {}
                     _ = tokio::signal::ctrl_c() => tracing::info!("stopping"),
@@ -160,8 +160,9 @@ fn main() -> anyhow::Result<()> {
                 Ok(())
             }
             Cmd::Status => {
-                let agent = Agent::open(cfg)?;
-                match agent.identity() {
+                // Only reads: next to the running service, and without it (review Q-06).
+                let paths = hive_agent::paths::Paths::resolve(&cfg);
+                match hive_agent::identity::Identity::peek(&paths)? {
                     None => println!("Not set up. Use `hive-agent enroll <code>`."),
                     Some(id) => {
                         println!("device:  {}", id.device_id);
@@ -173,7 +174,7 @@ fn main() -> anyhow::Result<()> {
                         if let Some(l) = &id.manager_link {
                             println!("managed by: {}", l.b);
                         }
-                        println!("state:   {}", agent.paths.state.display());
+                        println!("state:   {}", paths.state.display());
                     }
                 }
                 Ok(())

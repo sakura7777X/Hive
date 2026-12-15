@@ -106,7 +106,8 @@ fn badge(id: &Identity, role: Role) -> BadgeBody {
 #[tokio::test]
 async fn standalone_enroll_uses_live_service_identity() {
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let agent = empty(dir.path());
+    // The request is made by the tool while the service is not running; the service then
+    // starts with it, and the code goes through the service.
     let tool = empty(dir.path());
     enroll::appoint_request(&tool, "chief").unwrap();
     let root = RootKey::from_seed_for_tests(hive_crypto::random_bytes());
@@ -123,6 +124,8 @@ async fn standalone_enroll_uses_live_service_identity() {
             .unwrap(),
         },
     );
+    drop(tool);
+    let agent = empty(dir.path());
     let (client, server) = tokio::io::duplex(8192);
     let api = TowerToHyperService::new(local_api::router(agent.clone()));
     let service = tokio::spawn(async move {
@@ -131,7 +134,10 @@ async fn standalone_enroll_uses_live_service_identity() {
             .await
             .unwrap();
     });
-    assert!(agent.identity().is_none());
+    assert!(matches!(
+        agent.identity().unwrap().pending,
+        Some(Pending::Appoint { .. })
+    ));
     assert_eq!(
         enroll::live(client, &agent.local_token, code)
             .await
@@ -995,8 +1001,7 @@ fn build_rollout_order_checks_role_manifest_stages_and_signature() {
     let enrolled = |name: &str, role: Role, with_update_key: bool| {
         let mut agent = empty(&dir.path().join(name));
         // Set either way: a build with a release key (HIVE_UPDATE_PUBKEY) has one built in.
-        Arc::get_mut(&mut agent).unwrap().update_key =
-            with_update_key.then(|| update_key.public());
+        Arc::get_mut(&mut agent).unwrap().update_key = with_update_key.then(|| update_key.public());
         let mut id = Identity::create(&agent.paths, name.parse().unwrap(), name.into()).unwrap();
         id.root = Some(root.public());
         let chain = issue_badge(IssuerKey::Root(&root), badge(&id, role)).unwrap();
@@ -1516,9 +1521,30 @@ async fn an_old_badge_never_ends_a_wait_of_another_kind() {
             .await
             .is_err()
     );
-    // Asking again now also drops the line the old request left behind.
+    // The appointment code entered as it is (no new request): the chief agent keeps no
+    // line from the old request, also after a restart (review Q-05).
+    let mut chief = c.identity().unwrap();
+    chief.manager_link = None;
+    let code = appointment(
+        &root,
+        issue_badge(IssuerKey::Root(&root), badge(&chief, Role::A)).unwrap(),
+    );
+    assert_eq!(
+        enroll::enroll(&c, &code).await.unwrap(),
+        enroll::EnrollOutcome::Done
+    );
+    drop(c);
+    let c = empty(&dir.path().join("client"));
+    let id = c.identity().unwrap();
+    assert!(id.is_ready() && id.manager_link.is_none());
+    assert_eq!(c.wait_role().await, Role::A);
+    // A new request drops what an earlier one left, too.
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    waiting_c(dir.path(), &root, &b);
+    let c = empty(dir.path());
     enroll::appoint_request(&c, "chief").unwrap();
-    assert!(c.identity().unwrap().manager_link.is_none());
+    let id = c.identity().unwrap();
+    assert!(id.manager_link.is_none() && id.root.is_none() && id.server.is_none());
 
     // A first appointment whose badge an older version saved, but not the root and desk
     // address that came with it: still waiting, so the code can be entered again.
@@ -1542,6 +1568,37 @@ async fn an_old_badge_never_ends_a_wait_of_another_kind() {
         enroll::EnrollOutcome::Done
     );
     assert_eq!(a.wait_role().await, Role::A);
+
+    // Review Q-02. An older version asked a desk to join, then switched to an appointment
+    // (keeping that desk's address and root), and saved only the badge of the appointment,
+    // which was made for another desk. The old address must not pass for the new one:
+    // still waiting after any number of starts, and the code sets the right desk.
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let a = empty(dir.path());
+    let mut id = Identity::create(&a.paths, "joiner".parse().unwrap(), "joiner".into()).unwrap();
+    id.root = Some(root.public());
+    id.server = Some("http://old-desk.invalid".into());
+    id.pending = Some(Pending::Appoint { since: now() });
+    a.update_identity(|_| Some(id.clone())).unwrap();
+    let a_chain = issue_badge(IssuerKey::Root(&root), badge(&id, Role::A)).unwrap();
+    old_layout(&a, Some(&a_chain));
+    drop(a);
+    for _ in 0..2 {
+        let a = empty(dir.path());
+        let id = a.identity().unwrap();
+        assert!(!id.is_ready() && matches!(id.pending, Some(Pending::Appoint { .. })));
+    }
+    let a = empty(dir.path());
+    assert_eq!(
+        enroll::enroll(&a, &appointment(&root, a_chain))
+            .await
+            .unwrap(),
+        enroll::EnrollOutcome::Done
+    );
+    assert_eq!(
+        a.identity().unwrap().server.as_deref(),
+        Some("https://desk.invalid")
+    );
 }
 
 /// The owner's appointment code for `chain`.
@@ -1618,43 +1675,59 @@ async fn an_appointment_code_installs_only_on_the_appointment_it_answers() {
 
 #[tokio::test]
 async fn tools_next_to_the_running_service_never_save_over_it() {
-    // Review P-02. `hive-agent status` opens the same folder while the service runs: it
-    // writes nothing, so what the service saves afterwards stays. `hive-agent
-    // appoint-request` is made by the running service itself.
+    // Reviews P-02, Q-01, Q-06. Only the process that keeps the state changes it.
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let service = empty(dir.path());
     waiting(&service, "http://first.invalid");
-    // Opening only reads: the record is not replaced (a replaced file gets a new time).
-    let written = || {
-        std::fs::metadata(service.paths.identity())
-            .unwrap()
-            .modified()
-            .unwrap()
+    let cfg = |port| AgentConfig {
+        state_dir: Some(dir.path().into()),
+        depot_dir: Some(dir.path().join("depot")),
+        local_port: port,
+        ..Default::default()
     };
-    let before = written();
+    // `hive-agent status` only reads: nothing in the folder is replaced or added.
+    let folder = || {
+        let mut seen: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), e.metadata().unwrap().modified().unwrap())
+            })
+            .collect();
+        seen.sort();
+        seen
+    };
+    let before = folder();
     std::thread::sleep(Duration::from_millis(50));
-    let status = empty(dir.path());
-    assert_eq!(written(), before);
-    waiting(&service, "http://second.invalid");
-    drop(status);
-    let reopened = Identity::load(&service.paths).unwrap().unwrap();
-    assert_eq!(reopened.server.as_deref(), Some("http://second.invalid"));
+    let seen = Identity::peek(&service.paths).unwrap().unwrap();
+    assert!(matches!(seen.pending, Some(Pending::Main { .. })));
+    assert_eq!(folder(), before);
+    // A tool cannot open the state the service keeps, also while the service is not
+    // listening yet (here: nothing listens on the port): it fails instead of saving a
+    // request the service would not know of.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    assert!(Agent::open(cfg(closed)).is_err_and(|e| e.is::<crate::agent::StateInUse>()));
+    assert!(
+        enroll::standalone_appoint(cfg(closed), "chief".into())
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        Identity::load(&service.paths).unwrap().unwrap().pending,
+        Some(Pending::Main { .. })
+    ));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let api = local_api::router(service.clone());
     tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
-    let code = enroll::standalone_appoint(
-        AgentConfig {
-            state_dir: Some(dir.path().into()),
-            depot_dir: Some(dir.path().join("depot")),
-            local_port: port,
-            ..Default::default()
-        },
-        "chief".into(),
-    )
-    .await
-    .unwrap();
+    let code = enroll::standalone_appoint(cfg(port), "chief".into())
+        .await
+        .unwrap();
     assert!(!code.is_empty());
     assert!(matches!(
         service.identity().unwrap().pending,

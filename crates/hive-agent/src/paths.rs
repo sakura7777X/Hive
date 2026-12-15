@@ -49,6 +49,10 @@ impl Paths {
     pub fn identity(&self) -> PathBuf {
         self.state.join("identity.json")
     }
+    /// Locked by the one process that keeps this state folder (see `Agent::open`).
+    pub fn writer_lock(&self) -> PathBuf {
+        self.state.join("agent.lock")
+    }
     pub fn chain(&self) -> PathBuf {
         self.state.join("chain.json")
     }

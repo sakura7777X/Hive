@@ -119,13 +119,27 @@ impl Identity {
 
     /// Load from disk. `Ok(None)` when this machine has never been set up.
     pub fn load(paths: &Paths) -> anyhow::Result<Option<Self>> {
+        Self::read(paths, true)
+    }
+
+    /// Like `load`, but never writes anything: keys that are missing are an error instead
+    /// of made (`hive-agent status`, review Q-06).
+    pub fn peek(paths: &Paths) -> anyhow::Result<Option<Self>> {
+        Self::read(paths, false)
+    }
+
+    fn read(paths: &Paths, make_keys: bool) -> anyhow::Result<Option<Self>> {
         let text = match std::fs::read_to_string(paths.identity()) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         let file: IdentityFile = serde_json::from_str(&text)?;
-        let (key, enc) = load_or_create_keys(paths)?;
+        let (key, enc) = if make_keys {
+            load_or_create_keys(paths)?
+        } else {
+            load_keys(paths)?
+        };
         let chain = if file.format >= FORMAT {
             file.chain
         } else {
@@ -200,9 +214,11 @@ impl Identity {
                         && line.is_none()
                         && self.server.is_some()
                 }
-                Pending::Appoint { .. } => {
-                    badge.role == Role::A && line.is_none() && self.server.is_some()
-                }
+                // The desk address an appointment brings is in the code, not in the badge:
+                // a badge saved alone cannot show that the address next to it is the one
+                // that came with it (an earlier request's may be). The code is entered
+                // again (review Q-02).
+                Pending::Appoint { .. } => false,
             }
     }
 
@@ -220,8 +236,13 @@ impl Identity {
         };
         // `chain.json` is where versions before 0.1.3 look for the badge, so that an
         // automatic rollback finds the device as it is now. Only a copy: this version reads
-        // it only from a record an older version wrote (where `settle` checks it), so it is
-        // written before the record, and a copy that cannot be written is only logged.
+        // it only next to a record in the older layout, so it is written before the record,
+        // and a copy that cannot be written is only logged. One exception to "a failed save
+        // changes nothing" follows (review Q-03): if the record in the older layout cannot
+        // be replaced after this copy was written, the next start reads the copy, and
+        // `settle` takes it if it answers the request that record waits for (never an
+        // appointment): the device then comes back joined with that answer. Rollback
+        // compatibility is best effort: a copy that failed is only logged.
         if let Some(c) = &self.chain
             && let Err(e) =
                 write_private(&paths.chain(), serde_json::to_string_pretty(c)?.as_bytes())
@@ -289,6 +310,13 @@ impl Identity {
             from: &self.device_id,
         })
     }
+}
+
+fn load_keys(paths: &Paths) -> anyhow::Result<(DeviceKey, EncKey)> {
+    Ok((
+        DeviceKey::from_secret_string(&std::fs::read_to_string(paths.device_key())?)?,
+        EncKey::from_secret_string(&std::fs::read_to_string(paths.enc_key())?)?,
+    ))
 }
 
 fn load_or_create_keys(paths: &Paths) -> anyhow::Result<(DeviceKey, EncKey)> {

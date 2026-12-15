@@ -490,8 +490,11 @@ pub mod win {
             .build();
         if let Ok(rt) = rt {
             rt.block_on(async move {
-                match crate::config::AgentConfig::load(&config).and_then(crate::agent::Agent::open)
-                {
+                let agent = match crate::config::AgentConfig::load(&config) {
+                    Ok(cfg) => crate::agent::Agent::open_service(cfg).await,
+                    Err(e) => Err(e),
+                };
+                match agent {
                     Ok(agent) => {
                         tokio::select! {
                             _ = crate::run_service(agent, trial) => {}

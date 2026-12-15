@@ -415,9 +415,11 @@ pub fn appoint_request(agent: &Arc<Agent>, name: &str) -> anyhow::Result<String>
         since: crate::now(),
     });
     id.enroll_failed = None;
-    // A chief agent has no B: a line left from an earlier request must not travel along
-    // (review P-03). Root and desk come with the appointment code.
+    // A chief agent has no B, and its root and desk come with the appointment code: what
+    // an earlier request left must not travel along (reviews P-03, Q-02).
     id.manager_link = None;
+    id.root = None;
+    id.server = None;
     install_unless_joined(agent, id)?;
     Ok(encode_code(APPOINT_REQUEST_PREFIX, &req))
 }
@@ -431,34 +433,24 @@ async fn install_badge_code(agent: &Arc<Agent>, code: BadgeCode) -> anyhow::Resu
         .map(|s| s.clone())
         .unwrap_or_default();
     let mut outcome = Err(anyhow::anyhow!(
-        "run `hive-agent appoint-request` on this machine first"
+        "this device is not waiting for an appointment; run `hive-agent appoint-request` first"
     ));
     // Checked and installed under the identity lock, on what is current then: a newer
     // request entered meanwhile is never overwritten by this one (review P-04). Saved
-    // before it counts: "joined" is never reported for a badge the disk lacks.
+    // before it counts: "joined" is never reported for a badge the disk lacks. The
+    // request is always in memory: the process that keeps the state read it when it
+    // opened it, and nothing else writes it meanwhile (review Q-01).
     agent.update_identity(|cur| {
-        let mut id = match cur {
-            Some(c)
-                if matches!(c.pending, Some(Pending::Appoint { .. }))
-                    || (c.is_ready() && c.role() == Some(Role::A)) =>
-            {
-                c.clone()
-            }
-            Some(_) => {
-                outcome = Err(anyhow::anyhow!(
-                    "this device is waiting for another request, not for an appointment"
-                ));
-                return None;
-            }
-            // The service has nothing yet: the request was made by `hive-agent
-            // appoint-request` while it was not running.
-            None => Identity::load(&agent.paths)
-                .ok()
-                .flatten()
-                .filter(|id| matches!(id.pending, Some(Pending::Appoint { .. })))?,
-        };
+        let mut id = cur
+            .filter(|c| {
+                matches!(c.pending, Some(Pending::Appoint { .. }))
+                    || (c.is_ready() && c.role() == Some(Role::A))
+            })?
+            .clone();
         id.root = Some(code.root.clone());
         id.server = Some(code.server.trim_end_matches('/').to_string());
+        // A chief agent has no B, whatever an older version kept (review Q-05).
+        id.manager_link = None;
         match id.install_chain(code.chain.clone(), &set, crate::now()) {
             Ok(()) => {
                 outcome = Ok(EnrollOutcome::Done);
