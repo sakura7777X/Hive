@@ -2,6 +2,7 @@
 # Hive 体检：只能走网页流量的电脑（agent 沙箱、容器）。只读：不安装、不改设置。
 # 用法：HIVE_DESK=<前台域名> bash hive-probe-web.sh      大约 2 分钟
 # 只连 <前台域名>:443，分别走直连和系统代理，看哪条路能用。完整体检（UDP、打洞）见 hive-probe.sh。
+# 有的平台会先把第一次连新域名的连接扣住，等主人点批准；所以握手最多等 3 分钟。
 set -u
 export HIVE_DESK="${HIVE_DESK:?请先设置 HIVE_DESK=<前台域名>}"
 say(){ printf '%s: %s\n' "$1" "$2"; }
@@ -20,11 +21,13 @@ say home_can_run_programs "$("$t/x" 2>/dev/null || echo NO)"; rm -rf "$t"
 for c in curl python3 flock setsid sha256sum; do command -v "$c" >/dev/null || say missing "$c"; done
 say proxy_variables "$(env | grep -iE '^(https?|all|no)_proxy=' | cut -d= -f1 | sort | tr '\n' ' ')"
 
+echo "如果平台弹出批准请求（目标是 $HIVE_DESK），请点“始终允许”；最多等 3 分钟。"
 python3 - <<'PY'
 import base64, os, socket, ssl, threading, time, urllib.parse
 from email.utils import parsedate_to_datetime
 DESK = os.environ["HIVE_DESK"]
 HOLD, EVERY = 100, 25          # seconds: our heartbeat is every 30
+APPROVAL = 180                 # the platform may hold the first connection until it is allowed
 
 def head(s):                   # one HTTP head, byte by byte so nothing after it is lost
     b = b""
@@ -47,8 +50,10 @@ def open_tls(proxy):
         if " 200" not in first: raise OSError("the proxy answered: " + first)
     else:
         s = socket.create_connection((DESK, 443), 15)
-    s.settimeout(20)
-    return ssl.create_default_context().wrap_socket(s, server_hostname=DESK)
+    s.settimeout(APPROVAL)
+    t = ssl.create_default_context().wrap_socket(s, server_hostname=DESK)
+    t.settimeout(20)
+    return t
 
 def check(name, proxy, out):
     say = lambda k, v: out.append(f"{name}.{k}: {v}")
