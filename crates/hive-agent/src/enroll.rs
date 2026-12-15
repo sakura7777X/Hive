@@ -55,27 +55,66 @@ pub async fn standalone(
     }
 }
 
+/// `hive-agent appoint-request`: made by the running service when there is one, the one
+/// process that keeps the identity, so a separate process never saves over what the
+/// service holds (review P-02). Without a service, made here.
+pub async fn standalone_appoint(
+    cfg: crate::config::AgentConfig,
+    name: String,
+) -> anyhow::Result<String> {
+    let addr = (std::net::Ipv4Addr::LOCALHOST, cfg.local_port);
+    match tokio::net::TcpStream::connect(addr).await {
+        Ok(io) => {
+            let token = std::fs::read_to_string(crate::paths::Paths::resolve(&cfg).local_token())?;
+            let body = serde_json::to_vec(&serde_json::json!({ "name": name }))?;
+            let answer = local_post(io, token.trim(), "/cli/v1/appoint-request", body)
+                .await
+                .map_err(|_| anyhow::anyhow!("the running service could not make the request"))?;
+            let answer: serde_json::Value = serde_json::from_slice(&answer)?;
+            answer["code"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("invalid service response"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            appoint_request(&Agent::open(cfg)?, &name)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// POST `body` (JSON) to the running service's local API and return the answer's body.
+async fn local_post(
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    token: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> anyhow::Result<bytes::Bytes> {
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+    tokio::spawn(connection);
+    let req = http::Request::post(path)
+        .header(http::header::HOST, "127.0.0.1")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Full::new(bytes::Bytes::from(body)))?;
+    let resp = sender.send_request(req).await?;
+    anyhow::ensure!(resp.status().is_success(), "request rejected");
+    Ok(Limited::new(resp.into_body(), 2 << 20)
+        .collect()
+        .await
+        .map_err(|_| anyhow::anyhow!("invalid service response"))?
+        .to_bytes())
+}
+
 pub(crate) async fn live(
     io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     token: &str,
     code: String,
 ) -> anyhow::Result<EnrollOutcome> {
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
-    tokio::spawn(connection);
-    let req = http::Request::post("/ui/v1/local/enroll")
-        .header(http::header::HOST, "127.0.0.1")
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Full::new(bytes::Bytes::from(serde_json::to_vec(
-            &LocalEnrollBody { code },
-        )?)))?;
-    let resp = sender.send_request(req).await?;
-    anyhow::ensure!(resp.status().is_success(), "enrollment rejected");
-    let bytes = Limited::new(resp.into_body(), 2 << 20)
-        .collect()
+    let body = serde_json::to_vec(&LocalEnrollBody { code })?;
+    let bytes = local_post(io, token, "/ui/v1/local/enroll", body)
         .await
-        .map_err(|_| anyhow::anyhow!("invalid service response"))?
-        .to_bytes();
+        .map_err(|e| e.context("enrollment rejected"))?;
     let status: LocalStatus = serde_json::from_slice(&bytes)?;
     Ok(if status.enrolled {
         EnrollOutcome::Done
@@ -376,31 +415,54 @@ pub fn appoint_request(agent: &Arc<Agent>, name: &str) -> anyhow::Result<String>
         since: crate::now(),
     });
     id.enroll_failed = None;
+    // A chief agent has no B, and its root and desk come with the appointment code: what
+    // an earlier request left must not travel along (reviews P-03, Q-02).
+    id.manager_link = None;
+    id.root = None;
+    id.server = None;
     install_unless_joined(agent, id)?;
     Ok(encode_code(APPOINT_REQUEST_PREFIX, &req))
 }
 
-/// Install a finished badge (from the owner's root tool).
+/// Install a finished badge (from the owner's root tool): for the appointment this device
+/// waits for, or a new badge for the chief agent it already is.
 async fn install_badge_code(agent: &Arc<Agent>, code: BadgeCode) -> anyhow::Result<EnrollOutcome> {
-    let mut id = agent
-        .identity()
-        .or_else(|| {
-            Identity::load(&agent.paths)
-                .ok()
-                .flatten()
-                .filter(|id| matches!(id.pending, Some(Pending::Appoint { .. })))
-        })
-        .ok_or_else(|| anyhow::anyhow!("run `hive-agent appoint-request` on this machine first"))?;
-    id.root = Some(code.root.clone());
-    id.server = Some(code.server.trim_end_matches('/').to_string());
     let set = agent
         .revocations
         .read()
         .map(|s| s.clone())
         .unwrap_or_default();
-    id.install_chain(code.chain, &set, crate::now())?;
-    agent.set_identity(id);
-    Ok(EnrollOutcome::Done)
+    let mut outcome = Err(anyhow::anyhow!(
+        "this device is not waiting for an appointment; run `hive-agent appoint-request` first"
+    ));
+    // Checked and installed under the identity lock, on what is current then: a newer
+    // request entered meanwhile is never overwritten by this one (review P-04). Saved
+    // before it counts: "joined" is never reported for a badge the disk lacks. The
+    // request is always in memory: the process that keeps the state read it when it
+    // opened it, and nothing else writes it meanwhile (review Q-01).
+    agent.update_identity(|cur| {
+        let mut id = cur
+            .filter(|c| {
+                matches!(c.pending, Some(Pending::Appoint { .. }))
+                    || (c.is_ready() && c.role() == Some(Role::A))
+            })?
+            .clone();
+        id.root = Some(code.root.clone());
+        id.server = Some(code.server.trim_end_matches('/').to_string());
+        // A chief agent has no B, whatever an older version kept (review Q-05).
+        id.manager_link = None;
+        match id.install_chain(code.chain.clone(), &set, crate::now()) {
+            Ok(()) => {
+                outcome = Ok(EnrollOutcome::Done);
+                Some(id)
+            }
+            Err(e) => {
+                outcome = Err(e);
+                None
+            }
+        }
+    })?;
+    outcome
 }
 
 /// A C joins its B's private line and asks the B directly (D-12: never the desk).
