@@ -25,7 +25,7 @@ use hive_proto::{
     limits::RELAY_FILE_MAX,
     ui::{
         ActivityPage, DeviceDetail, Feature, HeldItem, InboxItem, InboxState, LetterSubmit,
-        SessionInfo, Summary, Viewer, ViewerVia,
+        NetworkView, SessionInfo, Summary, Viewer, ViewerVia,
     },
     ws::ServerFrame,
 };
@@ -36,6 +36,7 @@ fn reads() -> Router<App> {
     Router::new()
         .route("/me", get(me))
         .route("/summary", get(summary))
+        .route("/network", get(network))
         .route("/devices", get(devices))
         .route("/devices/{id}", get(detail))
         .route("/devices/{id}/metrics", get(metrics))
@@ -210,6 +211,9 @@ pub fn overview(ctx: &Ctx, viewer: &Viewer) -> Result<Summary> {
 }
 async fn summary(State(app): State<App>, reader: Reader) -> Api<Json<Summary>> {
     read(app, reader, |ctx, v| overview(ctx, &v)).await
+}
+async fn network(State(app): State<App>, reader: Reader) -> Api<Json<NetworkView>> {
+    read(app, reader, |ctx, _| crate::network::view(ctx)).await
 }
 async fn devices(State(app): State<App>, reader: Reader) -> Api<Json<Vec<DeviceView>>> {
     read(app, reader, |ctx, v| {

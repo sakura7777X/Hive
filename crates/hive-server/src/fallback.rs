@@ -26,7 +26,7 @@ use hive_proto::{
     DeviceId, Role,
     audit::AuditKind,
     envelope::FallbackMode,
-    heartbeat::{NetStatus, RoadMode},
+    heartbeat::{NetStatus, PeerLink, RoadMode},
     limits::{
         FALLBACK_LINE_ON_AFTER_SECS, FALLBACK_LINE_RECENT_SECS, FALLBACK_OFF_PROBE_FIRST_SECS,
         FALLBACK_OFF_PROBE_MAX_SECS, FALLBACK_ON_AFTER_SECS, FALLBACK_PROBE_WINDOW_SECS,
@@ -75,6 +75,22 @@ pub struct Observation {
 }
 
 impl Controller {
+    /// When it next tries to switch off by itself.
+    pub fn retry_at(&self) -> Option<i64> {
+        (self.state.enabled && self.state.mode == FallbackMode::Auto)
+            .then(|| self.state.since.unwrap_or_default() + self.wait)
+    }
+
+    /// The owner asks for "automatic" while it is on already: try to do without it now. If
+    /// anybody loses the others, the probe window switches it straight back on.
+    fn try_now(&mut self, t: i64) {
+        self.state.enabled = false;
+        self.state.since = Some(t);
+        self.state.reason = Some("Probe".into());
+        self.probe = Some(t);
+        self.missing.clear();
+    }
+
     fn step(&mut self, t: i64, obs: &Observation, mode: FallbackMode) {
         if mode != self.state.mode {
             *self = Self::default();
@@ -97,11 +113,7 @@ impl Controller {
                 && obs.unreachable.is_empty()
                 && obs.holds_without_relay
             {
-                s.enabled = false;
-                s.since = Some(t);
-                s.reason = Some("Probe".into());
-                self.probe = Some(t);
-                self.missing.clear();
+                self.try_now(t);
             }
             return;
         }
@@ -143,7 +155,7 @@ pub fn load(db: &Connection) -> Result<Controller> {
 
 // ---------------------------------------------------------------- what the reports say
 
-fn net<'a>(d: &'a Device, id: &str) -> Option<&'a NetStatus> {
+pub(crate) fn net<'a>(d: &'a Device, id: &str) -> Option<&'a NetStatus> {
     let hb = d.hb.as_ref()?;
     if hb.road.mode == RoadMode::Stopped {
         return None;
@@ -151,15 +163,21 @@ fn net<'a>(d: &'a Device, id: &str) -> Option<&'a NetStatus> {
     hb.road.networks.iter().find(|n| n.id == id && n.running)
 }
 
+/// What `a` reports about its way to `b`, the best entry first.
+pub(crate) fn peer<'a>(a: &'a Device, b: &Device, net_id: &str) -> Option<&'a PeerLink> {
+    net(a, net_id)?
+        .peers
+        .iter()
+        .filter(|p| {
+            p.device.as_ref() == Some(b.id())
+                || (p.device.is_none() && p.ipv4.is_some() && p.ipv4 == b.ip())
+        })
+        .min_by_key(|p| crate::network::rank(&p.path))
+}
+
 /// Does `a` report a working path (any kind, the standby relay included) to `b`?
 fn reaches(a: &Device, b: &Device, net_id: &str) -> bool {
-    net(a, net_id).is_some_and(|n| {
-        n.peers.iter().any(|p| {
-            p.path != PathKind::Unreachable
-                && (p.device.as_ref() == Some(b.id())
-                    || (p.device.is_none() && p.ipv4.is_some() && p.ipv4 == b.ip()))
-        })
-    })
+    peer(a, b, net_id).is_some_and(|p| p.path != PathKind::Unreachable)
 }
 
 /// One device as the connectivity check sees it.
@@ -328,7 +346,10 @@ pub fn tick(ctx: &mut Ctx, request: Option<(&DeviceId, FallbackMode)>) -> Result
     let mut c = load(ctx.db)?;
     let old = c.state.clone();
     let obs = observe(ctx, t)?;
-    c.step(t, &obs, request.map_or(old.mode, |(_, m)| m));
+    match request {
+        Some((_, FallbackMode::Auto)) if c.retry_at().is_some() => c.try_now(t),
+        _ => c.step(t, &obs, request.map_or(old.mode, |(_, m)| m)),
+    }
     put(ctx.db, "system", "fallback", &c)?;
     if old.enabled != c.state.enabled {
         roster::refresh_vps(ctx)?;
@@ -519,6 +540,26 @@ mod tests {
         assert!(!c.state.enabled);
         c.step(1031, &obs(&[("a ↔ b", 30)], false), Auto);
         assert!(c.state.enabled);
+    }
+
+    #[test]
+    fn the_owner_can_have_it_tried_without_waiting() {
+        let gap = obs(&[("a ↔ b", 30)], false);
+        let mut c = Controller::default();
+        assert_eq!(c.retry_at(), None);
+        c.step(0, &gap, Auto);
+        c.step(30, &gap, Auto);
+        assert!(c.state.enabled);
+        assert_eq!(c.retry_at(), Some(30 + FALLBACK_OFF_PROBE_FIRST_SECS));
+        c.try_now(100);
+        assert!(!c.state.enabled && c.retry_at().is_none());
+        // Somebody lost the others: back on at once, and the next try waits twice as long.
+        c.step(105, &gap, Auto);
+        assert!(c.state.enabled);
+        assert_eq!(c.retry_at(), Some(105 + 2 * FALLBACK_OFF_PROBE_FIRST_SECS));
+        // Fixed by hand: it does not try by itself.
+        c.step(200, &gap, ForceOn);
+        assert!(c.state.enabled && c.retry_at().is_none());
     }
 
     fn node(id: &str, bridge: bool, relays: &[&str], direct: &[&str]) -> Node {
