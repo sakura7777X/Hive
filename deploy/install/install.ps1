@@ -117,7 +117,14 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "Registering or starting the service did not finish (see the message above)." }
   Write-Host ""
   Write-Host "Done. The Hive agent runs as a Windows service."
-  Write-Host "Next (new terminal): hive enroll <the invite code you were given>"
+  # Running the installer again upgrades: an enrolled device keeps its identity.
+  $enrolled = $false
+  try { $enrolled = [bool]((& (Join-Path $prefix "hive.exe") --json status 2>$null | Out-String | ConvertFrom-Json).enrolled) } catch { }
+  if ($enrolled) {
+    Write-Host "This device was already enrolled and keeps its identity; nothing else to do."
+  } else {
+    Write-Host "Next (new terminal): hive enroll <the invite code you were given>"
+  }
 }
 finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
