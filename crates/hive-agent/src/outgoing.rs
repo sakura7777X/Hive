@@ -217,4 +217,95 @@ mod tests {
         assert!(untyped.downcast_ref::<ErrorBody>().is_none());
         assert_eq!(untyped.to_string(), "command submission refused");
     }
+
+    #[tokio::test]
+    async fn send_does_not_fallback_on_typed_peer_error_and_falls_back_otherwise() {
+        use crate::peer_client::fallback_test_harness::{FakePeerMode, FallbackHarness};
+
+        let h = FallbackHarness::new().await;
+
+        // 1) Typed 403 -> final answer, 0 desk calls.
+        h.set_mode(FakePeerMode::Typed403);
+        let t = target(&h.sender, &h.peer_id).unwrap();
+        let letter = build(
+            &h.sender,
+            Recipient::Device(h.peer_id.clone()),
+            Action::StatusGet,
+            &serde_json::json!({}),
+            120,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = send(&h.sender, &t, letter).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ErrorBody>()
+                .expect("typed error expected")
+                .code,
+            ErrorCode::Forbidden
+        );
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 0);
+
+        // 2) Typed 503 -> final answer, 0 desk calls.
+        h.set_mode(FakePeerMode::Typed503);
+        let t = target(&h.sender, &h.peer_id).unwrap();
+        let letter = build(
+            &h.sender,
+            Recipient::Device(h.peer_id.clone()),
+            Action::StatusGet,
+            &serde_json::json!({}),
+            120,
+            None,
+            None,
+        )
+        .unwrap();
+        let err = send(&h.sender, &t, letter).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ErrorBody>()
+                .expect("typed error expected")
+                .code,
+            ErrorCode::Unavailable
+        );
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 0);
+
+        // 3) Plain-text 502 -> falls back to desk once and returns desk reply.
+        h.set_mode(FakePeerMode::Plain502);
+        let t = target(&h.sender, &h.peer_id).unwrap();
+        let letter = build(
+            &h.sender,
+            Recipient::Device(h.peer_id.clone()),
+            Action::StatusGet,
+            &serde_json::json!({}),
+            120,
+            None,
+            None,
+        )
+        .unwrap();
+        let reply = send(&h.sender, &t, letter).await.unwrap();
+        assert!(reply.ok);
+        assert_eq!(reply.result, serde_json::json!({"via": "desk"}));
+        assert_eq!(h.peer_calls(), 1);
+        assert_eq!(h.desk_calls(), 1);
+
+        // 4) Connection failure -> falls back to desk once and returns desk reply.
+        h.set_mode(FakePeerMode::ConnectionFailed);
+        let t = target(&h.sender, &h.peer_id).unwrap();
+        let letter = build(
+            &h.sender,
+            Recipient::Device(h.peer_id.clone()),
+            Action::StatusGet,
+            &serde_json::json!({}),
+            120,
+            None,
+            None,
+        )
+        .unwrap();
+        let reply = send(&h.sender, &t, letter).await.unwrap();
+        assert!(reply.ok);
+        assert_eq!(reply.result, serde_json::json!({"via": "desk"}));
+        assert_eq!(h.peer_calls(), 0);
+        assert_eq!(h.desk_calls(), 1);
+    }
 }
