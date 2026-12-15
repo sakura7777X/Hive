@@ -150,7 +150,7 @@ fn classify(r: &RouteRow, hints: &PathHints) -> PathKind {
     match kind_of(hop, hints) {
         NodeKind::Standby => PathKind::Fallback,
         NodeKind::VpsShared => PathKind::Unreachable,
-        NodeKind::Public(node) => PathKind::PublicRelay { node },
+        NodeKind::Public(node) => PathKind::PublicRelay { node, uri: None },
         NodeKind::Member => PathKind::Member {
             via: DeviceId::parse(hop).ok(),
         },
@@ -267,7 +267,8 @@ mod tests {
         assert_eq!(
             paths[3],
             PathKind::PublicRelay {
-                node: "node-cn-1".into()
+                node: "node-cn-1".into(),
+                uri: None,
             }
         );
         assert_eq!(

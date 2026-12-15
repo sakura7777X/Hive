@@ -124,6 +124,10 @@ fn nodes(ctx: &Ctx, online: &[&Device]) -> Vec<RelayNode> {
                     .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port()?)))
                     .unwrap_or_else(|| node.uri.clone()),
                 uri: node.uri.clone(),
+                enabled: true,
+                secure: kind != RelayNodeKind::Public
+                    || road.peers.iter().any(|p| p.uri == node.uri && p.secure),
+                note: String::new(),
                 connected: 0,
                 expected: 0,
                 seen: vec![],

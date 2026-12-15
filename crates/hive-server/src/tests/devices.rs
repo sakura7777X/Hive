@@ -1142,7 +1142,10 @@ async fn the_network_view_shows_every_way_between_devices() {
     for d in &all {
         lines.push(l.connect(d).await);
     }
-    let relayed = PathKind::PublicRelay { node: "p1".into() };
+    let relayed = PathKind::PublicRelay {
+        node: "p1".into(),
+        uri: None,
+    };
     // Both ends of b-one ↔ b-two report; b-two still has the worse opinion.
     let reports = [
         (&all[0], Some((&all[1], PathKind::Direct, 12)), true),

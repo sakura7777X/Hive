@@ -103,6 +103,7 @@ device relays are sealed end-to-end).
 | POST | `/local/enroll` | `LocalEnrollBody` → `LocalStatus` |
 | POST | `/road/rekey` | `{ "admission"?: "credential" \| "shared" }` → desk result (`null` or `{ "held_id": n }`); 409 with the desk's message when refused (D-24; this device must be A or X) |
 | POST | `/road/fallback` | `{ "mode": "auto" \| "force_on" \| "force_off" }` → desk result; 409 when refused (A or X). `auto` while the standby relay is on in automatic mode: try to do without it now. Browsers send the letter `relay.fallback` |
+| POST | `/road/relays` | `RelayNodesParams` `{ "nodes": [{ "uri", "secure", "enabled", "note" }] }`: the whole new list of public relays → desk result; 409 when refused (A or X). Browsers send the letter `relay.nodes` |
 | GET/PUT | `/local/settings` | `LocalSettings` (`road_open`: extra road ports, D-24; only this device can set them; a change restarts its road for a few seconds) |
 | POST | `/local/update/apply` | → 202 |
 | POST | `/local/road/stop`, `/local/road/start` | → 204 (owner's own machine only) |

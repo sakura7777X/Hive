@@ -17,7 +17,8 @@ pub struct DeviceMeta {
     /// `data:image/...;base64,...` (≤ `limits::AVATAR_MAX`).
     #[serde(default)]
     pub avatar: Option<String>,
-    /// Rough location for the world map (from the public IP's country/city, editable).
+    /// Rough location for the world map: the owner's choice, or what the desk looked up for
+    /// the public IP the device connects from ([`GeoHint::auto`]).
     #[serde(default)]
     pub location: Option<GeoHint>,
 }
@@ -29,6 +30,10 @@ pub struct GeoHint {
     /// Degrees ×1000 (integers keep `Eq` and JSON stable).
     pub lat_milli: i32,
     pub lon_milli: i32,
+    /// Looked up by the desk from the public IP, not set by the owner. In a `meta.set`
+    /// letter: forget the owner's choice and go by the IP again (the rest is ignored).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
 }
 
 /// Traffic light (plan §8.5).
@@ -72,7 +77,7 @@ pub enum DeviceKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeviceView {
     pub device_id: DeviceId,
-    /// Back-end only. **UIs must never display role letters** (decision: 不显差异化).
+    /// Shown only to the owner (decision D-26); never to agents' or clients' views.
     pub role: Role,
     pub kind: DeviceKind,
     pub meta: DeviceMeta,
@@ -111,6 +116,10 @@ pub struct DeviceView {
     /// It never joins the road and is reached through the front desk only (`desk_only`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub desk_only: bool,
+    /// The owner wants everything to and from it to go through the front desk, even though
+    /// it is on the road (a relayed road can be slower than the desk).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_desk: bool,
 }
 
 /// A point of the 24 h / 30 d history (plan §12.4).

@@ -82,6 +82,9 @@ pub enum Action {
     WebUnban,
     #[serde(rename = "relay.fallback")]
     RelayFallback,
+    /// Replace the list of public relays the devices may use (A or X).
+    #[serde(rename = "relay.nodes")]
+    RelayNodes,
     /// Rekey the road, optionally switching the admission (A or X, decision D-24).
     #[serde(rename = "road.rekey")]
     RoadRekey,
@@ -118,6 +121,7 @@ impl Action {
             | Action::WebInvite
             | Action::WebUnban
             | Action::RelayFallback
+            | Action::RelayNodes
             | Action::RoadRekey
             | Action::HeldRelease => return None,
         })
@@ -140,6 +144,7 @@ impl Action {
                 | Action::WebInvite
                 | Action::WebUnban
                 | Action::RelayFallback
+                | Action::RelayNodes
                 | Action::RoadRekey
                 | Action::HeldRelease
         )
@@ -265,6 +270,34 @@ pub struct MetaSetParams {
     /// An empty string removes the avatar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    /// The owner's choice, or `auto: true` to go by the IP again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<crate::device::GeoHint>,
+    /// Send everything to and from this device through the front desk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_desk: Option<bool>,
+}
+
+/// One public relay the devices may use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayConfig {
+    /// `tcp://host:port`, also `udp`, `ws`, `wss`, `quic`, `txt` and `srv`.
+    pub uri: String,
+    /// It accepts members in secure mode. Others can only be used with the shared password.
+    #[serde(default)]
+    pub secure: bool,
+    /// Off: stays on the list, no device connects to it.
+    pub enabled: bool,
+    /// The owner's remark, such as "上海电信，可中转".
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Parameters of `relay.nodes` (to the front desk, from A or X): the whole new list, at most
+/// [`crate::limits::RELAY_NODES_MAX`]. The VPS's own two nodes are not part of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayNodesParams {
+    pub nodes: Vec<RelayConfig>,
 }
 
 /// Parameters of `relay.fallback` (to the front desk, from A): force the last-resort relay.

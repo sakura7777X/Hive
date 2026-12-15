@@ -144,6 +144,7 @@ async fn browser_approval_bans_and_unban() {
         proof: web_proof(&secret, &id, &key),
         login_token: token,
         pin: "1357".into(),
+        fixed_pin: None,
         browser: BrowserInfo {
             fingerprint: "test".into(),
             ..Default::default()
