@@ -206,6 +206,7 @@ fn manifest(
         easytier_version: easytier.to_string(),
         notes: notes.to_string(),
         artifacts,
+        cli: Vec::new(),
     })
 }
 

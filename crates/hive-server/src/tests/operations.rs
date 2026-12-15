@@ -210,6 +210,7 @@ fn plan(
         easytier_version: "2.6.4".into(),
         notes: String::new(),
         artifacts: vec![],
+        cli: vec![],
     });
     let order = a.key.sign(&RolloutOrder {
         v: 1,
@@ -857,6 +858,7 @@ async fn rollout_requires_release_key_and_canary_heartbeat() {
         easytier_version: "2.6.4".into(),
         notes: String::new(),
         artifacts: vec![],
+        cli: vec![],
     };
     let manifest = l.update.sign(&m);
     let order = l.a.key.sign(&RolloutOrder {

@@ -1313,6 +1313,7 @@ mod contract_tests {
             easytier_version: "2.6.4".into(),
             notes: String::new(),
             artifacts: vec![],
+            cli: vec![],
         });
         let body = serde_json::to_vec(&serde_json::json!({ "manifest": bad_manifest })).unwrap();
         let post = |authorized: bool| {
