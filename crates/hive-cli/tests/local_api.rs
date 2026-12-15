@@ -718,8 +718,8 @@ async fn update_push_handles_local_manifest_canary_wait_replace_json_and_non_htt
     );
     assert_eq!(
         String::from_utf8(out.stdout).unwrap().trim(),
-        "已开始推送 0.1.1：先给 2 台金丝雀；每批健康 10 分钟后，再推 25% 的主网设备，最后推全部\n\
-         最后一批同时推给 2 台专线设备（由各自的上级转交）"
+        "已开始推送 0.1.1：先给 2 台金丝雀；每批健康 10 分钟后，再推 25% 的主网设备，最后推全部（你自己的设备只在最后一批收到提示）\n\
+         最后一批同时推给 2 台专线设备（由各自的上级转交）：c01、c02"
     );
 
     // Missing compact package and an unknown platform are said out loud.
