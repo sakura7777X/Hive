@@ -327,6 +327,10 @@ pub struct WebUnbanParams {
 pub struct RolloutStartParams {
     pub manifest: Signed<crate::release::ReleaseManifest>,
     pub order: Signed<crate::release::RolloutOrder>,
+    /// Supersede a rollout that still has stages to dispatch. Without it the desk answers
+    /// `Conflict` and keeps the running one. Omitted when false, so older desks read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
 }
 
 /// `held.release` (X → desk): let a held high-risk operation proceed (or drop it).

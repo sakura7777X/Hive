@@ -1,5 +1,6 @@
 use crate::{
     db::{get, put},
+    holds::Outcome,
     now,
     roster::Device,
     state::Ctx,
@@ -50,11 +51,13 @@ fn verify(ctx: &Ctx, a: &BadgeBody, p: &RolloutStartParams) -> Result<RolloutOrd
         !o.stages.is_empty()
             && o.stages.iter().all(|s| s.percent <= 100
                 && s.wait_secs <= i64::MAX as u64
-                && (s.devices.is_empty() != (s.percent == 0)))
+                // Named devices, a share of the main network, or both (the last batch
+                // names the C devices next to its 100 %).
+                && (!s.devices.is_empty() || s.percent > 0))
     );
     Ok(o)
 }
-pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result<()> {
+pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result<Outcome> {
     let order = verify(ctx, a, &params)?;
     for id in order.stages.iter().flat_map(|s| &s.devices) {
         let d = Device::load(ctx.db, id)?;
@@ -65,6 +68,26 @@ pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result
         }
     }
     ensure!(get::<bool>(ctx.db, "order", order.id.as_str())?.is_none());
+    // There is one rollout at a time. A plan that still has stages to dispatch is only
+    // replaced on purpose; a finished one (every stage sent) simply gives way.
+    if let Some(running) = get::<Progress>(ctx.db, "system", "rollout")? {
+        let old = running.params.order.decode_unverified()?;
+        if running.stage < old.stages.len() {
+            if !params.replace {
+                return Ok(Outcome::Conflict(format!(
+                    "Rollout of {} (order {}) is still in progress; replace it explicitly to start a new one",
+                    old.version, old.id
+                )));
+            }
+            supersede(ctx, &running, &old)?;
+            ctx.audit(
+                AuditKind::Update,
+                Some(&a.device_id),
+                None,
+                "Running rollout replaced by a new signed order",
+            )?;
+        }
+    }
     put(ctx.db, "order", order.id.as_str(), &true)?;
     put(
         ctx.db,
@@ -90,7 +113,23 @@ pub fn start(ctx: &mut Ctx, a: &BadgeBody, params: RolloutStartParams) -> Result
         None,
         "Signed rollout started",
     )?;
-    tick(ctx, None)
+    tick(ctx, None)?;
+    Ok(Outcome::Applied)
+}
+
+/// Devices the replaced plan already reached keep what they installed, but those still
+/// waiting are no longer offered (or watched for) the old version.
+fn supersede(ctx: &mut Ctx, running: &Progress, old: &RolloutOrder) -> Result<()> {
+    for id in &running.sent {
+        let Ok(mut d) = Device::load(ctx.db, id) else {
+            continue;
+        };
+        if d.update.as_ref() == Some(&old.version) && d.version.as_ref() != Some(&old.version) {
+            d.update = None;
+            d.save(ctx)?;
+        }
+    }
+    Ok(())
 }
 fn ready(d: &Device, h: &Heartbeat, version: &str) -> bool {
     h.agent_version == version && h.update_confirmed && h.road.ready(d.main())

@@ -198,10 +198,10 @@ pub(super) fn hb(agent: &Agent) -> Heartbeat {
     }
 }
 
-fn canary_plan(
+fn plan(
     a: &Agent,
     update: &DeviceKey,
-    target: &Agent,
+    stages: Vec<RolloutStage>,
 ) -> hive_proto::envelope::RolloutStartParams {
     let manifest = update.sign(&ReleaseManifest {
         v: 1,
@@ -218,7 +218,24 @@ fn canary_plan(
         issuer: a.id().clone(),
         issued_at: now(),
         manifest_sha256: hive_crypto::sha256_hex(&manifest.payload_bytes().unwrap()),
-        stages: vec![
+        stages,
+    });
+    hive_proto::envelope::RolloutStartParams {
+        manifest,
+        order,
+        replace: false,
+    }
+}
+
+fn canary_plan(
+    a: &Agent,
+    update: &DeviceKey,
+    target: &Agent,
+) -> hive_proto::envelope::RolloutStartParams {
+    plan(
+        a,
+        update,
+        vec![
             RolloutStage {
                 devices: vec![target.id().clone()],
                 percent: 0,
@@ -230,8 +247,87 @@ fn canary_plan(
                 wait_secs: 0,
             },
         ],
-    });
-    hive_proto::envelope::RolloutStartParams { manifest, order }
+    )
+}
+
+#[tokio::test]
+async fn the_last_batch_reaches_named_lines_next_to_the_whole_main_network() {
+    let (app, a, _, update, _) = Lab::offline_parts().await;
+    let b = a.child("worker", Role::B);
+    let c = b.child("child", Role::C);
+    let stray = b.child("other", Role::C);
+    app.tx(move |ctx| {
+        for agent in [&a, &b, &c, &stray] {
+            let mut d = Device::register(ctx, agent.b.clone(), agent.chain.clone())?;
+            if agent.b.role == Role::C {
+                d.line = Some("test".into());
+            }
+            d.save(ctx)?;
+        }
+        let last = vec![RolloutStage {
+            devices: vec![c.id().clone()],
+            percent: 100,
+            wait_secs: 0,
+        }];
+        rollout::start(ctx, &a.b, plan(&a, &update, last))?;
+        for reached in [&a, &b, &c] {
+            assert_eq!(
+                Device::load(ctx.db, reached.id())?.update.as_deref(),
+                Some("2")
+            );
+        }
+        // A C the order does not name is never guessed by the desk.
+        assert!(Device::load(ctx.db, stray.id())?.update.is_none());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_running_rollout_is_replaced_only_on_purpose() {
+    use crate::holds::Outcome;
+    let (app, a, _, update, _) = Lab::offline_parts().await;
+    let first = a.child("first", Role::B);
+    let second = a.child("second", Role::B);
+    app.tx(move |ctx| {
+        for agent in [&a, &first, &second] {
+            Device::register(ctx, agent.b.clone(), agent.chain.clone())?.save(ctx)?;
+        }
+        // The canary gets the update at once; the 100% stage waits for it to be healthy.
+        let plan = canary_plan(&a, &update, &first);
+        assert!(matches!(rollout::start(ctx, &a.b, plan)?, Outcome::Applied));
+        assert_eq!(
+            Device::load(ctx.db, first.id())?.update.as_deref(),
+            Some("2")
+        );
+
+        // A second order while stages remain is refused and changes nothing.
+        let plan = canary_plan(&a, &update, &second);
+        match rollout::start(ctx, &a.b, plan)? {
+            Outcome::Conflict(why) => assert!(why.contains("still in progress"), "{why}"),
+            _ => panic!("a running rollout must not be overwritten silently"),
+        }
+        assert_eq!(
+            Device::load(ctx.db, first.id())?.update.as_deref(),
+            Some("2")
+        );
+        assert!(Device::load(ctx.db, second.id())?.update.is_none());
+
+        // Replacing on purpose stops offering the old plan to devices that have not
+        // installed it, and starts the new one.
+        let mut plan = canary_plan(&a, &update, &second);
+        plan.replace = true;
+        assert!(matches!(rollout::start(ctx, &a.b, plan)?, Outcome::Applied));
+        assert!(Device::load(ctx.db, first.id())?.update.is_none());
+        assert_eq!(
+            Device::load(ctx.db, second.id())?.update.as_deref(),
+            Some("2")
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
