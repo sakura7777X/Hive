@@ -92,7 +92,7 @@ export function Badge({ className, tone, ...props }: ComponentProps<"span"> & Va
 
 /** Recessed, and lit around the edge while it has the focus. */
 const field =
-  "rounded-[10px] border border-line-strong bg-surface-1 text-fg-1 shadow-[inset_0_1px_2px_var(--shade-1)] placeholder:text-fg-4 " +
+  "rounded-[10px] border border-line-strong bg-surface-1 text-fg-1 shadow-[inset_0_1px_2px_var(--shade-1)] placeholder:text-fg-3 " +
   "tinted focus:border-accent/70 focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:outline-none";
 
 export const Input = forwardRef<HTMLInputElement, ComponentProps<"input">>(({ className, ...props }, ref) => (

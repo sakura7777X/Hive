@@ -63,7 +63,7 @@ export function MetricBar({ label, value, detail, stale }: { label: string; valu
       </div>
       <div className="h-[5px] overflow-hidden rounded-full bg-surface-4/80 shadow-[inset_0_1px_1px_var(--shade-1)]">
         <div
-          className={cn("h-full w-full origin-left rounded-full transition-transform duration-500 ease-out", high ? "bg-warn" : stale ? "bg-fg-4/60" : "bg-[linear-gradient(90deg,var(--meter-lo),var(--meter-hi))]")}
+          className={cn("h-full w-full origin-left rounded-full transition-transform duration-300 ease-out", high ? "bg-warn" : stale ? "bg-fg-4/60" : "bg-[linear-gradient(90deg,var(--meter-lo),var(--meter-hi))]")}
           style={{ transform: `translateX(${(v ?? 0) - 100}%)` }}
         />
       </div>

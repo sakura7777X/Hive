@@ -165,7 +165,7 @@ export function LinkMatrix({ devices, links, only, nameOf, onOpen }: { devices: 
                 textAnchor="middle"
                 className={cn(
                   "tnum pointer-events-none text-[11px] font-medium",
-                  l.way === "fallback" || l.way === "unreachable" ? "fill-surface-0" : l.way === "desk" ? "fill-fg-3" : "fill-fg-1",
+                  l.way === "fallback" || l.way === "unreachable" ? "fill-[#1f1914]" : l.way === "desk" ? "fill-fg-3" : "fill-fg-1",
                   only && only !== l.way && "opacity-15",
                 )}
               >

@@ -19,7 +19,7 @@ function Rate({ icon, label, bps }: { icon: ReactNode; label: string; bps: numbe
  * One device on the dashboard (plan §12.1). Drop a file on it to put the file on its
  * public shelf — only shown when this viewer may do that (没有的功能直接不出现).
  */
-export function DeviceCard({ device, onOpen, nameOf, index = 0 }: { device: DeviceView; onOpen: () => void; nameOf: (id: string) => string; index?: number }) {
+export function DeviceCard({ device, onOpen, nameOf }: { device: DeviceView; onOpen: () => void; nameOf: (id: string) => string }) {
   const backend = useBackend();
   const [dragging, setDragging] = useState(false);
   const canDrop = device.viewer_capabilities.includes("files.public") && device.status === "active";
@@ -57,9 +57,8 @@ export function DeviceCard({ device, onOpen, nameOf, index = 0 }: { device: Devi
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={onDrop}
-      style={{ animationDelay: `${Math.min(index, 8) * 20}ms` }}
       className={cn(
-        "satin group relative flex animate-fade-up cursor-pointer flex-col gap-4 rounded-card p-4",
+        "satin group relative flex animate-[fade-in_160ms_ease-out] cursor-pointer flex-col gap-4 rounded-card p-4",
         // Cards off the screen cost nothing while the sky changes.
         "[contain-intrinsic-size:auto_152px] [content-visibility:auto]",
         "pressable active:scale-[0.99]! [@media(hover:hover)]:hover:border-line-strong [@media(hover:hover)]:hover:shadow-pop",

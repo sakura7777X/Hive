@@ -4,7 +4,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { useAction, useBackend, useViewer } from "../../api/hooks";
 import type { FallbackMode, FallbackState, NetworkView } from "../../api/types";
-import { fallbackReason } from "../../lib/network";
+import { fallbackReason, tally } from "../../lib/network";
 import { useNow } from "../../lib/use-now";
 import { countdown, humanDuration } from "../../lib/utils";
 import { StatusDot } from "../status";
@@ -24,10 +24,12 @@ const MODE_HINT: Record<FallbackMode, string> = {
 
 const clock = (at: number) => new Date(at * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 
-function why(f: FallbackState): string {
+function why(f: FallbackState, cutOff: number): string {
   const reason = fallbackReason(f);
   if (f.enabled) return reason ? `原因：${reason}。` : "有设备需要它转一手。";
-  return reason ? `${reason}。` : "这是平时的样子：设备之间不靠它也连得通。";
+  if (f.mode === "force_off" && cutOff > 0) return `${reason}。现在有 ${cutOff.toLocaleString("zh-CN")} 对设备连不上，改回自动，它就会自己打开。`;
+  if (reason) return `${reason}。`;
+  return cutOff > 0 ? "有设备刚刚连不上。过一会儿还不通，就会自动打开它。" : "这是平时的样子：设备之间不靠它也连得通。";
 }
 
 export function FallbackCard({ view }: { view: NetworkView }) {
@@ -60,7 +62,7 @@ export function FallbackCard({ view }: { view: NetworkView }) {
           {f.enabled ? "正开着" : "没有开"}
           {f.enabled && f.since ? <span className="tnum text-[13px] font-normal tracking-normal text-fg-3">已经 {humanDuration(now - f.since)}</span> : null}
         </p>
-        <p className="mt-1.5 text-[13px] leading-relaxed text-fg-2 wrap-anywhere">{why(f)}</p>
+        <p className="mt-1.5 text-[13px] leading-relaxed text-fg-2 wrap-anywhere">{why(f, tally(view.links).unreachable)}</p>
 
         {f.enabled && f.mode === "auto" ? (
           <div className="well mt-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-[12px] px-4 py-3">

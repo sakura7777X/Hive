@@ -270,7 +270,7 @@ export function DevicePage({ id }: { id: string }) {
         </TabsContent>
         <TabsContent value="tasks">{tab === "tasks" ? <TaskManager id={d.device_id} /> : null}</TabsContent>
         <TabsContent value="files">
-          <FileBrowser device={d} folder={caps.has("files.depot") ? { kind: "depot" } : { kind: "public" }} />
+          <FileBrowser device={d} folder={caps.has("files.depot") ? { kind: "depot" } : { kind: "public" }} nameOf={nameOf} />
         </TabsContent>
         <TabsContent value="activity">
           <Card>

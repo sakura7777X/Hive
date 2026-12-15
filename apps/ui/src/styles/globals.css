@@ -9,7 +9,7 @@
  *   `--cool` (moonlight) marks traffic that your own devices carry.
  * - Inter for Latin, PingFang SC for Chinese (self-hosted subset; Apple devices use the
  *   system font), tabular numbers for anything that ticks.
- * - Motion: strong ease-out, ≤ 240 ms for UI, nothing on keyboard-driven actions. The one long
+ * - Motion: strong ease-out, ≤ 220 ms for UI, nothing on keyboard-driven actions. The one long
  *   motion is the eclipse that changes the theme.
  *
  * Every colour is a pair, day then night, mixed by `--et-night` (lib/theme.tsx moves it during
@@ -77,7 +77,7 @@
   /* Text, from loud to quiet. `--fg-4` is for icons and marks, not for words to read. */
   --fg-1: color-mix(in srgb, #1f1914, #f5f0e9 var(--ink));
   --fg-2: color-mix(in srgb, #544a41, #bcb3a9 var(--ink));
-  --fg-3: color-mix(in srgb, #73675c, #968d84 var(--ink));
+  --fg-3: color-mix(in srgb, #6e6257, #968d84 var(--ink));
   --fg-4: color-mix(in srgb, #a2968a, #6d655e var(--ink));
   /* Metal. */
   --accent: color-mix(in srgb, #85683f, #dcbf93 var(--n));
@@ -207,7 +207,7 @@
 
   --animate-breathe: breathe 3.2s ease-in-out infinite;
   --animate-breathe-fast: breathe 1.8s ease-in-out infinite;
-  --animate-fade-up: fade-up 240ms var(--ease-out) backwards;
+  --animate-fade-up: fade-up 200ms var(--ease-out) backwards;
   --animate-spin-fast: spin 700ms linear infinite;
 }
 
@@ -227,7 +227,7 @@
 @keyframes fade-up {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translateY(4px);
   }
 }
 

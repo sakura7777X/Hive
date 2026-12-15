@@ -127,8 +127,8 @@ export function DashboardPage() {
             </Card>
           ) : (
             <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,300px),1fr))] gap-4">
-              {visible.map((d, i) => (
-                <DeviceCard key={d.device_id} device={d} index={i} nameOf={nameOf} onOpen={() => navigate(`/devices/${encodeURIComponent(d.device_id)}`)} />
+              {visible.map((d) => (
+                <DeviceCard key={d.device_id} device={d} nameOf={nameOf} onOpen={() => navigate(`/devices/${encodeURIComponent(d.device_id)}`)} />
               ))}
             </div>
           )}
