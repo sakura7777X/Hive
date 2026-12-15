@@ -790,10 +790,17 @@ fn build_rollout_order_checks_role_manifest_stages_and_signature() {
     let c1: hive_proto::DeviceId = "b02".parse().unwrap();
     let c2: hive_proto::DeviceId = "b03".parse().unwrap();
 
-    // With canaries: explicit canary stage first, then 100% after wait_secs.
-    let (order, signed) =
-        crate::issuer::build_rollout_order(&chief, &manifest, vec![c1.clone(), c2.clone()], 1800)
-            .unwrap();
+    // The canary first, then 25 % and 100 % of the main network, each after wait_secs;
+    // the last batch also names the C devices.
+    let c3: hive_proto::DeviceId = "c03".parse().unwrap();
+    let (order, signed) = crate::issuer::build_rollout_order(
+        &chief,
+        &manifest,
+        vec![c1.clone(), c2.clone()],
+        vec![c3.clone()],
+        1800,
+    )
+    .unwrap();
     assert_eq!(order.v, 1);
     assert_eq!(order.version, "0.2.0");
     assert_eq!(order.manifest_sha256, expected_sha);
@@ -808,57 +815,176 @@ fn build_rollout_order_checks_role_manifest_stages_and_signature() {
             },
             RolloutStage {
                 devices: vec![],
+                percent: 25,
+                wait_secs: 1800,
+            },
+            RolloutStage {
+                devices: vec![c3.clone()],
                 percent: 100,
                 wait_secs: 1800,
             },
         ]
     );
-    assert!(
-        order
-            .stages
-            .iter()
-            .all(|s| s.devices.is_empty() != (s.percent == 0))
-    );
     let verified = hive_crypto::verify_by(&signed, &chief_id.key.public()).unwrap();
     assert_eq!(verified, order);
 
-    // Without canaries: single 100% stage with wait_secs = 0.
-    let (all_order, all_signed) =
-        crate::issuer::build_rollout_order(&chief, &manifest, vec![], 1800).unwrap();
+    // No canary, no rollout: a straight push to everyone is not an option (plan §13.1).
+    let invalid = |r: anyhow::Result<_>| {
+        r.err()
+            .and_then(|e| e.downcast_ref::<ErrorBody>().map(|b| b.code))
+    };
     assert_eq!(
-        all_order.stages,
-        vec![RolloutStage {
-            devices: vec![],
-            percent: 100,
-            wait_secs: 0,
-        }]
-    );
-    assert_ne!(all_order.id, order.id);
-    assert_eq!(
-        hive_crypto::verify_by(&all_signed, &chief_id.key.public()).unwrap(),
-        all_order
+        invalid(crate::issuer::build_rollout_order(
+            &chief,
+            &manifest,
+            vec![],
+            vec![],
+            1800
+        )),
+        Some(ErrorCode::Invalid)
     );
 
     // Bad manifest signature is rejected when an update key is configured.
     let bad_manifest = wrong_key.sign(&release("0.2.0"));
-    let err = crate::issuer::build_rollout_order(&chief, &bad_manifest, vec![], 1800).unwrap_err();
     assert_eq!(
-        err.downcast_ref::<ErrorBody>().map(|e| e.code),
+        invalid(crate::issuer::build_rollout_order(
+            &chief,
+            &bad_manifest,
+            vec![c1.clone()],
+            vec![],
+            1800
+        )),
         Some(ErrorCode::Invalid)
     );
 
     // Without a built-in update key, the agent still builds the order (the desk verifies too).
-    let (no_key_order, _) =
-        crate::issuer::build_rollout_order(&chief_no_key, &bad_manifest, vec![], 1800).unwrap();
+    let (no_key_order, _) = crate::issuer::build_rollout_order(
+        &chief_no_key,
+        &bad_manifest,
+        vec![c1.clone()],
+        vec![],
+        1800,
+    )
+    .unwrap();
     assert_eq!(no_key_order.version, "0.2.0");
+
+    // A manifest devices would ignore is refused before anything is signed (review R-11).
+    let mut no_version = release("latest");
+    no_version.version = "latest".into();
+    let mut no_full = release("0.2.0");
+    no_full.artifacts.retain(|a| a.package != Package::Full);
+    for m in [no_version, no_full] {
+        assert_eq!(
+            invalid(crate::issuer::build_rollout_order(
+                &chief,
+                &update_key.sign(&m),
+                vec![c1.clone()],
+                vec![],
+                1800
+            )),
+            Some(ErrorCode::Invalid)
+        );
+    }
 
     // Non-A roles are forbidden.
     for other in [&worker, &owner] {
         let err =
-            crate::issuer::build_rollout_order(other, &manifest, vec![c1.clone()], 60).unwrap_err();
+            crate::issuer::build_rollout_order(other, &manifest, vec![c1.clone()], vec![], 60)
+                .unwrap_err();
         assert_eq!(
             err.downcast_ref::<ErrorBody>().map(|e| e.code),
             Some(ErrorCode::Forbidden)
         );
     }
+}
+
+#[cfg(feature = "manage")]
+#[test]
+fn rollout_targets_name_live_lines_and_check_canary_packages() {
+    use hive_proto::device::{DeviceKind, DeviceMeta, DeviceStatus, DeviceView, Light};
+    use hive_proto::envelope::{ErrorBody, ErrorCode};
+    use hive_proto::ids::Platform;
+
+    let id = |s: &str| -> hive_proto::DeviceId { s.parse().unwrap() };
+    let view = |name: &str,
+                role: Role,
+                platform: Platform,
+                status: DeviceStatus,
+                manager: Option<&str>| DeviceView {
+        device_id: id(name),
+        role,
+        kind: DeviceKind::Computer,
+        meta: DeviceMeta {
+            name: name.into(),
+            ..Default::default()
+        },
+        status,
+        light: Light::Green,
+        light_reason: None,
+        platform,
+        hostname: None,
+        agent_version: None,
+        update_available: None,
+        last_seen: None,
+        online_since: None,
+        metrics: None,
+        busy: None,
+        path: None,
+        ipv4: None,
+        manager: manager.map(id),
+        badge_valid_until: None,
+        viewer_capabilities: vec![],
+        road_join: None,
+        open_ports: Default::default(),
+    };
+    // `release()` carries full and compact packages for the platform running the tests.
+    let here = Platform::current();
+    let elsewhere = if here == Platform::Windows {
+        Platform::Linux
+    } else {
+        Platform::Windows
+    };
+    use DeviceStatus::{Active, Disconnected, Pending, Revoked};
+    let devices = vec![
+        view("a01", Role::A, here, Active, None),
+        view("b01", Role::B, here, Active, None),
+        view("x01", Role::X, elsewhere, Active, None),
+        view("d01", Role::D, Platform::Other, Active, None),
+        view("c01", Role::C, here, Active, Some("b01")),
+        view("c02", Role::C, here, Disconnected, Some("b01")),
+        view("c03", Role::C, here, Revoked, Some("b01")),
+        view("c04", Role::C, here, Pending, Some("b01")),
+    ];
+    let manifest = release("0.2.0");
+    let targets = |canary: &[&str], m: &ReleaseManifest| {
+        let canary: Vec<_> = canary.iter().map(|c| id(c)).collect();
+        crate::issuer::rollout_targets(&devices, &canary, m)
+    };
+    let code = |r: anyhow::Result<crate::issuer::RolloutTargets>| {
+        r.err()
+            .and_then(|e| e.downcast_ref::<ErrorBody>().map(|b| b.code))
+    };
+
+    // Every live C goes into the last batch by name; revoked and waiting ones do not.
+    let t = targets(&["b01"], &manifest).unwrap();
+    assert_eq!(t.lines, vec![id("c01"), id("c02")]);
+    assert!(t.lines_without_package.is_empty() && t.warnings.is_empty());
+
+    // A C canary is not named again, and needs the compact package.
+    assert_eq!(targets(&["c01"], &manifest).unwrap().lines, vec![id("c02")]);
+
+    // A canary on a platform the manifest does not cover would never update.
+    assert_eq!(code(targets(&["x01"], &manifest)), Some(ErrorCode::Invalid));
+    // Unknown, revoked or unknown-platform canaries.
+    assert_eq!(code(targets(&["zz9"], &manifest)), Some(ErrorCode::Invalid));
+    assert_eq!(code(targets(&["c03"], &manifest)), Some(ErrorCode::Invalid));
+    let t = targets(&["d01"], &manifest).unwrap();
+    assert_eq!(t.warnings.len(), 1);
+
+    // Without a compact package the C devices are listed as left out, not silently dropped.
+    let mut full_only = release("0.2.0");
+    full_only.artifacts.retain(|a| a.package == Package::Full);
+    let t = targets(&["b01"], &full_only).unwrap();
+    assert!(t.lines.is_empty());
+    assert_eq!(t.lines_without_package, vec![id("c01"), id("c02")]);
 }

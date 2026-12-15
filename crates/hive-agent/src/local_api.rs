@@ -999,6 +999,9 @@ struct RolloutBody {
     canary: Vec<DeviceId>,
     #[serde(default)]
     wait_secs: Option<u64>,
+    /// Supersede a rollout that is still in progress.
+    #[serde(default)]
+    replace: bool,
 }
 
 #[cfg(feature = "manage")]
@@ -1006,9 +1009,14 @@ async fn rollout(
     State(agent): State<AppState>,
     Json(b): Json<RolloutBody>,
 ) -> ApiResult<Json<crate::issuer::RolloutStarted>> {
-    let started =
-        crate::issuer::start_rollout(&agent, b.manifest, b.canary, b.wait_secs.unwrap_or(1800))
-            .await?;
+    let started = crate::issuer::start_rollout(
+        &agent,
+        b.manifest,
+        b.canary,
+        b.wait_secs.unwrap_or(1800),
+        b.replace,
+    )
+    .await?;
     Ok(Json(started))
 }
 
