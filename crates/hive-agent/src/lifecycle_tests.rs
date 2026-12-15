@@ -994,9 +994,9 @@ fn build_rollout_order_checks_role_manifest_stages_and_signature() {
 
     let enrolled = |name: &str, role: Role, with_update_key: bool| {
         let mut agent = empty(&dir.path().join(name));
-        if with_update_key {
-            Arc::get_mut(&mut agent).unwrap().update_key = Some(update_key.public());
-        }
+        // Set either way: a build with a release key (HIVE_UPDATE_PUBKEY) has one built in.
+        Arc::get_mut(&mut agent).unwrap().update_key =
+            with_update_key.then(|| update_key.public());
         let mut id = Identity::create(&agent.paths, name.parse().unwrap(), name.into()).unwrap();
         id.root = Some(root.public());
         let chain = issue_badge(IssuerKey::Root(&root), badge(&id, role)).unwrap();
