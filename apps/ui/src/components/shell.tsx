@@ -2,7 +2,7 @@
  * App frame: sidebar on wide screens, bottom tab bar on phones (safe areas respected),
  * a quiet top status strip. Navigation items come from the viewer's features only.
  */
-import { Activity, Bell, FolderOpen, Inbox, KeyRound, LayoutGrid, Link2, type LucideIcon, Send, Settings, ShieldAlert } from "lucide-react";
+import { Activity, Bell, FolderOpen, Inbox, KeyRound, LayoutGrid, Link2, type LucideIcon, Network, Send, Settings, ShieldAlert } from "lucide-react";
 import { type ReactNode, useId } from "react";
 import { Link, useLocation } from "wouter";
 import { useDeviceName, useSummary, useViewer } from "../api/hooks";
@@ -21,6 +21,7 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   { href: "/", label: "看板", icon: LayoutGrid, feature: "dashboard" },
+  { href: "/network", label: "网络", icon: Network, feature: "dashboard" },
   { href: "/connection", label: "连接", icon: Link2, feature: "connection" },
   { href: "/files", label: "文件", icon: FolderOpen, feature: "files" },
   { href: "/inbox", label: "待办", icon: Inbox, feature: "inbox" },

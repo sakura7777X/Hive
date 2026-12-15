@@ -25,6 +25,7 @@ import { LoginPage } from "./pages/login";
 // Pages past the first screen load when opened (smaller first download on a phone).
 const ActivityPage = lazy(() => import("./pages/activity").then((m) => ({ default: m.ActivityPage })));
 const DevicePage = lazy(() => import("./pages/device").then((m) => ({ default: m.DevicePage })));
+const NetworkPage = lazy(() => import("./pages/network").then((m) => ({ default: m.NetworkPage })));
 const FilesPage = lazy(() => import("./pages/files").then((m) => ({ default: m.FilesPage })));
 const InboxPage = lazy(() => import("./pages/inbox").then((m) => ({ default: m.InboxPage })));
 const SettingsPage = lazy(() => import("./pages/settings").then((m) => ({ default: m.SettingsPage })));
@@ -52,6 +53,7 @@ function Routes({ onLogout }: { onLogout?: () => void }) {
         {compact ? <Route path="/" component={ConnectionPage} /> : <Route path="/" component={DashboardPage} />}
         <Route path="/connection" component={ConnectionPage} />
         <Route path="/devices/:id">{(p) => <DevicePage key={p.id} id={decodeURIComponent(p.id)} />}</Route>
+        {compact ? null : <Route path="/network" component={NetworkPage} />}
         <Route path="/files" component={compact ? CompactFilesPage : FilesPage} />
         <Route path="/inbox" component={InboxPage} />
         <Route path="/requests" component={RequestsPage} />
