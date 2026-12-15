@@ -1,7 +1,7 @@
 /**
  * Development only: flip the sample data between the normal demo, the realistic worst case,
  * no devices and one device (break-ui), and between the app and the two screens before it
- * (web login, desktop first run). Kept plain on purpose — it is not part of the design.
+ * (web login, desktop first run) and the compact app. Kept plain on purpose — it is not part of the design.
  */
 const STATES = [
   ["demo", "Demo data"],
@@ -14,6 +14,7 @@ const SCREENS = [
   [null, "App"],
   ["login", "Login"],
   ["enroll", "Enroll"],
+  ["compact", "Compact"],
 ] as const;
 
 const track = {

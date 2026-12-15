@@ -1,6 +1,6 @@
 /**
- * Development only: the two screens before the app — web login and desktop enroll — driven by
- * the same `?demo=` switch as the app (`?demo=worst&screen=login|enroll`). The web entry
+ * Development only: the screens around the app — web login, desktop enroll and the compact app —
+ * driven by the same `?demo=` switch as the app (`?demo=worst&screen=login|enroll|compact`). The web entry
  * builds these only when `import.meta.env.DEV`; they are never a way around the real login.
  *
  * - login:  demo = first time on this browser; worst = the desk has locked this browser;
@@ -8,10 +8,11 @@
  * - enroll: demo = the code is accepted, then approved after a few seconds; worst = the last
  *           request ran out and the desk cannot be reached; empty = the last request was
  *           turned down and the code was already used; one = waiting for 3 days.
+ * - compact: demo = connected; empty = still connecting; worst = the longest names.
  */
 import { ApiError, type LocalApi } from "../api/backend";
 import { DeskBackend } from "../api/desk";
-import type { EnrollFailed, LocalStatus, SessionInfo } from "../api/types";
+import type { EnrollFailed, LocalStatus, SessionInfo, Viewer } from "../api/types";
 import type { DemoData } from "./demo";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -59,6 +60,41 @@ export function demoEnrollLocal(base: LocalApi, data: DemoData): LocalApi {
       return status();
     },
   };
+}
+
+/** The viewer of the compact app: a computer that only talks to the device that manages it. */
+export const COMPACT_VIEWER: Viewer = {
+  device_id: "c-worker-07",
+  role: "C",
+  name: "外包机 7",
+  via: "agent",
+  can_sign: true,
+  features: ["connection", "files", "requests", "settings"],
+};
+
+/** Its local agent: one private line, with the managing device at the other end. */
+export function demoCompactLocal(base: LocalApi, data: DemoData): LocalApi {
+  const connected = data !== "empty";
+  const status = async (): Promise<LocalStatus> => ({
+    ...(await base.status()),
+    device_id: COMPACT_VIEWER.device_id,
+    manager_name: data === "worst" ? "研究部门第二小组的海外数据抓取与清洗专用云电脑（新加坡二号机，按需在线）" : "程序员",
+    desk_connected: connected,
+    road: {
+      mode: "tun",
+      et_version: "2.6.4",
+      networks: [
+        {
+          id: `cline:${COMPACT_VIEWER.device_id}`,
+          running: true,
+          ipv4: connected ? "10.89.7.2" : null,
+          peers: connected ? [{ device: "b-coder-04", ipv4: "10.89.7.1", path: { kind: "direct" }, latency_ms: 46 }] : [],
+          nodes: [],
+        },
+      ],
+    },
+  });
+  return { ...base, status };
 }
 
 /** The web entry's login, without a desk. Signing in leaves for the demo app. */

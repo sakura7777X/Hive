@@ -3,7 +3,7 @@
  * front desk (`?demo` in development builds only; never shipped as a login bypass).
  */
 import type { Backend, Decision, GrantInput, LocalApi, MetaPatch, RekeyAnswer } from "../api/backend";
-import { demoEnrollLocal } from "./demo-entry";
+import { COMPACT_VIEWER, demoCompactLocal, demoEnrollLocal } from "./demo-entry";
 import type {
   ActivityPage,
   AuditEvent,
@@ -493,14 +493,16 @@ export class DemoBackend implements Backend {
   private heldItems: HeldItem[];
   private activityEvents: AuditEvent[];
 
-  /** `enrolling`: this computer has not joined yet (the desktop enroll screen). */
-  constructor(private data: DemoData = "demo", opts: { enrolling?: boolean } = {}) {
+  /** `enrolling`: this computer has not joined yet (the desktop enroll screen). `compact`: the
+   * three-page app of a computer on a private line. */
+  constructor(private data: DemoData = "demo", private opts: { enrolling?: boolean; compact?: boolean } = {}) {
     this.devs = makeData(data);
     this.road = makeRoad(data);
     this.heldItems = makeHolds(data);
     this.activityEvents = makeActivity(data);
     if (data === "worst") this.settingsValue = { ...this.settingsValue, road_open: { tcp: [3389, 5900], udp: [3389] } };
     if (opts.enrolling) this.local = demoEnrollLocal(this.local, data);
+    if (opts.compact) this.local = demoCompactLocal(this.local, data);
   }
   private inboxItems: InboxItem[] = [
     {
@@ -550,7 +552,7 @@ export class DemoBackend implements Backend {
     return new Promise((r) => setTimeout(() => r(structuredClone(v)), ms));
   }
 
-  me = () => this.delay<Viewer>({ device_id: "x-laptop-1a2b", role: "X", name: "我的电脑", via: "agent", can_sign: true, features: ["dashboard", "map", "files", "inbox", "activity", "grants", "settings", "security"] });
+  me = () => this.delay<Viewer>(this.opts.compact ? COMPACT_VIEWER : { device_id: "x-laptop-1a2b", role: "X", name: "我的电脑", via: "agent", can_sign: true, features: ["dashboard", "map", "files", "inbox", "activity", "grants", "settings", "security"] });
   summary = () =>
     this.delay<Summary>({
       online: this.devs.filter((d) => d.light !== "red" && d.light !== "gray").length,
