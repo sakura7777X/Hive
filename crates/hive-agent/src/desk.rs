@@ -283,20 +283,7 @@ async fn session(
     let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(DESK_FRAME_MAX))
         .max_frame_size(Some(DESK_FRAME_MAX));
-    let (ws, _) = tokio::time::timeout(Duration::from_secs(20), async {
-        let socket = crate::dial::connect(&url).await?;
-        anyhow::Ok(
-            tokio_tungstenite::client_async_tls_with_config(
-                url.as_str(),
-                socket,
-                Some(ws_config),
-                None,
-            )
-            .await?,
-        )
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("connect timeout"))??;
+    let ws = crate::dial::websocket(&url, ws_config).await?;
     let (mut sink, mut stream) = ws.split();
 
     // --- handshake

@@ -1,7 +1,8 @@
-//! The TCP connection to the front desk: through the HTTP proxy the environment names
-//! (agent sandboxes and office networks often let nothing else out), or directly when there
-//! is none or it does not work. TLS runs end to end inside, so a proxy learns only the
-//! desk's name. Downloads and enrollment use `reqwest`, which follows the same variables.
+//! The WebSocket to the front desk: through the HTTP proxy the environment names (agent
+//! sandboxes and office networks often let nothing else out), or directly when there is none
+//! or it does not work. TLS runs end to end inside, with the same certificate check on both
+//! ways, so a proxy learns only the desk's name. Downloads and enrollment use `reqwest`,
+//! which follows the same variables.
 
 use std::time::Duration;
 
@@ -10,9 +11,14 @@ use base64::engine::general_purpose::STANDARD;
 use reqwest::Url;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
 
-/// A proxy that hangs must leave time for the direct try (the caller allows 20 s in all).
-const PROXY_TIMEOUT: Duration = Duration::from_secs(8);
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+const PROXY_TIMEOUT: Duration = Duration::from_secs(10);
+const DIRECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// An `http://` proxy that understands CONNECT. No `Debug`: it may hold a password.
 #[derive(Clone, PartialEq, Eq)]
@@ -21,32 +27,52 @@ struct Proxy {
     auth: Option<String>,
 }
 
-/// Connect to the host of `url` (`wss://…` or `ws://…`).
-pub async fn connect(url: &str) -> anyhow::Result<TcpStream> {
-    let url = Url::parse(url)?;
-    let host = url
+/// Open the WebSocket at `url` (`wss://…` or `ws://…`).
+pub async fn websocket(url: &str, config: WebSocketConfig) -> anyhow::Result<Socket> {
+    let parsed = Url::parse(url)?;
+    let host = parsed
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("no host in the desk address"))?;
-    let port = url
+    let port = parsed
         .port_or_known_default()
         .ok_or_else(|| anyhow::anyhow!("no port in the desk address"))?;
-    let proxy = (url.scheme() == "wss")
+    let proxy = (parsed.scheme() == "wss")
         .then(|| from_env(host, |k| std::env::var(k).ok()))
         .flatten();
-    via(proxy, host, port).await
+    open(url, config, proxy, host, port).await
 }
 
-async fn via(proxy: Option<Proxy>, host: &str, port: u16) -> anyhow::Result<TcpStream> {
+/// One try through the proxy, up to and including the WebSocket handshake (some proxies
+/// agree to connect and then break off); if it fails for any reason, one direct try.
+async fn open(
+    url: &str,
+    config: WebSocketConfig,
+    proxy: Option<Proxy>,
+    host: &str,
+    port: u16,
+) -> anyhow::Result<Socket> {
     if let Some(p) = proxy {
-        match tokio::time::timeout(PROXY_TIMEOUT, tunnel(&p, host, port)).await {
-            Ok(Ok(s)) => return Ok(s),
+        let through = async { handshake(url, config, tunnel(&p, host, port).await?).await };
+        match timeout(PROXY_TIMEOUT, through).await {
+            Ok(Ok(ws)) => return Ok(ws),
             Ok(Err(e)) => tracing::info!("the system proxy did not help ({e}); going direct"),
-            Err(_) => tracing::info!("the system proxy did not answer; going direct"),
+            Err(_) => tracing::info!("the system proxy is too slow; going direct"),
         }
     }
-    let s = TcpStream::connect((host.trim_matches(['[', ']']), port)).await?;
-    s.set_nodelay(true)?;
-    Ok(s)
+    let direct = async {
+        let s = TcpStream::connect((host.trim_matches(['[', ']']), port)).await?;
+        s.set_nodelay(true)?;
+        handshake(url, config, s).await
+    };
+    timeout(DIRECT_TIMEOUT, direct)
+        .await
+        .map_err(|_| anyhow::anyhow!("connect timeout"))?
+}
+
+async fn handshake(url: &str, config: WebSocketConfig, s: TcpStream) -> anyhow::Result<Socket> {
+    Ok(client_async_tls_with_config(url, s, Some(config), None)
+        .await?
+        .0)
 }
 
 async fn tunnel(p: &Proxy, host: &str, port: u16) -> anyhow::Result<TcpStream> {
@@ -133,55 +159,65 @@ fn percent_decode(s: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::{SinkExt, StreamExt};
     use tokio::net::TcpListener;
 
-    /// Accept one connection, read its head, answer, then echo one byte back.
-    async fn fake(answer: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+    /// One connection: read a CONNECT head and answer it (a proxy), then be the desk if
+    /// `desk` is set, otherwise hang up. Returns the head.
+    async fn fake(
+        answer: Option<&'static str>,
+        desk: bool,
+    ) -> (String, tokio::task::JoinHandle<String>) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let task = tokio::spawn(async move {
             let (mut s, _) = l.accept().await.unwrap();
             let mut head = Vec::new();
-            while !answer.is_empty() && !head.ends_with(b"\r\n\r\n") {
-                head.push(s.read_u8().await.unwrap());
+            if let Some(answer) = answer {
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(s.read_u8().await.unwrap());
+                }
+                s.write_all(answer.as_bytes()).await.unwrap();
             }
-            s.write_all(answer.as_bytes()).await.unwrap();
-            if let Ok(b) = s.read_u8().await {
-                s.write_u8(b + 1).await.unwrap();
+            if desk {
+                let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                ws.send("hello".into()).await.unwrap();
             }
             String::from_utf8(head).unwrap()
         });
         (addr, task)
     }
 
-    async fn echoes(mut s: TcpStream) -> bool {
-        s.write_u8(7).await.unwrap();
-        s.read_u8().await.unwrap() == 8
+    async fn greeted(ws: anyhow::Result<Socket>) -> bool {
+        matches!(ws.unwrap().next().await, Some(Ok(m)) if m.to_text().is_ok_and(|t| t == "hello"))
     }
 
     #[tokio::test]
     async fn the_desk_is_reached_through_the_proxy() {
-        let (addr, seen) = fake("HTTP/1.1 200 Connection established\r\nVia: x\r\n\r\n").await;
+        let (addr, seen) = fake(Some("HTTP/1.1 200 OK\r\nVia: x\r\n\r\n"), true).await;
         let env = format!("http://me:p%40ss@{addr}");
         let p = from_env("hive.example.com", |k| {
             (k == "https_proxy").then(|| env.clone())
         });
         // The desk's own address goes nowhere here: only the proxy can have answered.
-        let s = via(p, "hive.example.com", 443).await.unwrap();
-        assert!(echoes(s).await);
+        let url = "ws://hive.example.com:443/x";
+        assert!(greeted(open(url, Default::default(), p, "hive.example.com", 443).await).await);
         let head = seen.await.unwrap();
         assert!(head.starts_with("CONNECT hive.example.com:443 HTTP/1.1\r\n"));
         assert!(head.contains("Proxy-Authorization: Basic bWU6cEBzcw==\r\n")); // me:p@ss
     }
 
     #[tokio::test]
-    async fn a_proxy_that_refuses_is_skipped() {
-        let (proxy, _seen) = fake("HTTP/1.1 403 Forbidden\r\n\r\n").await;
-        let (desk, _task) = fake("").await;
-        let port = desk.rsplit_once(':').unwrap().1.parse().unwrap();
-        let p = from_env("127.0.0.1", |k| (k == "HTTPS_PROXY").then(|| proxy.clone()));
-        assert!(p.is_some());
-        assert!(echoes(via(p, "127.0.0.1", port).await.unwrap()).await);
+    async fn a_proxy_that_refuses_or_breaks_off_is_skipped() {
+        for answer in ["HTTP/1.1 403 Forbidden\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\n"] {
+            let (proxy, _task) = fake(Some(answer), false).await;
+            let (desk, _task) = fake(None, true).await;
+            let port = desk.rsplit_once(':').unwrap().1.parse().unwrap();
+            let p = from_env("127.0.0.1", |k| (k == "HTTPS_PROXY").then(|| proxy.clone()));
+            assert!(p.is_some());
+            let url = format!("ws://{desk}/x");
+            assert!(greeted(open(&url, Default::default(), p, "127.0.0.1", port).await).await);
+        }
     }
 
     #[test]
