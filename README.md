@@ -3,7 +3,7 @@
 把你自己的电脑、几个云端 agent 的云电脑、几台单独的云电脑和一台 VPS 连成一张私有网络（底层是 [EasyTier](https://github.com/EasyTier/EasyTier)），在上面传文件、远程执行命令、看板、分级权限、自动更新。
 
 - 方案：`docs/spec/plan.md`；改过方案的决定：`docs/decisions.md`（两者冲突时以后者为准）。
-- 项目规矩（给 agent 看的）：`CLAUDE.md`。
+- 项目规矩（给 agent 看的）：`CLAUDE.md`。接手维护先看 `docs/交接说明.md`。
 - **从零部署和日常使用：`docs/guide/` 的说明书**（新服务器部署、服务器使用说明、总管、标准 Agent、外包机、前置网站、网页登录）。
 - 部署的技术细节、出新版：`deploy/README.md`。
 
