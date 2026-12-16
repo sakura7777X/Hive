@@ -20,6 +20,8 @@ import type {
   LocalStatus,
   MetricsPoint,
   NetworkView,
+  PhoneConfig,
+  PhoneList,
   ProcessInfo,
   PutResult,
   RelayConfig,
@@ -110,6 +112,12 @@ export interface Backend {
   setFallback(mode: FallbackMode): Promise<void>;
   /** Replace the list of public relays (X or A). The roads reconnect within seconds. */
   setRelays(nodes: RelayConfig[]): Promise<void>;
+  /** Phones on the road (X or A, like the three changes below). */
+  phones(): Promise<PhoneList>;
+  addPhone(name: string): Promise<PhoneConfig>;
+  /** A new file; the old one stops working at once. */
+  renewPhone(id: string): Promise<PhoneConfig>;
+  removePhone(id: string): Promise<void>;
   /** Live events; returns an unsubscribe function. */
   subscribe(onEvent: (e: UiEvent) => void): () => void;
   local?: LocalApi;

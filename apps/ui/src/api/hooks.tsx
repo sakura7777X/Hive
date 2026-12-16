@@ -97,6 +97,12 @@ export function useNetwork(enabled = true) {
   return useQuery({ queryKey: ["network"], queryFn: () => b.network(), enabled, refetchInterval: enabled ? 15_000 : false });
 }
 
+/** Phones report nothing themselves; fails on a desk that does not know them yet. */
+export function usePhones() {
+  const b = useBackend();
+  return useQuery({ queryKey: ["phones"], queryFn: () => b.phones(), refetchInterval: (q) => (q.state.data ? 15_000 : false) });
+}
+
 export function useDevices() {
   const b = useBackend();
   return useQuery({ queryKey: ["devices"], queryFn: () => b.devices(), refetchInterval: 15_000 });

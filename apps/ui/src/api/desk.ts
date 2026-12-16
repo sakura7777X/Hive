@@ -32,6 +32,8 @@ import type {
   InboxItem,
   MetricsPoint,
   NetworkView,
+  PhoneConfig,
+  PhoneList,
   ProcessInfo,
   PutResult,
   RelayConfig,
@@ -213,6 +215,12 @@ export class DeskBackend implements Backend {
   };
   setRelays = async (nodes: RelayConfig[]) => {
     await this.call("server", "relay.nodes", { nodes });
+  };
+  phones = () => this.get<PhoneList>("/phones");
+  addPhone = (name: string) => this.call<PhoneConfig>("server", "phone.add", { name });
+  renewPhone = (id: string) => this.call<PhoneConfig>("server", "phone.renew", { phone: id });
+  removePhone = async (id: string) => {
+    await this.call("server", "phone.remove", { phone: id });
   };
   ps = (device: string, limit = 60) => this.call<ProcessInfo[]>(device, "ps.list", { limit });
   listFiles = (device: string, folder: FolderRef, path = "") => this.call<FileListing>(device, "files.list", { folder: folderParam(folder), path });

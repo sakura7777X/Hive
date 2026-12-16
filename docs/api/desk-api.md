@@ -110,6 +110,9 @@ Opened with `hive_crypto::open_letter(.., Me::Server, ..)`. Allowed senders per 
 | `rollout.start` | `RolloutStartParams` | A (manifest must verify with the update key) |
 | `relay.fallback` | `RelayFallbackParams` | A or X |
 | `road.rekey` | `RoadRekeyParams` (`{ "admission": "credential" \| "shared" }`, optional) | A or X (rate-limited, §5a) |
+| `phone.add` | `PhoneAddParams` `{ "name" }` → `PhoneConfig` | A or X (D-27) |
+| `phone.renew` | `PhoneParams` `{ "phone" }` → `PhoneConfig`; the old card stops working at once | A or X |
+| `phone.remove` | `PhoneParams` | A or X |
 | `held.release` | `HeldReleaseParams` | X |
 
 After reconnect, `request.sync` returns up to 16 `{ signed: Signed<AccessRequest>, chain: BadgeChain }`
