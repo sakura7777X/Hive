@@ -68,8 +68,13 @@ pub struct Card {
 impl AppState {
     // Validate twice across the asynchronous RPC. A rejected or interrupted operation
     // leaves a durable cleanup job rather than an untracked live credential.
+    //
+    // `regroup`: also replace a working card of the owner's computer that does not carry the
+    // owner's group yet (D-27). Never at the door: a device with a working card must get in
+    // even while EasyTier cannot make cards.
     pub async fn provision<T: Send + 'static>(
         self: &App,
+        regroup: bool,
         check: impl Fn(&Ctx) -> Result<BadgeBody> + Send + Sync + 'static,
         finish: impl FnOnce(&mut Ctx, BadgeBody, Option<Card>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -95,7 +100,7 @@ impl AppState {
                     && old.is_none_or(|d| {
                         d.credential.is_none()
                             || d.expires < now() + CREDENTIAL_RENEW_BEFORE_SECS
-                            || (b.role == Role::X && !d.own_card)
+                            || (regroup && d.lacks_own_group())
                     })
                 {
                     let id = Uuid::new_v4().to_string();
@@ -170,6 +175,7 @@ impl AppState {
     }
     pub async fn renew(self: &App, id: DeviceId) -> Result<()> {
         self.provision(
+            true,
             move |ctx| {
                 let d = Device::load(ctx.db, &id)?;
                 ensure!(d.valid_main());

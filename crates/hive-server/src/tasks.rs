@@ -44,7 +44,7 @@ async fn hourly(app: &App) -> Result<()> {
                 }
                 if cards
                     && d.credential.is_some()
-                    && d.expires < now() + CREDENTIAL_RENEW_BEFORE_SECS
+                    && (d.expires < now() + CREDENTIAL_RENEW_BEFORE_SECS || d.lacks_own_group())
                 {
                     ids.push(d.badge.device_id);
                 }

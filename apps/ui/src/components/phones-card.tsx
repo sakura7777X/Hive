@@ -28,6 +28,8 @@ export function PhonesCard() {
   // The last dialog stays while it fades out.
   const [dialog, setDialog] = useState<Open | null>(null);
   const [shown, setShown] = useState(false);
+  // A file is on its way: closing now would lose it, and the old one is already void.
+  const [busy, setBusy] = useState(false);
   const show = (d: Open) => {
     setDialog(d);
     setShown(true);
@@ -56,17 +58,18 @@ export function PhonesCard() {
       <Dialog
         open={shown}
         onOpenChange={(v) => {
+          if (busy) return;
           setShown(v);
           // Do not keep a key around longer than its window.
           if (!v && dialog?.step === "file") setTimeout(() => setDialog((d) => (d === dialog ? null : d)), 200);
         }}
       >
         {dialog?.step === "add" ? (
-          <AddPhone onMade={(made) => setDialog({ step: "file", made })} />
+          <AddPhone busy={busy} setBusy={setBusy} onMade={(made) => setDialog({ step: "file", made })} />
         ) : dialog?.step === "file" ? (
           <PhoneFile made={dialog.made} />
         ) : dialog ? (
-          <ChangePhone key={`${dialog.step} ${dialog.phone.id}`} step={dialog.step} phone={dialog.phone} onMade={(made) => setDialog({ step: "file", made })} onRemoved={() => setShown(false)} />
+          <ChangePhone key={`${dialog.step} ${dialog.phone.id}`} busy={busy} setBusy={setBusy} step={dialog.step} phone={dialog.phone} onMade={(made) => setDialog({ step: "file", made })} onRemoved={() => setShown(false)} />
         ) : null}
       </Dialog>
     </Card>
@@ -114,10 +117,11 @@ function PhoneRow({ phone: p, canRenew, onRenew, onRemove }: { phone: PhoneView;
   );
 }
 
+type Waiting = { busy: boolean; setBusy: (busy: boolean) => void };
+
 /** Runs one change; the reason it failed stays next to the button that failed. */
-function useChange() {
+function useChange(setBusy: (busy: boolean) => void) {
   const qc = useQueryClient();
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const run = async (change: () => Promise<void>) => {
     setBusy(true);
@@ -130,10 +134,10 @@ function useChange() {
     setBusy(false);
     void qc.invalidateQueries({ queryKey: ["phones"] });
   };
-  return { busy, error, run };
+  return { error, run };
 }
 
-function Buttons({ error, children }: { error: string | null; children: ReactNode }) {
+function Buttons({ busy, error, children }: { busy: boolean; error: string | null; children: ReactNode }) {
   return (
     <>
       {error ? (
@@ -143,7 +147,7 @@ function Buttons({ error, children }: { error: string | null; children: ReactNod
       ) : null}
       <div className="mt-5 flex justify-end gap-2">
         <DialogClose asChild>
-          <Button type="button" variant="ghost">
+          <Button type="button" variant="ghost" disabled={busy}>
             取消
           </Button>
         </DialogClose>
@@ -153,9 +157,9 @@ function Buttons({ error, children }: { error: string | null; children: ReactNod
   );
 }
 
-function AddPhone({ onMade }: { onMade: (made: PhoneConfig) => void }) {
+function AddPhone({ busy, setBusy, onMade }: Waiting & { onMade: (made: PhoneConfig) => void }) {
   const backend = useBackend();
-  const { busy, error, run } = useChange();
+  const { error, run } = useChange(setBusy);
   const [name, setName] = useState("");
   return (
     <DialogContent title="添加手机" description="给它起个名字，然后生成配置文件。">
@@ -169,7 +173,7 @@ function AddPhone({ onMade }: { onMade: (made: PhoneConfig) => void }) {
           <Label htmlFor="phone-name">名字</Label>
           <Input id="phone-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="例如：我的 iPhone" autoComplete="off" autoFocus />
         </div>
-        <Buttons error={error}>
+        <Buttons busy={busy} error={error}>
           <Button type="submit" variant="primary" disabled={busy || !name.trim()}>
             {busy ? "正在生成…" : "生成配置"}
           </Button>
@@ -179,16 +183,16 @@ function AddPhone({ onMade }: { onMade: (made: PhoneConfig) => void }) {
   );
 }
 
-function ChangePhone({ step, phone, onMade, onRemoved }: { step: "renew" | "remove"; phone: PhoneView; onMade: (made: PhoneConfig) => void; onRemoved: () => void }) {
+function ChangePhone({ busy, setBusy, step, phone, onMade, onRemoved }: Waiting & { step: "renew" | "remove"; phone: PhoneView; onMade: (made: PhoneConfig) => void; onRemoved: () => void }) {
   const backend = useBackend();
-  const { busy, error, run } = useChange();
+  const { error, run } = useChange(setBusy);
   const renew = step === "renew";
   return (
     <DialogContent
       title={<span className="wrap-anywhere">{renew ? `重新生成“${phone.name}”的配置？` : `移除“${phone.name}”？`}</span>}
       description={renew ? "旧的配置马上作废，手机要导入新的才能连回来。" : "它马上连不上你的网络。手机上的 EasyTier 和配置要你自己删。"}
     >
-      <Buttons error={error}>
+      <Buttons busy={busy} error={error}>
         {renew ? (
           <Button variant="primary" disabled={busy} onClick={() => void run(async () => onMade(await backend.renewPhone(phone.id)))}>
             {busy ? "正在生成…" : "重新生成"}

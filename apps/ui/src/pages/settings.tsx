@@ -116,7 +116,10 @@ function RoadPortsRow({ s, save }: { s: LocalSettings; save: (next: LocalSetting
                 type="button"
                 size="sm"
                 onClick={() => {
-                  const add = (text: string, range: string) => (text.includes(range) ? text : [text.trim(), range].filter(Boolean).join(", "));
+                  const add = (text: string, range: string) => {
+                    const have = parseRanges(text);
+                    return "ranges" in have && have.ranges.includes(range) ? text : [text.trim(), range].filter(Boolean).join(", ");
+                  };
                   setOwnTcp(add(ownTcp, TAILREMOTE.tcp));
                   setOwnUdp(add(ownUdp, TAILREMOTE.udp));
                 }}

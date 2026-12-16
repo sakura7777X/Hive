@@ -11,6 +11,7 @@ use hive_proto::{
     net::{OWN_GROUP, PathKind, RekeyReason, RoadAdmission},
     ui::{PhoneList, PhoneState},
 };
+use std::sync::atomic::Ordering;
 use tokio::sync::Notify;
 
 async fn add(ws: &mut Socket, by: &Agent, name: &str) -> PhoneConfig {
@@ -268,10 +269,7 @@ async fn a_card_made_while_the_lock_changes_is_thrown_away() {
     assert!(phones(&l.app).await.phones.is_empty());
 
     // EasyTier refuses: nothing is stored and the owner gets words, not a code.
-    l.road
-        .1
-        .fail_next
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    l.road.1.fail_next.store(true, Ordering::SeqCst);
     l.app
         .tx(|ctx| {
             Ok(ctx.db.execute(
@@ -316,8 +314,15 @@ async fn only_the_owners_computers_carry_the_group_and_old_cards_are_replaced_on
         })
         .await
         .unwrap();
+    // It gets in with the card it has, whatever EasyTier does; the new one comes later, once.
+    l.road.1.fail_next.store(true, Ordering::SeqCst);
     let _again = l.connect(&x).await;
-    let _again = l.connect(&x).await;
+    assert_eq!(count(), before);
+    assert!(l.app.renew(x.id().clone()).await.is_err());
+    assert!(l.device(x.id()).await.credential == dx.credential);
+    for _ in 0..2 {
+        l.app.renew(x.id().clone()).await.unwrap();
+    }
     assert_eq!(count(), before + 1);
     let now = l.device(x.id()).await;
     assert!(now.own_card && now.credential != dx.credential);
@@ -366,6 +371,9 @@ async fn a_phone_the_owners_computer_cannot_reach_counts_for_the_standby_relay()
     };
     let online = async || phones(&l.app).await.phones[0].online;
     let (sid, xid, bid) = (s.id(), x.id(), b.id());
+    let through_b = || PathKind::Member {
+        via: Some(bid.clone()),
+    };
     let say = async |who: &Agent, others: &[&DeviceId], phone: Option<PathKind>| {
         let mut hb = operations::hb(who);
         hb.road.networks[0].peers = others
@@ -408,12 +416,7 @@ async fn a_phone_the_owners_computer_cannot_reach_counts_for_the_standby_relay()
             },
             true,
         ),
-        (
-            PathKind::Member {
-                via: Some(bid.clone()),
-            },
-            true,
-        ),
+        (through_b(), false),
     ] {
         let mut hb = operations::hb(&x);
         let net = &mut hb.road.networks[0];
@@ -426,6 +429,10 @@ async fn a_phone_the_owners_computer_cannot_reach_counts_for_the_standby_relay()
         assert!(o.unreachable.is_empty());
         assert_eq!(o.holds_without_relay, holds);
     }
+    // "Through the worker" is good enough once the worker itself has a way of its own.
+    say(&b, &[sid, xid], Some(PathKind::Direct)).await;
+    say(&x, &[sid, bid], Some(through_b())).await;
+    assert!(observe().await.holds_without_relay);
 }
 
 #[tokio::test]

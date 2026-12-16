@@ -40,10 +40,15 @@ pub async fn upgrade(State(app): State<App>, headers: HeaderMap, ws: WebSocketUp
             let _ = run(app, socket, peer_ip).await;
         })
 }
+/// A relayed file travels in one frame of up to 90 MB. Agents hang up after hearing nothing
+/// for 70 s, and they hear nothing until the whole frame is there.
+fn patience(bytes: usize) -> Duration {
+    Duration::from_secs(if bytes > 256 * 1024 { 60 } else { 10 })
+}
 async fn write(socket: &mut WebSocket, frame: S) -> Result<()> {
     let text = serde_json::to_string(&frame)?;
     timeout(
-        Duration::from_secs(10),
+        patience(text.len()),
         socket.send(Message::Text(text.into())),
     )
     .await??;
@@ -92,6 +97,7 @@ async fn handshake(
     let proof = chain.clone();
     let b = app
         .provision(
+            false,
             move |ctx| {
                 let v = ctx.app.verify(&proof)?;
                 ensure!(
@@ -203,9 +209,24 @@ async fn run(app: App, mut socket: WebSocket, peer_ip: IpAddr) -> Result<()> {
             Ok(false) => continue,
             Err(_) => break,
         }
+        let file = match &packet {
+            S::Deliver {
+                relay_id,
+                body_b64: Some(_),
+                ..
+            } => Some(*relay_id),
+            _ => None,
+        };
         if write(&mut socket, packet).await.is_err() {
+            if let Some(relay_id) = file {
+                mailbox::undelivered(&app, relay_id).await?;
+            }
             break;
         }
+        // While we were busy sending, we were not listening either.
+        silence
+            .as_mut()
+            .reset(Instant::now() + Duration::from_secs(60));
     }
     let Some(tx) = weak.upgrade() else {
         return Ok(());

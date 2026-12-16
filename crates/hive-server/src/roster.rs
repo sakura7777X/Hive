@@ -160,6 +160,10 @@ impl Device {
                 .skip(1)
                 .all(|link| link.decode_unverified().is_ok_and(|b| b.valid_until >= t))
     }
+    /// Its card dates from before the owner's group (D-27).
+    pub fn lacks_own_group(&self) -> bool {
+        self.badge.role == Role::X && self.credential.is_some() && !self.own_card
+    }
     pub fn holds_secret(&self, admission: RoadAdmission) -> bool {
         self.main()
             && (admission == RoadAdmission::Shared || matches!(self.badge.role, Role::A | Role::S))

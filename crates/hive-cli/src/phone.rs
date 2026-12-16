@@ -52,8 +52,15 @@ impl Phone {
             }
             Self::Renew { id, out } => {
                 let path = format!("/ui/v1/phones/{}/renew", segment(id)?);
+                // The default name is known here, so take it before asking: the request voids
+                // the old file, and the new one must have a place to go.
+                let name = format!("hive-{id}.toml");
+                let out = match out {
+                    Some(out) => out.clone(),
+                    None => PathBuf::from(safe_file_name(&name)?),
+                };
                 save_phone_config(
-                    out.as_deref(),
+                    Some(&out),
                     api.send_with_conflict(api.request(Method::POST, &path)),
                 )
                 .await

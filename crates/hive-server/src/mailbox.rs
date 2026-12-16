@@ -20,13 +20,13 @@ use hive_proto::{
     DeviceId, Nonce, Recipient, Signed,
     audit::AuditKind,
     badge::{BadgeBody, HolderKind},
-    envelope::{Action, DeskReply, ErrorCode, Letter, Reply},
+    envelope::{Action, DeskReply, ErrorBody, ErrorCode, Letter, Reply},
     files::PutParams,
     limits::{ENVELOPE_MAX_TTL_SECS, MAX_CLOCK_SKEW_SECS, RELAY_FILE_MAX, RELAY_SEALED_MAX},
     ui::LetterSubmit,
     ws::{NotifyLevel, ServerFrame},
 };
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use std::{sync::Arc, time::Duration};
 use time::OffsetDateTime;
 use tokio::sync::oneshot;
@@ -336,6 +336,47 @@ pub fn prepare(app: &App, frame: &mut ServerFrame) -> Result<bool> {
         return Ok(body_b64.is_some());
     }
     Ok(true)
+}
+
+/// The connection broke while a file was being sent. Sending it again after the reconnect
+/// would break that one too: a device on a slow line stayed away from the desk for minutes
+/// because of one 30 MB file (2026-12-16). So this was its only chance, and the sender hears.
+pub async fn undelivered(app: &App, relay_id: u64) -> Result<()> {
+    app.tx(move |ctx| {
+        ctx.after(move |s| {
+            s.uploads.lock().unwrap().remove(&relay_id);
+        });
+        let row: Option<(String, String, String)> = ctx
+            .db
+            .query_row(
+                "DELETE FROM mail WHERE id=? RETURNING sender,letter,client",
+                [relay_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((sender, letter, client)) = row else {
+            return Ok(()); // a browser's: it waits with a time limit of its own
+        };
+        let letter: Letter = serde_json::from_str(&letter)?;
+        let reply = DeskReply {
+            in_reply_to: letter.envelope.decode_unverified()?.id,
+            ok: false,
+            error: Some(ErrorBody {
+                code: ErrorCode::Unavailable,
+                message: "the receiving device's connection is too slow for this file".into(),
+            }),
+            result: serde_json::Value::Null,
+        };
+        ctx.send(
+            &DeviceId::parse(&sender)?,
+            ServerFrame::DeskReply {
+                client_ref: client.parse()?,
+                reply,
+            },
+        );
+        Ok(())
+    })
+    .await
 }
 
 pub fn revoke(ctx: &mut Ctx, device: &DeviceId) -> Result<()> {

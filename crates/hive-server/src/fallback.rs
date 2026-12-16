@@ -240,13 +240,13 @@ impl Node {
 }
 
 impl Node {
-    /// A phone, pieced together from the ways the devices have to it.
+    /// A phone, pieced together from the ways the devices have to it. "Through device B" says
+    /// nothing about how B reaches it; B's own report does.
     fn of_phone(id: &DeviceId, online: &[&Device]) -> Self {
         let (mut relays, mut direct) = (vec![], vec![]);
         for d in online {
             match way_to_phone(d, id) {
                 Some(PathKind::Direct) => direct.push(d.id().to_string()),
-                Some(PathKind::Member { via: Some(via) }) => direct.push(via.to_string()),
                 Some(PathKind::PublicRelay { node, .. }) => relays.push(node.clone()),
                 _ => {}
             }

@@ -676,6 +676,71 @@ async fn device_location_lookup_override_reset_vps_domain_and_noop_on_same_locat
 // A3: Relay nodes list (DB storage, validation, filtering, push, network view, audit)
 // ---------------------------------------------------------------------------
 
+/// One 30 MB file kept a computer away from the desk: every reconnect sent it again.
+#[tokio::test]
+async fn a_file_that_breaks_the_connection_is_not_sent_again_and_the_sender_hears() {
+    let l = Lab::new().await;
+    let b = l.a.child("worker", Role::B);
+    let mut from = l.connect(&b).await;
+    let to = l.connect(&l.a).await;
+    let offline = async |ws: Socket| {
+        drop(ws);
+        timeout(Duration::from_secs(3), async {
+            while l.app.live.lock().unwrap().contains_key(l.a.id()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    offline(to).await;
+    let params = json!({"folder":{"kind":"public"},"path":"big","size":4,"sha256":"00"});
+    let letter = b.writer().letter(
+        Recipient::Device(l.a.id().clone()),
+        Action::FilesPut,
+        &params,
+        now(),
+        60,
+        None,
+        Some("00".into()),
+    );
+    let nonce = letter.envelope.decode_unverified().unwrap().id;
+    send(
+        &mut from,
+        D::Send {
+            client_ref: 5,
+            letter,
+            body_b64: Some("AAAA".into()),
+        },
+    )
+    .await;
+    let S::SendAck { relay_id, .. } = until(&mut from, |f| matches!(f, S::SendAck { .. })).await
+    else {
+        unreachable!()
+    };
+    crate::mailbox::undelivered(&l.app, relay_id).await.unwrap();
+    let S::DeskReply { client_ref, reply } =
+        until(&mut from, |f| matches!(f, S::DeskReply { .. })).await
+    else {
+        unreachable!()
+    };
+    assert!(client_ref == 5 && !reply.ok && reply.in_reply_to == nonce);
+    assert_eq!(reply.error.unwrap().code, ErrorCode::Unavailable);
+    assert!(l.app.uploads.lock().unwrap().is_empty());
+    let left: u32 = l
+        .app
+        .tx(|ctx| {
+            Ok(ctx
+                .db
+                .query_row("SELECT count(*) FROM mail", [], |r| r.get(0))?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    // A second report about the same file changes nothing.
+    crate::mailbox::undelivered(&l.app, relay_id).await.unwrap();
+}
+
 #[tokio::test]
 async fn relay_nodes_validation_permissions_push_filtering_network_and_audit() {
     let (mut app, a, root, update, road) = Lab::offline_parts().await;
