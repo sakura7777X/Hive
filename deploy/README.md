@@ -1,5 +1,7 @@
 # 部署 Hive：从零到能用
 
+> 第一次部署请照 `docs/guide/1-新服务器部署.md` 做，命令更全。这份留作技术细节和出新版的说明。
+
 这份说明按顺序走一遍：先准备 VPS（前台 + 介绍人 + 备用中继），再任命第一个 A，最后让其他设备入伙。每一步都可以停下检查。**动真实的 VPS 和设备之前，先和管理员（你）确认。**
 
 > 名词对照：前台 = `hive-server`；管家 = `hive-agent`；房产证 = 根钥匙的 24 个单词；工牌 = 设备证书；过路卡 = EasyTier 凭证。
@@ -13,7 +15,7 @@
 | 放发布文件的地方 | GitHub 发布页（仓库公开时）或你自己的网址，见第 5 节 |
 | 一台平时离线的电脑 | 只在“任命 A / 吊销 / 找回”时用房产证 |
 
-VPS 防火墙放行：TCP 80、443（Caddy），TCP/UDP 11010、TCP 11012（介绍人），TCP 11020（备用中继）。
+VPS 防火墙放行：TCP 80、443（Caddy），TCP/UDP 11010（介绍人），TCP 11020（备用中继）。11012 是介绍人的另一个入口，现在没有设备用它，可以不开。
 
 ## 1. 域名跟着 VPS 走（DDNS）
 
@@ -39,7 +41,7 @@ Cloudflare 令牌只给“这个域名的 DNS 编辑”权限。令牌只放在 
   以 `tools/lab/probe-relays.ps1` 实测为准，**只填能稳定搬数据的节点**，不只是“帮设备见面”。管家目前靠路由表判断能不能通，只见面不搬数据会让备用中继无法自动打开。2026-12-14 从日本测：安全模式下符合要求的只有 `tcp://225284.xyz:11010`（`secure = true`）；普通模式下会搬数据的还有 `tcp://183.230.36.171:11010` 等几个（`secure = false`，只在共享密码模式下发），详见 `docs/findings/community-relays.md`。没有合适的就留空，设备会自动连 VPS 的介绍人，需要时由备用中继搬数据。
 - 入网方式（过路卡 / 共享密码）不在配置文件里，由 A 或你在界面“设置 → 入网方式”或命令 `hive rekey --admission …` 切换，见 `docs/spec/d24-road-admission.md`。
 - `relay_port`：备用中继端口，默认 11020。
-- `cli_bin`：EasyTier 命令行的路径（VPS 上由第 3 步装好）。
+- `cli_bin`：EasyTier 命令行的路径。第 3 步把它装在 `/opt/hive/easytier/easytier-cli`，和默认值不同，**必须改**，否则发不了过路卡。
 
 网页入口可选设一个**固定 PIN**（4–12 位数字，只存 Argon2id 哈希），设了以后所有新浏览器首次登录除了 64 位密钥还要填这个固定 PIN，已登记的浏览器不受影响。在 VPS 上运行 `sudo -u hive-server hive-server web-pin set --config /var/lib/hive-server/hive-server.toml`（不回显输入两遍）即可设置；把 `set` 换成 `status` 看设没设，换成 `clear` 取消，改完立即生效、不需要重启前台。
 

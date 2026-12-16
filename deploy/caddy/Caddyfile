@@ -15,6 +15,30 @@
 		root * /var/www/hive-releases
 		file_server
 	}
+	# Optional public front page: an ordinary site in /var/www/front-site (deploy/front-site).
+	# Only files that exist are served here; everything else goes to the desk, whose 404 is the
+	# same for wrong entry paths and missing pages. Without that folder this block never matches.
+	@front {
+		method GET HEAD
+		not path /api/* /_p/*
+		not path_regexp .+/$
+		file {
+			root /var/www/front-site
+			try_files {path} {path}/index.html
+		}
+	}
+	handle @front {
+		root * /var/www/front-site
+		header {
+			Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+			Strict-Transport-Security "max-age=31536000"
+			X-Content-Type-Options nosniff
+			Referrer-Policy no-referrer
+			X-Robots-Tag "noindex, nofollow"
+			Cache-Control "public, max-age=300"
+		}
+		file_server
+	}
 	handle {
 		reverse_proxy 127.0.0.1:8080 {
 			header_up X-Forwarded-For {remote_host}
