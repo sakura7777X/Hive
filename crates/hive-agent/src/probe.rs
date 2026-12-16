@@ -280,6 +280,18 @@ fn peer_port(agent: &Agent, id: &DeviceId) -> u16 {
         .unwrap_or(hive_proto::limits::PEER_API_PORT)
 }
 
+/// Whether a main-network peer should be TCP-probed on its agent port.
+///
+/// Only peers present in the device directory whose role is not `X` are probed:
+/// - A peer absent from the directory (e.g. a phone running the official EasyTier app, D-27)
+///   has no Hive agent listening on the peer port, so a refused TCP connect is normal and must
+///   not mark it `Unreachable`.
+/// - An owner's computer (`Role::X`) may refuse incoming connections via its own firewall
+///   while its road works; it probes the others itself, so a broken way still shows from its side.
+pub(crate) fn should_probe_peer(role: Option<hive_proto::Role>) -> bool {
+    matches!(role, Some(r) if r != hive_proto::Role::X)
+}
+
 /// Background loop: probe non-direct main-net peers every [`PROBE_INTERVAL`].
 pub async fn run(agent: Arc<Agent>) {
     let mut tick = tokio::time::interval(PROBE_INTERVAL);
@@ -295,14 +307,7 @@ pub async fn run(agent: Arc<Agent>) {
             continue;
         };
         let mut targets = select_targets(&raw_main, |id| peer_port(&agent, id));
-        // An owner's computer may refuse incoming connections (its own firewall) while its
-        // road works. It probes the others itself, so a broken way still shows from its side.
-        targets.retain(|t| {
-            agent
-                .directory
-                .get(&t.device)
-                .is_none_or(|e| e.role != hive_proto::Role::X)
-        });
+        targets.retain(|t| should_probe_peer(agent.directory.get(&t.device).map(|e| e.role)));
         if targets.is_empty() {
             continue;
         }
@@ -615,5 +620,16 @@ mod tests {
         assert!(fail.is_none());
 
         srv.abort();
+    }
+
+    #[test]
+    fn only_known_non_owner_peers_are_probed() {
+        use hive_proto::Role;
+
+        assert!(!should_probe_peer(None));
+        assert!(!should_probe_peer(Some(Role::X)));
+        for role in [Role::A, Role::B, Role::C, Role::D, Role::S] {
+            assert!(should_probe_peer(Some(role)), "should probe {role:?}");
+        }
     }
 }
