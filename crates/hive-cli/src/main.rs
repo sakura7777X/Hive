@@ -4,6 +4,7 @@ mod exec;
 mod files;
 mod mcp;
 mod output;
+mod phone;
 mod root;
 mod update;
 
@@ -14,7 +15,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Parser, Subcommand, ValueEnum};
 use hive_proto::envelope::{Action, FallbackMode};
 use hive_proto::limits::{AVATAR_MAX, ROAD_OPEN_PORTS_MAX};
-use hive_proto::net::OpenPorts;
+use hive_proto::net::{OpenPorts, PortRange};
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -132,6 +133,9 @@ enum Command {
     /// 管理专线
     #[command(subcommand)]
     C(Line),
+    /// 管理手机（通过官方 EasyTier App 入网）
+    #[command(subcommand)]
+    Phone(phone::Phone),
     /// 修改设备名称、备注或头像
     Meta {
         dev: String,
@@ -169,8 +173,17 @@ enum Command {
         /// 替换额外开放的 UDP 端口，逗号分隔
         #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u16).range(1..))]
         road_udp: Option<Vec<u16>>,
-        /// 关闭所有额外开放的道路端口
-        #[arg(long, conflicts_with_all = ["road_tcp", "road_udp"])]
+        /// 只给我自己的设备开的 TCP 端口或端口段
+        #[arg(long, value_delimiter = ',')]
+        own_tcp: Option<Vec<PortRange>>,
+        /// 只给我自己的设备开的 UDP 端口或端口段
+        #[arg(long, value_delimiter = ',')]
+        own_udp: Option<Vec<PortRange>>,
+        /// 开关 tailremote 所需端口（仅自己的设备：TCP 7444、UDP 49152-65535）
+        #[arg(long, value_parser = ["on", "off"])]
+        tailremote: Option<String>,
+        /// 关闭所有额外开放的道路端口（含只给自己设备开的）
+        #[arg(long, conflicts_with_all = ["road_tcp", "road_udp", "own_tcp", "own_udp"])]
         road_clear: bool,
     },
 }
@@ -256,6 +269,38 @@ fn whole_code(code: &str) -> Result<()> {
         code.chars().filter(|c| !c.is_whitespace()).count()
     );
     Ok(())
+}
+
+const TAILREMOTE_TCP: PortRange = PortRange {
+    first: 7444,
+    last: 7444,
+};
+const TAILREMOTE_UDP: PortRange = PortRange {
+    first: 49152,
+    last: 65535,
+};
+
+fn subtract_range(list: Vec<PortRange>, cut: PortRange) -> Vec<PortRange> {
+    let mut out = Vec::with_capacity(list.len());
+    for r in list {
+        if r.last < cut.first || r.first > cut.last {
+            out.push(r);
+        } else {
+            if r.first < cut.first {
+                out.push(PortRange {
+                    first: r.first,
+                    last: cut.first - 1,
+                });
+            }
+            if r.last > cut.last {
+                out.push(PortRange {
+                    first: cut.last + 1,
+                    last: r.last,
+                });
+            }
+        }
+    }
+    out
 }
 
 fn invite_hours(ttl: &str) -> Result<u64> {
@@ -395,6 +440,7 @@ impl Command {
             Self::C(Line::Add { name }) => api.post("/cli/v1/c/add", &json!({"name":name})).await,
             Self::C(Line::List) => api.get("/cli/v1/c").await,
             Self::C(Line::Remove { c }) => api.post("/cli/v1/c/remove", &json!({"c":c})).await,
+            Self::Phone(phone) => phone.run(api).await,
             Self::Meta {
                 dev,
                 name,
@@ -456,11 +502,19 @@ impl Command {
                 public_shelf,
                 road_tcp,
                 road_udp,
+                own_tcp,
+                own_udp,
+                tailremote,
                 road_clear,
             } => {
                 let path = "/ui/v1/local/settings";
                 let mut settings = api.get(path).await?;
-                let edit_ports = *road_clear || road_tcp.is_some() || road_udp.is_some();
+                let edit_ports = *road_clear
+                    || road_tcp.is_some()
+                    || road_udp.is_some()
+                    || own_tcp.is_some()
+                    || own_udp.is_some()
+                    || tailremote.is_some();
                 if public_shelf.is_none() && !edit_ports {
                     return Ok(settings);
                 }
@@ -471,6 +525,7 @@ impl Command {
                 if let Some(switch) = public_shelf {
                     settings["public_shelf_open"] = json!(switch == "on");
                 }
+                let mut expected_own: Option<OpenPorts> = None;
                 if edit_ports {
                     let mut ports: OpenPorts =
                         serde_json::from_value(settings["road_open"].clone())
@@ -484,12 +539,41 @@ impl Command {
                     if let Some(udp) = road_udp {
                         ports.udp.clone_from(udp);
                     }
+                    if let Some(tcp) = own_tcp {
+                        ports.own_tcp.clone_from(tcp);
+                    }
+                    if let Some(udp) = own_udp {
+                        ports.own_udp.clone_from(udp);
+                    }
+                    if let Some(switch) = tailremote {
+                        if switch == "on" {
+                            ports.own_tcp.push(TAILREMOTE_TCP);
+                            ports.own_udp.push(TAILREMOTE_UDP);
+                        } else {
+                            ports.own_tcp = subtract_range(ports.own_tcp, TAILREMOTE_TCP);
+                            ports.own_udp = subtract_range(ports.own_udp, TAILREMOTE_UDP);
+                        }
+                    }
                     let ports = ports.normalized(&[]).map_err(|_| {
-                        anyhow::anyhow!("TCP 和 UDP 合计最多额外开放 {ROAD_OPEN_PORTS_MAX} 个端口")
+                        anyhow::anyhow!(
+                            "额外开放的端口（含端口段）合计最多 {ROAD_OPEN_PORTS_MAX} 项"
+                        )
                     })?;
+                    if !ports.own_tcp.is_empty() || !ports.own_udp.is_empty() {
+                        expected_own = Some(ports.clone());
+                    }
                     settings["road_open"] = json!(ports);
                 }
-                json_response(api.request(Method::PUT, path).json(&settings)).await
+                let updated = json_response(api.request(Method::PUT, path).json(&settings)).await?;
+                if let Some(expected) = expected_own {
+                    let got: OpenPorts =
+                        serde_json::from_value(updated["road_open"].clone()).unwrap_or_default();
+                    ensure!(
+                        got.own_tcp == expected.own_tcp && got.own_udp == expected.own_udp,
+                        "本机管家版本太旧，不支持这个设置，请先更新"
+                    );
+                }
+                Ok(updated)
             }
         }
     }
@@ -585,5 +669,41 @@ mod tests {
         );
         assert_eq!(invite_hours("2d").unwrap(), 48);
         assert!(invite_hours("90m").is_err());
+
+        // Settings own ports and tailremote flags.
+        assert!(
+            Cli::try_parse_from([
+                "hive",
+                "settings",
+                "--own-tcp",
+                "7444,8000-8010",
+                "--own-udp",
+                "49152-65535",
+                "--tailremote",
+                "on"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["hive", "settings", "--road-clear", "--own-tcp", "7444"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["hive", "settings", "--own-tcp", "0"]).is_err());
+        assert!(Cli::try_parse_from(["hive", "phone", "list"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["hive", "phone", "add", "我的手机", "--out", "p.toml"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["hive", "phone", "renew", "phone-1a2b"]).is_ok());
+        assert!(Cli::try_parse_from(["hive", "phone", "remove", "phone-1a2b"]).is_ok());
+
+        // Range subtraction splits merged ranges cleanly.
+        assert_eq!(
+            subtract_range(vec!["7443-7445".parse().unwrap()], TAILREMOTE_TCP),
+            vec!["7443".parse().unwrap(), "7445".parse().unwrap()]
+        );
+        assert_eq!(
+            subtract_range(vec!["40000-65535".parse().unwrap()], TAILREMOTE_UDP),
+            vec!["40000-49151".parse().unwrap()]
+        );
+        assert!(subtract_range(vec![TAILREMOTE_TCP], TAILREMOTE_TCP).is_empty());
     }
 }

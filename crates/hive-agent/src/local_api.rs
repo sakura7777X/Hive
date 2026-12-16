@@ -108,7 +108,10 @@ pub fn router(agent: Arc<Agent>) -> Router {
         .route("/local/road/{what}", post(road_switch))
         .route("/road/rekey", post(road_rekey))
         .route("/road/fallback", post(road_fallback))
-        .route("/road/relays", post(road_relays));
+        .route("/road/relays", post(road_relays))
+        .route("/phones", get(desk_proxy).post(phone_add))
+        .route("/phones/{id}", delete(phone_remove))
+        .route("/phones/{id}/renew", post(phone_renew));
     let cli = Router::new()
         .route("/directory", get(directory))
         .route("/status/{id}", get(remote_status))
@@ -946,6 +949,55 @@ async fn road_relays(
     owner_letter(&agent, Action::RelayNodes, &p).await
 }
 
+/// Add a phone to the road (A or X). The reply carries its pass card (a key): never logged,
+/// never audited, and marked `Cache-Control: no-store`.
+async fn phone_add(
+    State(agent): State<AppState>,
+    Json(p): Json<hive_proto::envelope::PhoneAddParams>,
+) -> ApiResult<Response> {
+    let body = owner_letter(&agent, Action::PhoneAdd, &p).await?;
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        body,
+    )
+        .into_response())
+}
+
+/// Issue a new pass card for an existing phone (A or X), voiding the old one.
+async fn phone_renew(State(agent): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+    let phone = DeviceId::parse(&id).map_err(|e| bad_request(e.to_string()))?;
+    let body = owner_letter(
+        &agent,
+        Action::PhoneRenew,
+        &hive_proto::envelope::PhoneParams { phone },
+    )
+    .await?;
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        body,
+    )
+        .into_response())
+}
+
+/// Remove a phone from the road (A or X).
+async fn phone_remove(
+    State(agent): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let phone = DeviceId::parse(&id).map_err(|e| bad_request(e.to_string()))?;
+    let body = owner_letter(
+        &agent,
+        Action::PhoneRemove,
+        &hive_proto::envelope::PhoneParams { phone },
+    )
+    .await?;
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        body,
+    )
+        .into_response())
+}
+
 /// Sign a letter to the desk and pass its answer on; a refusal becomes a 409.
 async fn owner_letter<P: serde::Serialize>(
     agent: &Agent,
@@ -1211,6 +1263,54 @@ mod contract_tests {
         );
         // Not enrolled, no desk: the letter cannot be signed or sent, and nothing pretends it was.
         assert!(!post(true).await.unwrap().status().is_success());
+    }
+
+    #[tokio::test]
+    async fn phone_routes_need_the_local_token_and_the_desk() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let agent = Agent::open(crate::config::AgentConfig {
+            state_dir: Some(dir.path().into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let send = |method: Method, uri: &str, body: Option<&str>, authorized: bool| {
+            let mut req = Request::builder().method(method).uri(uri);
+            if body.is_some() {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+            }
+            if authorized {
+                req = req.header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", agent.local_token),
+                );
+            }
+            let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+            router(agent.clone()).oneshot(req.body(body).unwrap())
+        };
+        for (method, uri, body) in [
+            (Method::GET, "/ui/v1/phones", None),
+            (Method::POST, "/ui/v1/phones", Some(r#"{"name":"iPhone"}"#)),
+            (Method::POST, "/ui/v1/phones/phone-1a2b/renew", None),
+            (Method::DELETE, "/ui/v1/phones/phone-1a2b", None),
+        ] {
+            assert_eq!(
+                send(method.clone(), uri, body, false)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri}"
+            );
+            assert!(
+                !send(method.clone(), uri, body, true)
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success(),
+                "{method} {uri}"
+            );
+        }
+        assert!(agent.audit.recent(10, None).is_empty());
     }
 
     #[tokio::test]

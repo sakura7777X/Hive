@@ -34,6 +34,11 @@ const INBOX_STATE: &[(&str, &str)] = &[
     ("denied", "已拒绝"),
     ("expired", "已过期"),
 ];
+const PHONE_STATE: &[(&str, &str)] = &[
+    ("ready", "正常"),
+    ("reimport", "要重新导入"),
+    ("expired", "已到期"),
+];
 
 /// The list with one status word per row shown in Chinese (unknown words stay as they are;
 /// `--json` output is never translated).
@@ -214,8 +219,71 @@ pub fn show(command: &Command, v: &Value, json: bool) -> Result<()> {
                     text(&ports["tcp"]),
                     text(&ports["udp"])
                 );
+                let own_tcp = ports["own_tcp"].as_array().filter(|a| !a.is_empty());
+                let own_udp = ports["own_udp"].as_array().filter(|a| !a.is_empty());
+                if own_tcp.is_some() || own_udp.is_some() {
+                    let fmt = |list: Option<&Vec<Value>>| -> String {
+                        match list {
+                            Some(items) => items.iter().map(text).collect::<Vec<_>>().join(","),
+                            None => "-".into(),
+                        }
+                    };
+                    println!(
+                        "只给我自己的设备：TCP {}  UDP {}",
+                        fmt(own_tcp),
+                        fmt(own_udp)
+                    );
+                }
             }
         }
+        Phone(crate::phone::Phone::List) => {
+            if v["available"] == false {
+                println!(
+                    "现在用的是共享密码，手机只能用过路卡入网；先执行 hive rekey --admission cards"
+                );
+            }
+            let phones = v["phones"].as_array().context("管家没有返回手机列表")?;
+            if phones.is_empty() {
+                if v["available"] != false {
+                    println!("暂无手机");
+                }
+            } else {
+                println!("编号  名字  地址  到期日  状态  在线");
+                for p in phones {
+                    let expiry = match p["expires_at"].as_i64() {
+                        Some(t) => time::OffsetDateTime::from_unix_timestamp(t)
+                            .map(|dt| dt.date().to_string())
+                            .unwrap_or_else(|_| "-".into()),
+                        None => "-".into(),
+                    };
+                    let state = p["state"]
+                        .as_str()
+                        .and_then(|s| {
+                            PHONE_STATE
+                                .iter()
+                                .find(|(en, _)| *en == s)
+                                .map(|(_, zh)| *zh)
+                        })
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| text(&p["state"]));
+                    println!(
+                        "{}  {}  {}  {expiry}  {state}  {}",
+                        text(&p["id"]),
+                        text(&p["name"]),
+                        text(&p["ipv4"]),
+                        text(&p["online"])
+                    );
+                }
+            }
+        }
+        Phone(crate::phone::Phone::Add { .. } | crate::phone::Phone::Renew { .. }) => {
+            println!("配置文件已保存到：{}", text(&v["path"]));
+            println!("1. iPhone 上装 EasyTier（App Store，要外区 Apple ID）");
+            println!("2. 把这个文件发到手机，在 EasyTier 里导入");
+            println!("3. 打开开关");
+            println!("这个文件等于一把钥匙，导入后请删掉，别发给别人。");
+        }
+        Phone(crate::phone::Phone::Remove { id }) => println!("已移除手机 {id}"),
         // The desk tells every other device; this one's road is left as it is (review of the
         // real-network test: "disconnect-all" did not stop A's own road).
         DisconnectAll => println!(

@@ -403,6 +403,16 @@ impl Agent {
                 summary.push_str(&format!(" {protocol} {numbers}"));
             }
         }
+        for (protocol, list) in [("own-tcp", &ports.own_tcp), ("own-udp", &ports.own_udp)] {
+            if !list.is_empty() {
+                let ranges = list
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                summary.push_str(&format!(" {protocol} {ranges}"));
+            }
+        }
         if ports.is_empty() {
             summary.push_str(" none");
         }
