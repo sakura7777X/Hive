@@ -161,6 +161,15 @@ fn supersede(ctx: &mut Ctx, running: &Progress, old: &RolloutOrder) -> Result<()
     }
     Ok(())
 }
+fn newer(version: &str, than: &str) -> bool {
+    match (
+        semver::Version::parse(version),
+        semver::Version::parse(than),
+    ) {
+        (Ok(a), Ok(b)) => a > b,
+        _ => false,
+    }
+}
 fn ready(d: &Device, h: &Heartbeat, version: &str) -> bool {
     h.agent_version == version && h.update_confirmed && h.road.ready(d.main())
 }
@@ -172,7 +181,10 @@ pub fn report_version(
     version: &str,
     failed: Option<&hive_proto::Nonce>,
 ) -> Result<()> {
-    if let Some(target) = &d.update
+    if d.update.as_deref().is_some_and(|t| newer(version, t)) {
+        // Somebody installed a later version by hand: the planned one is history, not undone.
+        d.update = None;
+    } else if let Some(target) = &d.update
         && target != version
     {
         let observed = d.hb.as_ref().is_some_and(|h| &h.agent_version == target);

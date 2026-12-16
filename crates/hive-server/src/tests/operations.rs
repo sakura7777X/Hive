@@ -623,6 +623,31 @@ async fn c_dispatch_and_reconnect_name_only_the_child() {
 }
 
 #[tokio::test]
+async fn a_later_version_installed_by_hand_ends_the_planned_update_quietly() {
+    let (app, _, worker) = Lab::offline().await;
+    let id = worker.id().clone();
+    for (now_runs, left, warned) in [("0.1.8", None, 0), ("0.1.5", None, 1)] {
+        let id = id.clone();
+        let mut beat = hb(&worker);
+        beat.agent_version = "0.1.6".into();
+        app.tx(move |ctx| {
+            let mut d = Device::load(ctx.db, &id)?;
+            d.update = Some("0.1.6".into());
+            d.hb = Some(beat);
+            rollout::report_version(ctx, &mut d, now_runs, None)?;
+            assert_eq!(d.update, left, "{now_runs}");
+            let n: u32 = ctx
+                .db
+                .query_row("SELECT count(*) FROM notifications", [], |r| r.get(0))?;
+            assert_eq!(n, warned, "{now_runs}");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn reconnect_pauses_rollback_before_reoffer() {
     for early in [false, true] {
         let (app, a, _, update, _) = Lab::offline_parts().await;

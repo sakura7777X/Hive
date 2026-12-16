@@ -1186,6 +1186,7 @@ dependencies = [
  "rpassword",
  "rusqlite",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "subtle",
