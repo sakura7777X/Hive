@@ -191,6 +191,62 @@ pub struct FallbackState {
     pub reason: Option<String>,
 }
 
+/// The group written into the pass cards of the owner's own devices (D-27): the owner's
+/// computers and phones. The management nodes sign the list of cards with their groups, so a
+/// device cannot put itself in by taking another address or name.
+pub const OWN_GROUP: &str = "hive-own";
+
+/// One port or a run of ports, written `"7444"` or `"49152-65535"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PortRange {
+    pub first: u16,
+    pub last: u16,
+}
+
+impl PortRange {
+    pub fn contains(self, port: u16) -> bool {
+        (self.first..=self.last).contains(&port)
+    }
+}
+
+impl std::str::FromStr for PortRange {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (a, b) = s.split_once('-').unwrap_or((s, s));
+        match (a.trim().parse(), b.trim().parse()) {
+            (Ok(first), Ok(last)) if 0 < first && first <= last => Ok(Self { first, last }),
+            _ => Err(format!(
+                "{:?} is not a port or a range like 49152-65535",
+                s.chars().take(20).collect::<String>()
+            )),
+        }
+    }
+}
+
+impl TryFrom<String> for PortRange {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
+impl From<PortRange> for String {
+    fn from(r: PortRange) -> Self {
+        r.to_string()
+    }
+}
+
+impl std::fmt::Display for PortRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.first == self.last {
+            write!(f, "{}", self.first)
+        } else {
+            write!(f, "{}-{}", self.first, self.last)
+        }
+    }
+}
+
 /// Extra ports a device opens on the road besides its agent port (D-24). Set only on the
 /// device itself (local settings); the desk merely shows them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,15 +255,26 @@ pub struct OpenPorts {
     pub tcp: Vec<u16>,
     #[serde(default)]
     pub udp: Vec<u16>,
+    /// Only for the owner's own devices: those whose pass card carries [`OWN_GROUP`] (D-27).
+    /// Without pass cards (shared password) nobody is in the group and these stay closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_tcp: Vec<PortRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_udp: Vec<PortRange>,
 }
 
 impl OpenPorts {
     pub fn is_empty(&self) -> bool {
-        self.tcp.is_empty() && self.udp.is_empty()
+        self.tcp.is_empty()
+            && self.udp.is_empty()
+            && self.own_tcp.is_empty()
+            && self.own_udp.is_empty()
     }
 
-    /// Sorted, without duplicates; refuses port 0, ports in `reserved` (the agent's own local
-    /// API, EasyTier's RPC ports) and more than `limits::ROAD_OPEN_PORTS_MAX` in total.
+    /// Sorted, without duplicates, overlapping ranges joined; refuses port 0, ports in
+    /// `reserved` (the agent's own local API, EasyTier's RPC ports; all TCP, so a UDP range may
+    /// run across them) and more than `limits::ROAD_OPEN_PORTS_MAX` in total, where a range
+    /// counts as one.
     pub fn normalized(&self, reserved: &[u16]) -> Result<OpenPorts, String> {
         let clean = |v: &[u16]| -> Result<Vec<u16>, String> {
             let mut v = v.to_vec();
@@ -218,11 +285,35 @@ impl OpenPorts {
             }
             Ok(v)
         };
+        let join = |v: &[PortRange]| -> Vec<PortRange> {
+            let mut v = v.to_vec();
+            v.sort_unstable();
+            let mut out: Vec<PortRange> = Vec::new();
+            for r in v {
+                match out.last_mut() {
+                    Some(l) if u32::from(r.first) <= u32::from(l.last) + 1 => {
+                        l.last = l.last.max(r.last);
+                    }
+                    _ => out.push(r),
+                }
+            }
+            out
+        };
         let out = OpenPorts {
             tcp: clean(&self.tcp)?,
             udp: clean(&self.udp)?,
+            own_tcp: join(&self.own_tcp),
+            own_udp: join(&self.own_udp),
         };
-        if out.tcp.len() + out.udp.len() > crate::limits::ROAD_OPEN_PORTS_MAX {
+        if let Some(p) = reserved
+            .iter()
+            .find(|p| out.own_tcp.iter().any(|r| r.contains(**p)))
+        {
+            return Err(format!("port {p} cannot be opened on the road"));
+        }
+        if out.tcp.len() + out.udp.len() + out.own_tcp.len() + out.own_udp.len()
+            > crate::limits::ROAD_OPEN_PORTS_MAX
+        {
             return Err(format!(
                 "at most {} extra ports",
                 crate::limits::ROAD_OPEN_PORTS_MAX
@@ -300,24 +391,53 @@ mod tests {
     fn open_ports_are_cleaned_and_bounded() {
         let p = OpenPorts {
             tcp: vec![3389, 22, 3389],
-            udp: vec![],
+            ..Default::default()
         };
         assert_eq!(p.normalized(&[7480]).unwrap().tcp, vec![22, 3389]);
         let reserved = OpenPorts {
             tcp: vec![7480],
-            udp: vec![],
+            ..Default::default()
         };
         assert!(reserved.normalized(&[7480]).is_err());
         let zero = OpenPorts {
-            tcp: vec![],
             udp: vec![0],
+            ..Default::default()
         };
         assert!(zero.normalized(&[]).is_err());
         let many = OpenPorts {
             tcp: (1..=10).collect(),
             udp: (1..=7).collect(),
+            ..Default::default()
         };
         assert!(many.normalized(&[]).is_err());
+    }
+
+    #[test]
+    fn ranges_for_the_owners_devices_are_text_joined_and_kept_off_reserved_ports() {
+        let p: OpenPorts = serde_json::from_str(
+            r#"{"tcp":[],"udp":[],"own_tcp":["7444"],"own_udp":["60000-65535","49152-60001"]}"#,
+        )
+        .unwrap();
+        assert!(!p.is_empty());
+        let p = p.normalized(&[7480, 50000]).unwrap();
+        assert_eq!(
+            serde_json::to_string(&p).unwrap(),
+            r#"{"tcp":[],"udp":[],"own_tcp":["7444"],"own_udp":["49152-65535"]}"#
+        );
+        let reserved = OpenPorts {
+            own_tcp: vec!["7000-8000".parse().unwrap()],
+            ..Default::default()
+        };
+        assert!(reserved.normalized(&[7480]).is_err());
+        for bad in ["", "0", "0-5", "9-3", "70000", "1-2-3", "a"] {
+            assert!(bad.parse::<PortRange>().is_err(), "{bad:?}");
+        }
+        // Agents before 0.1.8 neither send nor expect these fields.
+        let old: OpenPorts = serde_json::from_str(r#"{"tcp":[22]}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"tcp":[22],"udp":[]}"#
+        );
     }
 
     #[test]

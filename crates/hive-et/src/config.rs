@@ -617,6 +617,7 @@ mod tests {
         o.open = OpenPorts {
             tcp: vec![3389, 7443],
             udp: vec![3389],
+            ..Default::default()
         };
         let r = render(&main_member(), &o).unwrap();
         assert!(r.toml.contains("tcp_whitelist = [\"3389\", \"7443\"]"));

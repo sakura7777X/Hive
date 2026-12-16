@@ -735,6 +735,7 @@ mod tests {
         settings.road_open = OpenPorts {
             tcp: vec![8080, 3389, 3389],
             udp: vec![3389],
+            ..Default::default()
         };
         let saved = agent.set_settings(settings.clone()).await.unwrap();
         assert_eq!(saved.road_open.tcp, [3389, 8080]);

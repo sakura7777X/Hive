@@ -137,6 +137,40 @@ pub struct NetworkLink {
     pub loss_pct: Option<f32>,
 }
 
+/// `GET /ui/v1/phones`: phones that join the road with the official EasyTier app (D-27). They
+/// run no agent, so they are not devices: no light, no files, no commands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneList {
+    /// False while the devices share one password: phones only join with a pass card.
+    pub available: bool,
+    pub phones: Vec<PhoneView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneView {
+    /// Also its name on the road, e.g. `phone-1a2b`.
+    pub id: DeviceId,
+    pub name: String,
+    /// Its address on the road, without prefix.
+    pub ipv4: String,
+    pub added_at: UnixTime,
+    /// Until when its card works.
+    pub expires_at: UnixTime,
+    pub state: PhoneState,
+    /// Connected to the road now, as the other devices see it.
+    pub online: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneState {
+    Ready,
+    /// The lock was changed: it needs a new file (`phone.renew`).
+    Reimport,
+    /// Its card ran out: it needs a new file too.
+    Expired,
+}
+
 /// `GET /ui/v1/devices/{id}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeviceDetail {
