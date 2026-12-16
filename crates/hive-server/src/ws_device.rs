@@ -1,10 +1,10 @@
 use crate::{
     enroll, heartbeat,
     http::Fault,
-    mailbox, now, revocation, rollout,
+    mailbox, now, phone, revocation, rollout,
     roster::{self, Device},
     sse,
-    state::{App, Channel},
+    state::{App, Channel, Ctx},
     ui_api::{self, Reader},
 };
 use anyhow::{Result, bail, ensure};
@@ -226,6 +226,14 @@ async fn run(app: App, mut socket: WebSocket, peer_ip: IpAddr) -> Result<()> {
     })
     .await
 }
+/// The sender of a frame, if this is still its connection and its badge still counts.
+fn connected(ctx: &Ctx, b: &BadgeBody, tx: &Channel) -> Result<Device> {
+    ctx.app.current(&b.device_id, tx)?;
+    let d = Device::load(ctx.db, &b.device_id)?;
+    d.matches(b)?;
+    ctx.app.verify(&d.chain)?;
+    Ok(d)
+}
 async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()> {
     let id = b.device_id.clone();
     let tx = tx.clone();
@@ -256,12 +264,22 @@ async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()
         D::IssueWebBadge { invite_id, chain } => {
             enroll::issue(app, sender, tx, invite_id, chain, true).await
         }
+        D::Send {
+            letter,
+            client_ref,
+            body_b64: None,
+        } if phone::needs_card(&letter) => {
+            let answer = phone::answer(app, move |ctx| {
+                connected(ctx, &sender, &tx)?;
+                mailbox::open(ctx, &sender, &letter)
+            });
+            answer.await.map(|reply| {
+                app.send(&b.device_id, S::DeskReply { client_ref, reply });
+            })
+        }
         _ => {
             app.tx(move |ctx| {
-                ctx.app.current(&id, &tx)?;
-                let d = Device::load(ctx.db, &id)?;
-                d.matches(&sender)?;
-                ctx.app.verify(&d.chain)?;
+                let d = connected(ctx, &sender, &tx)?;
                 match frame {
                     D::Heartbeat { hb } => heartbeat::store(ctx, d, hb),
                     D::RelayHeartbeat { hb, chain } => heartbeat::relay(ctx, &sender, chain, hb),

@@ -6,6 +6,7 @@
 //!
 //! - [`config`]     NetworkAssignment + local options → EasyTier TOML + environment
 //! - [`cli`]        `easytier-cli -o json …` wrapper (status, credentials)
+//! - [`phone`]      the config file for the official EasyTier phone app
 //! - [`supervisor`] runs one `easytier-core --config-dir …` process, restarts it, applies changes
 //! - [`status`]     EasyTier peer/route rows → `NetStatus`
 //!
@@ -14,6 +15,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod phone;
 pub mod status;
 pub mod supervisor;
 

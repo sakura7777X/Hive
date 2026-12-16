@@ -16,6 +16,7 @@ mod mailbox;
 mod mock;
 mod network;
 mod notify;
+mod phone;
 mod rekey;
 mod relay_nodes;
 mod revocation;

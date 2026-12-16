@@ -1,6 +1,7 @@
 use super::RoadAdmin;
 use anyhow::Result;
 use futures::future::BoxFuture;
+use hive_et::cli::CredentialRequest;
 use std::{
     collections::HashMap,
     sync::{
@@ -11,7 +12,10 @@ use std::{
 use tokio::sync::Notify;
 
 #[derive(Default)]
-pub struct MockRoadAdmin(pub Mutex<HashMap<String, (u64, bool)>>, pub MockIssuer);
+pub struct MockRoadAdmin(
+    pub Mutex<HashMap<String, CredentialRequest>>,
+    pub MockIssuer,
+);
 
 #[derive(Default)]
 pub struct MockIssuer {
@@ -23,11 +27,14 @@ pub struct MockIssuer {
     pub fail_next: std::sync::atomic::AtomicBool,
 }
 impl RoadAdmin for MockRoadAdmin {
-    fn issue(&self, id: String, ttl: u64, relay: bool) -> BoxFuture<'_, Result<String>> {
+    fn issue(&self, card: CredentialRequest) -> BoxFuture<'_, Result<String>> {
         if self.1.fail_next.swap(false, Ordering::SeqCst) {
             return Box::pin(async { anyhow::bail!("road RPC failed") });
         }
-        self.0.lock().unwrap().insert(id, (ttl, relay));
+        self.0
+            .lock()
+            .unwrap()
+            .insert(card.credential_id.clone(), card);
         self.1
             .issued
             .lock()

@@ -192,7 +192,7 @@ fn env_key(prefix: &str, instance: &str) -> String {
 }
 
 /// TOML basic string with escaping.
-fn q(s: &str) -> String {
+pub(crate) fn q(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -212,7 +212,7 @@ fn q(s: &str) -> String {
     out
 }
 
-fn q_list<I: IntoIterator<Item = String>>(items: I) -> String {
+pub(crate) fn q_list<I: IntoIterator<Item = String>>(items: I) -> String {
     let v: Vec<String> = items.into_iter().map(|s| q(&s)).collect();
     format!("[{}]", v.join(", "))
 }
@@ -230,7 +230,7 @@ pub fn credential_file_name(instance: &str, generation: u64) -> String {
 }
 
 /// `10.88.0.5/24` → `10.88.0.0/24`.
-fn subnet_of(ipv4: &str) -> Option<String> {
+pub(crate) fn subnet_of(ipv4: &str) -> Option<String> {
     let (ip, len) = ipv4.split_once('/')?;
     let ip: std::net::Ipv4Addr = ip.parse().ok()?;
     let len: u32 = len.parse().ok().filter(|l| *l <= 32)?;
@@ -249,18 +249,20 @@ fn ports(base: &[u16], extra: &[u16]) -> Vec<u16> {
     v
 }
 
+pub(crate) fn is_network_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 fn is_placeholder_safe(secret: &str) -> bool {
     !secret.is_empty() && secret.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 /// Render one assignment.
 pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork, EtError> {
-    if a.network_name.is_empty()
-        || !a
-            .network_name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+    if !is_network_name(&a.network_name) {
         return Err(EtError::InvalidAssignment(
             "network name must be [A-Za-z0-9_-]".into(),
         ));

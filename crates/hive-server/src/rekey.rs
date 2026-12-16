@@ -134,6 +134,7 @@ pub fn prepare(
         d.expires = 0;
         d.save(ctx)?;
     }
+    let phones = crate::phone::lock_changed(ctx)?;
     let why = match reason {
         RekeyReason::Manual => "手动换锁",
         RekeyReason::AdmissionChange => match target {
@@ -144,7 +145,10 @@ pub fn prepare(
         RekeyReason::Scheduled => "定期更换共享密码",
         RekeyReason::BadgeExpired => "设备工牌过期",
     };
-    let title = format!("已换锁（第 {generation} 代）：{why}");
+    let mut title = format!("已换锁（第 {generation} 代）：{why}");
+    if phones > 0 {
+        title += &format!("。{phones} 台手机要到设置里重新生成配置再导入");
+    }
     ctx.audit(AuditKind::Rekey, actor, None, &title)?;
     ctx.notify("rekey", &title, None, NotifyLevel::Critical)?;
     ctx.after(|s| {

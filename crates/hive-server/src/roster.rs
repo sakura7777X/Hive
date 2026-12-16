@@ -54,6 +54,10 @@ pub struct Device {
     /// The owner wants everything to and from this device to go through the front desk.
     #[serde(default)]
     pub prefer_desk: bool,
+    /// Its pass card carries the group of the owner's own devices (D-27). Cards from before
+    /// that are replaced once.
+    #[serde(default)]
+    pub own_card: bool,
 }
 
 impl Device {
@@ -125,6 +129,7 @@ impl Device {
             peer_port: None,
             auto_location: None,
             prefer_desk: false,
+            own_card: false,
         })
     }
     pub fn effective_location(&self) -> Option<GeoHint> {
@@ -212,26 +217,14 @@ impl Device {
         }
         let (network_name, network_secret): (String, String) =
             get(ctx.db, "system", "main")?.context("missing network")?;
-        let subnet = road.main_subnet;
-        let ipv4 = if let Some(a) = &self.assignment {
-            a.ipv4.clone()
-        } else {
-            let taken: HashSet<_> = Self::all(ctx.db)?
-                .iter()
-                .filter(|d| !vps || d.valid_main())
-                .filter_map(Self::ip)
-                .collect();
-            let ip = subnet
-                .hosts()
-                .enumerate()
-                .find(|(n, ip)| (*n == 0) == vps && !taken.contains(&ip.to_string()))
-                .context("subnet full")?
-                .1;
-            format!("{ip}/{}", subnet.prefix_len())
+        let ipv4 = match &self.assignment {
+            Some(a) => a.ipv4.clone(),
+            None => free_address(ctx, vps)?,
         };
         let auth = if self.holds_secret(admission) {
             ensure!(card.is_none());
             self.credential = None;
+            self.own_card = false;
             self.expires = 0;
             RoadAuth::Secret { network_secret }
         } else if let Some(card) = card {
@@ -247,6 +240,7 @@ impl Device {
                     params![old, self.id().as_str(), now() + 3600, self.revision + 1],
                 )?;
             }
+            self.own_card = self.badge.role == Role::X;
             self.expires = now() + CREDENTIAL_TTL_SECS;
             RoadAuth::Credential {
                 credential: card.secret,
@@ -358,6 +352,24 @@ impl Device {
         Ok(())
     }
 }
+/// A free address of the main network, with prefix. The first one is the VPS's.
+pub fn free_address(ctx: &Ctx, vps: bool) -> Result<String> {
+    let subnet = ctx.app.config.road.main_subnet;
+    let mut taken: HashSet<String> = Device::all(ctx.db)?
+        .iter()
+        .filter(|d| !vps || d.valid_main())
+        .filter_map(Device::ip)
+        .map(|ip| format!("{ip}/{}", subnet.prefix_len()))
+        .collect();
+    taken.extend(crate::phone::list(ctx.db)?.into_iter().map(|p| p.ipv4));
+    subnet
+        .hosts()
+        .enumerate()
+        .map(|(n, ip)| (n == 0, format!("{ip}/{}", subnet.prefix_len())))
+        .find(|(first, ip)| *first == vps && !taken.contains(ip))
+        .map(|(_, ip)| ip)
+        .context("subnet full")
+}
 pub fn applied(ctx: &mut Ctx, id: &DeviceId, network: String, revision: u64) -> Result<()> {
     let d = Device::load(ctx.db, id)?;
     if network == "relay" {
@@ -441,7 +453,7 @@ pub fn changed(ctx: &mut Ctx) -> Result<()> {
 /// standby relay. Both VPS nodes are reached through the desk's own domain (decision 3:
 /// everything goes by name, the VPS address changes). The VPS itself gets only the public
 /// nodes.
-fn bootstrap_peers(ctx: &Ctx, vps: bool, secure_mode: bool) -> Result<Vec<BootstrapPeer>> {
+pub fn bootstrap_peers(ctx: &Ctx, vps: bool, secure_mode: bool) -> Result<Vec<BootstrapPeer>> {
     let road = &ctx.app.config.road;
     let host = ctx.app.config.public_url.host_str().unwrap_or_default();
     let ours = |p: &BootstrapPeer| {

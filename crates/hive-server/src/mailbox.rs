@@ -6,7 +6,7 @@ pub(crate) use jobs::lookup;
 use crate::{
     db::json,
     http::Fault,
-    inbox, now,
+    inbox, now, phone,
     roster::Device,
     server_letters,
     state::{App, Ctx},
@@ -443,12 +443,36 @@ impl Drop for Guard {
     }
 }
 
+/// The browser of this session, if it may send letters.
+fn writer(ctx: &mut Ctx, hash: &str) -> Result<Device> {
+    let session = web_auth::session(ctx, hash)?;
+    ensure!(session.chain.is_some(), Fault(ErrorCode::Forbidden));
+    let d = Device::load(ctx.db, &session.device_id)?;
+    ensure!(d.badge.holder == HolderKind::Browser);
+    ensure!(
+        ctx.app.rate(format!("letters:{}", d.id()), 60),
+        Fault(ErrorCode::RateLimited)
+    );
+    Ok(d)
+}
+
 pub async fn browser(
     app: &App,
     hash: String,
     submit: LetterSubmit,
     transfer: Transfer,
 ) -> Result<BrowserResult> {
+    if phone::needs_card(&submit.letter) {
+        ensure!(
+            matches!(transfer, Transfer::Letter),
+            Fault(ErrorCode::Invalid)
+        );
+        let reply = phone::answer(app, move |ctx| {
+            let d = writer(ctx, &hash)?;
+            open(ctx, &d.badge, &submit.letter)
+        });
+        return Ok(BrowserResult::Desk(reply.await?));
+    }
     let wait = Duration::from_millis(submit.wait_ms.min(30000));
     let expires = submit.letter.envelope.decode_unverified()?.expires_at;
     let relay_id = new_serial() | TRANSIENT;
@@ -456,14 +480,7 @@ pub async fn browser(
     let (tx, rx) = oneshot::channel();
     let desk = app
         .tx(move |ctx| {
-            let session = web_auth::session(ctx, &hash)?;
-            ensure!(session.chain.is_some(), Fault(ErrorCode::Forbidden));
-            let d = Device::load(ctx.db, &session.device_id)?;
-            ensure!(d.badge.holder == HolderKind::Browser);
-            ensure!(
-                ctx.app.rate(format!("letters:{}", d.id()), 60),
-                Fault(ErrorCode::RateLimited)
-            );
+            let d = writer(ctx, &hash)?;
             let letter = submit.letter;
             let o = open(ctx, &d.badge, &letter)?;
             let e = &o.envelope;

@@ -261,7 +261,7 @@ async fn enrollment_reconnect_and_proof() {
             .lock()
             .unwrap()
             .values()
-            .any(|c| *c == (30 * 86400, true))
+            .any(|c| c.ttl_secs == 30 * 86400 && c.allow_relay)
     );
     assert_eq!(
         l.request("/api/v1/enroll", Some(json!(req)), "")
