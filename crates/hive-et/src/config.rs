@@ -887,7 +887,10 @@ mod tests {
         // Own ports never enter the whitelists.
         assert!(r.toml.contains("tcp_whitelist = [\"3389\", \"7443\"]"));
         assert!(r.toml.contains("udp_whitelist = [\"9\"]"));
-        assert!(!r.toml.contains("tcp_whitelist = [\"3389\", \"7443\", \"7444\"]"));
+        assert!(
+            !r.toml
+                .contains("tcp_whitelist = [\"3389\", \"7443\", \"7444\"]")
+        );
 
         let parsed: toml::Table = r.toml.parse().expect("valid toml");
         let chains = parsed["acl"]["acl_v1"]["chains"].as_array().unwrap();

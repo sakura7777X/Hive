@@ -964,10 +964,7 @@ async fn phone_add(
 }
 
 /// Issue a new pass card for an existing phone (A or X), voiding the old one.
-async fn phone_renew(
-    State(agent): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<Response> {
+async fn phone_renew(State(agent): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     let phone = DeviceId::parse(&id).map_err(|e| bad_request(e.to_string()))?;
     let body = owner_letter(
         &agent,

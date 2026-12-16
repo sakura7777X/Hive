@@ -737,7 +737,10 @@ mod tests {
             tcp: vec![8080, 3389, 3389],
             udp: vec![3389],
             own_tcp: vec!["7444".parse().unwrap()],
-            own_udp: vec!["60000-65535".parse().unwrap(), "49152-60001".parse().unwrap()],
+            own_udp: vec![
+                "60000-65535".parse().unwrap(),
+                "49152-60001".parse().unwrap(),
+            ],
         };
         let saved = agent.set_settings(settings.clone()).await.unwrap();
         assert_eq!(saved.road_open.tcp, [3389, 8080]);
