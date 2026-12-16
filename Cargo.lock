@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "hive-agent"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "hive-cli"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "hive-crypto"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "base64 0.23.1",
  "bip39",
@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "hive-et"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "hive-proto",
  "serde",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "hive-proto"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -1152,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "hive-release"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1166,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "hive-server"
-version = "0.1.0"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "argon2",

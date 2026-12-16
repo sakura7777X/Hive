@@ -4,7 +4,8 @@
 
 - 方案：`docs/spec/plan.md`；改过方案的决定：`docs/decisions.md`（两者冲突时以后者为准）。
 - 项目规矩（给 agent 看的）：`CLAUDE.md`。
-- 部署：`deploy/README.md`。
+- **从零部署和日常使用：`docs/guide/` 三份说明书**（新服务器部署、服务器使用说明、总管电脑安装和权限）。
+- 部署的技术细节、出新版：`deploy/README.md`。
 
 ## 三层分开
 
@@ -48,5 +49,5 @@ pnpm -C apps/desktop tauri dev                        # 桌面 App（需要本�
 ## 现状
 
 - 后端、界面、桌面 App 都已完成第一版，测试全部通过；在 Linux 测试机上用网络命名空间做了真实 EasyTier 实验（`docs/findings/easytier-netns-lab.md`）。
-- 还没在真实的 VPS 和你的设备上部署过。部署前请看 `docs/decisions.md` 里标“请你确认”和实验记录里标“需要用户知道”的几条。
+- 0.1.8 已在真实的服务器、Windows、Linux 云电脑和 iPhone 上试运行（一次性的测试根钥匙）。正式上线时用新的房产证、服务器和域名重建，照 `docs/guide/1-新服务器部署.md` 做。Mac 没装过。
 - 字体用的是苹方（自用没问题，公开发布前要换，见 D-18）。

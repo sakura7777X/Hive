@@ -27,6 +27,9 @@ jobs:
   # (and the desk would treat that as a failed update). Found while preparing the trial run.
   version:
     name: Tag matches Cargo.toml
+    # Without the signing key there is nothing to build here; such a release is put together
+    # by hand (0.1.8 was) and this run is skipped instead of failing.
+    if: vars.HIVE_UPDATE_PUBKEY != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -130,16 +133,46 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # The pages the desk serves at the hidden web entry: a server cannot do without them.
+  web:
+    needs: [version]
+    name: Web entry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -C apps/web build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web
+          path: apps/web/dist
+          if-no-files-found: error
+
   publish:
     name: Sign and publish
-    needs: [agent, desktop]
+    needs: [agent, desktop, web]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: programs-*
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: desktop-*
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: web
+          path: web
       - name: Toolchain pinned by rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -166,6 +199,15 @@ jobs:
             --notes "Hive $version" "${args[@]}" > dist/manifest.json
           cargo run --release --locked -q -p hive-release -- verify dist/manifest.json \
             --pubkey "${{ vars.HIVE_UPDATE_PUBKEY }}" --dir dist
+      # One file that sets up a server from nothing (docs/guide, deploy/kit).
+      - name: Pack the deployment kit
+        run: |
+          set -euo pipefail
+          installers=()
+          for f in dist/*-setup.exe; do installers+=(--desktop "$f"); done
+          python3 deploy/kit/make_kit.py --version "${GITHUB_REF_NAME#v}" \
+            --programs dist --web web --out dist "${installers[@]}"
+          cp deploy/install/install.sh deploy/install/install-home.sh deploy/install/install.ps1 dist/
           (cd dist && sha256sum * > SHA256SUMS)
       - name: Publish the GitHub release
         env:
