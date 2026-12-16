@@ -1,6 +1,6 @@
 use std::process::{Output, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
@@ -36,6 +36,9 @@ struct Fake {
     dir: tempfile::TempDir,
     base: String,
     calls: mpsc::UnboundedReceiver<Recorded>,
+    old_agent: Arc<AtomicBool>,
+    phones_available: Arc<AtomicBool>,
+    initial_own_ports: Arc<std::sync::Mutex<Option<Value>>>,
 }
 
 impl Fake {
@@ -47,16 +50,30 @@ impl Fake {
         let (tx, calls) = mpsc::unbounded_channel();
         // This fake agent's saved enrollment outcome (unix time of a refusal, 0 = none).
         let refused = Arc::new(AtomicI64::new(0));
+        let old_agent = Arc::new(AtomicBool::new(false));
+        let phones_available = Arc::new(AtomicBool::new(true));
+        let initial_own_ports = Arc::new(std::sync::Mutex::new(None));
+        let (old_c, avail_c, own_c) = (
+            old_agent.clone(),
+            phones_available.clone(),
+            initial_own_ports.clone(),
+        );
         let app = Router::new().fallback(
             move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
-                let (tx, refused) = (tx.clone(), refused.clone());
+                let (tx, refused, old_c, avail_c, own_c) = (
+                    tx.clone(),
+                    refused.clone(),
+                    old_c.clone(),
+                    avail_c.clone(),
+                    own_c.clone(),
+                );
                 let authorized = headers.get("authorization").is_some_and(|v| v == &expected);
                 async move {
                     if !authorized {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
                     let rec = Recorded { method, uri, body };
-                    let response = canned(&rec, &refused);
+                    let response = canned(&rec, &refused, &old_c, &avail_c, &own_c);
                     tx.send(rec).unwrap();
                     response
                 }
@@ -65,7 +82,14 @@ impl Fake {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Self { dir, base, calls }
+        Self {
+            dir,
+            base,
+            calls,
+            old_agent,
+            phones_available,
+            initial_own_ports,
+        }
     }
 
     fn command(&self) -> Command {
@@ -96,7 +120,13 @@ impl Fake {
     }
 }
 
-fn canned(r: &Recorded, refused: &AtomicI64) -> Response {
+fn canned(
+    r: &Recorded,
+    refused: &AtomicI64,
+    old_agent: &AtomicBool,
+    phones_available: &AtomicBool,
+    initial_own_ports: &std::sync::Mutex<Option<Value>>,
+) -> Response {
     let path = r.uri.path();
     let value = match path {
         "/ui/v1/local" => match refused.load(Ordering::SeqCst) {
@@ -121,11 +151,108 @@ fn canned(r: &Recorded, refused: &AtomicI64) -> Response {
                 .into_response();
         }
         _ if path.starts_with("/ui/v1/holds/") && r.method == Method::POST => Value::Null,
-        "/ui/v1/local/settings" if r.method == Method::GET => json!({
-            "public_shelf_open":true, "notify_file_arrived":true, "update_window":[1,2],
-            "road_open":{"tcp":[8080],"udp":[5353]}
-        }),
-        "/ui/v1/local/settings" => r.json(),
+        "/ui/v1/local/settings" if r.method == Method::GET => {
+            let mut road_open = json!({"tcp":[8080],"udp":[5353]});
+            if let Some(extra) = initial_own_ports.lock().unwrap().clone() {
+                road_open = extra;
+            }
+            json!({
+                "public_shelf_open":true, "notify_file_arrived":true, "update_window":[1,2],
+                "road_open": road_open
+            })
+        }
+        "/ui/v1/local/settings" => {
+            let mut body = r.json();
+            if old_agent.load(Ordering::SeqCst)
+                && let Some(obj) = body["road_open"].as_object_mut()
+            {
+                // Agents <= 0.1.7 silently drop unknown own_tcp / own_udp fields.
+                obj.remove("own_tcp");
+                obj.remove("own_udp");
+            }
+            body
+        }
+        "/ui/v1/phones" if r.method == Method::GET => {
+            let available = phones_available.load(Ordering::SeqCst);
+            let phones = if available {
+                json!([
+                    {
+                        "id": "phone-1a2b",
+                        "name": "我的 iPhone",
+                        "ipv4": "10.88.0.201",
+                        "added_at": 1700000000,
+                        "expires_at": 1715552000,
+                        "state": "ready",
+                        "online": true
+                    },
+                    {
+                        "id": "phone-3c4d",
+                        "name": "备用机",
+                        "ipv4": "10.88.0.202",
+                        "added_at": 1700000000,
+                        "expires_at": 1715552000,
+                        "state": "reimport",
+                        "online": false
+                    },
+                    {
+                        "id": "phone-5e6f",
+                        "name": "旧手机",
+                        "ipv4": "10.88.0.203",
+                        "added_at": 1680000000,
+                        "expires_at": 1695552000,
+                        "state": "expired",
+                        "online": false
+                    }
+                ])
+            } else {
+                json!([])
+            };
+            json!({ "available": available, "phones": phones })
+        }
+        "/ui/v1/phones" if r.method == Method::POST => {
+            let name = r.json()["name"].as_str().unwrap_or_default().to_owned();
+            if name == "fail" {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"code":"conflict","message":"phone limit reached"})),
+                )
+                    .into_response();
+            }
+            let file_name = if name == "badname" {
+                "../escape.toml"
+            } else {
+                "hive-phone-1a2b.toml"
+            };
+            json!({
+                "phone": {
+                    "id": "phone-1a2b",
+                    "name": name,
+                    "ipv4": "10.88.0.201",
+                    "added_at": 1700000000,
+                    "expires_at": 1715552000,
+                    "state": "ready",
+                    "online": false
+                },
+                "file_name": file_name,
+                "config": "instance_name = \"hive-phone\"\ncredential = \"SECRET-CARD-NEVER-PRINT\"\n"
+            })
+        }
+        "/ui/v1/phones/phone-1a2b/renew" if r.method == Method::POST => {
+            json!({
+                "phone": {
+                    "id": "phone-1a2b",
+                    "name": "我的 iPhone",
+                    "ipv4": "10.88.0.201",
+                    "added_at": 1700000000,
+                    "expires_at": 1730000000,
+                    "state": "ready",
+                    "online": false
+                },
+                "file_name": "hive-phone-1a2b.toml",
+                "config": "instance_name = \"hive-phone\"\ncredential = \"RENEWED-CARD-NEVER-PRINT\"\n"
+            })
+        }
+        "/ui/v1/phones/phone-1a2b" if r.method == Method::DELETE => Value::Null,
         "/ui/v1/local/enroll" => {
             // The desk refused this attempt (or, for "stale-code", an earlier one).
             let now = SystemTime::now()
@@ -823,4 +950,225 @@ async fn update_push_handles_local_manifest_canary_wait_replace_json_and_non_htt
         );
         assert!(api.calls.is_empty());
     }
+}
+
+#[tokio::test]
+async fn own_ports_merge_tailremote_clear_and_reject_old_agent() {
+    let mut api = Fake::start().await;
+    let path = "/ui/v1/local/settings";
+
+    // Without own ports, the owner-only line is omitted.
+    let out = api.run(&["settings"], 0).await;
+    api.take(Method::GET, path);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("只给我自己的设备"), "{text}");
+
+    // Merging overlapping ranges and combining with --tailremote on.
+    let out = api
+        .run(
+            &[
+                "settings",
+                "--own-tcp",
+                "8000,7444",
+                "--own-udp",
+                "60000-65535,49152-60001",
+                "--tailremote",
+                "on",
+            ],
+            0,
+        )
+        .await;
+    api.take(Method::GET, path);
+    let body = api.take(Method::PUT, path).json();
+    assert_eq!(
+        body["road_open"],
+        json!({
+            "tcp": [8080],
+            "udp": [5353],
+            "own_tcp": ["7444", "8000"],
+            "own_udp": ["49152-65535"]
+        })
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("只给我自己的设备：TCP 7444,8000  UDP 49152-65535"),
+        "{text}"
+    );
+
+    // --tailremote off strips only tailremote's ports while keeping other own ports.
+    *api.initial_own_ports.lock().unwrap() = Some(json!({
+        "tcp": [8080],
+        "udp": [5353],
+        "own_tcp": ["7444", "8000"],
+        "own_udp": ["40000-65535"]
+    }));
+    api.run(
+        &["settings", "--tailremote", "off", "--public-shelf", "off"],
+        0,
+    )
+    .await;
+    api.take(Method::GET, path);
+    let body = api.take(Method::PUT, path).json();
+    assert_eq!(body["public_shelf_open"], false);
+    assert_eq!(
+        body["road_open"],
+        json!({
+            "tcp": [8080],
+            "udp": [5353],
+            "own_tcp": ["8000"],
+            "own_udp": ["40000-49151"]
+        })
+    );
+
+    // --road-clear clears both public and own ports.
+    api.run(&["settings", "--road-clear"], 0).await;
+    api.take(Method::GET, path);
+    let body = api.take(Method::PUT, path).json();
+    assert_eq!(body["road_open"], json!({"tcp": [], "udp": []}));
+
+    // Old agent (<= 0.1.7) drops own_tcp/own_udp silently: CLI must report an error.
+    api.old_agent.store(true, Ordering::SeqCst);
+    *api.initial_own_ports.lock().unwrap() = None;
+    let out = api.run(&["settings", "--tailremote", "on"], 1).await;
+    api.take(Method::GET, path);
+    api.take(Method::PUT, path);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("本机管家版本太旧，不支持这个设置，请先更新"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn phone_list_add_renew_remove_and_config_safety() {
+    let mut api = Fake::start().await;
+
+    // List phones when available.
+    let out = api.run(&["phone", "list"], 0).await;
+    api.take(Method::GET, "/ui/v1/phones");
+    let table = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        table.contains("phone-1a2b") && table.contains("正常"),
+        "{table}"
+    );
+    assert!(
+        table.contains("phone-3c4d") && table.contains("要重新导入"),
+        "{table}"
+    );
+    assert!(
+        table.contains("phone-5e6f") && table.contains("已到期"),
+        "{table}"
+    );
+
+    // List phones when shared password mode is active.
+    api.phones_available.store(false, Ordering::SeqCst);
+    let out = api.run(&["phone", "list"], 0).await;
+    api.take(Method::GET, "/ui/v1/phones");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains(
+            "现在用的是共享密码，手机只能用过路卡入网；先执行 hive rekey --admission cards"
+        ),
+        "{text}"
+    );
+    api.phones_available.store(true, Ordering::SeqCst);
+
+    // `phone add` writes config to default file_name and never prints config contents.
+    let out = api.run(&["phone", "add", "我的 iPhone"], 0).await;
+    assert_eq!(
+        api.take(Method::POST, "/ui/v1/phones").json(),
+        json!({"name": "我的 iPhone"})
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stdout.contains("hive-phone-1a2b.toml"), "{stdout}");
+    assert!(stdout.contains("外区 Apple ID"), "{stdout}");
+    assert!(stdout.contains("这个文件等于一把钥匙"), "{stdout}");
+    assert!(!stdout.contains("SECRET-CARD-NEVER-PRINT"));
+    assert!(!stderr.contains("SECRET-CARD-NEVER-PRINT"));
+    let written = std::fs::read_to_string(api.dir.path().join("hive-phone-1a2b.toml")).unwrap();
+    assert!(written.contains("SECRET-CARD-NEVER-PRINT"));
+
+    // `--json` output includes phone and path, never `config`.
+    let out = api
+        .run(
+            &["--json", "phone", "add", "第二台", "--out", "second.toml"],
+            0,
+        )
+        .await;
+    api.take(Method::POST, "/ui/v1/phones");
+    assert!(out.stderr.is_empty());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains("SECRET-CARD-NEVER-PRINT"));
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(parsed.get("config").is_none());
+    assert_eq!(parsed["phone"]["id"], "phone-1a2b");
+    assert_eq!(parsed["path"], "second.toml");
+    assert!(
+        std::fs::read_to_string(api.dir.path().join("second.toml"))
+            .unwrap()
+            .contains("SECRET-CARD-NEVER-PRINT")
+    );
+
+    // Existing `--out` file: refuses BEFORE sending any request and preserves existing file.
+    let out = api
+        .run(&["phone", "add", "重复", "--out", "second.toml"], 1)
+        .await;
+    assert!(
+        api.calls.is_empty(),
+        "must not contact desk when file exists"
+    );
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("已存在"), "{err}");
+    assert!(
+        std::fs::read_to_string(api.dir.path().join("second.toml"))
+            .unwrap()
+            .contains("SECRET-CARD-NEVER-PRINT")
+    );
+
+    // Desk failure: leaves no empty file behind.
+    let out = api
+        .run(
+            &["phone", "add", "fail", "--out", "should-not-exist.toml"],
+            1,
+        )
+        .await;
+    api.take(Method::POST, "/ui/v1/phones");
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("phone limit reached")
+    );
+    assert!(!api.dir.path().join("should-not-exist.toml").exists());
+
+    // Unsafe file_name from desk is rejected without writing outside cwd.
+    let out = api.run(&["phone", "add", "badname"], 1).await;
+    api.take(Method::POST, "/ui/v1/phones");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("不安全"), "{err}");
+    assert!(!api.dir.path().join("escape.toml").exists());
+
+    // `phone renew` and `phone remove`.
+    let out = api
+        .run(
+            &["phone", "renew", "phone-1a2b", "--out", "renewed.toml"],
+            0,
+        )
+        .await;
+    api.take(Method::POST, "/ui/v1/phones/phone-1a2b/renew");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains("RENEWED-CARD-NEVER-PRINT"));
+    assert!(
+        std::fs::read_to_string(api.dir.path().join("renewed.toml"))
+            .unwrap()
+            .contains("RENEWED-CARD-NEVER-PRINT")
+    );
+
+    let out = api.run(&["phone", "remove", "phone-1a2b"], 0).await;
+    api.take(Method::DELETE, "/ui/v1/phones/phone-1a2b");
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("phone-1a2b")
+    );
 }
