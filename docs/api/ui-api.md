@@ -50,6 +50,7 @@ Errors: HTTP status + `{"code": ErrorCode, "message": "..."}` (`hive_proto::enve
 | GET | `/devices/{id}/metrics?range=24h\|30d` | `MetricsPoint[]` |
 | GET | `/inbox` | `InboxItem[]` (requests to me; for X viewers also copies of everyone's) |
 | GET | `/holds` | `HeldItem[]`: operations the desk held back for the owner (decision 1). X viewers only (others: 403); oldest first |
+| GET | `/phones` | `PhoneList`: phones joining the road with the official EasyTier app (D-27); `available: false` while shared-password mode is active |
 | GET | `/activity?device=&kind=&before=&limit=` | `ActivityPage` |
 | GET | `/events` | Server-Sent Events, each `data:` is a `UiEvent` JSON |
 
@@ -105,15 +106,23 @@ device relays are sealed end-to-end).
 | POST | `/road/rekey` | `{ "admission"?: "credential" \| "shared" }` → desk result (`null` or `{ "held_id": n }`); 409 with the desk's message when refused (D-24; this device must be A or X) |
 | POST | `/road/fallback` | `{ "mode": "auto" \| "force_on" \| "force_off" }` → desk result; 409 when refused (A or X). `auto` while the standby relay is on in automatic mode: try to do without it now. Browsers send the letter `relay.fallback` |
 | POST | `/road/relays` | `RelayNodesParams` `{ "nodes": [{ "uri", "secure", "enabled", "note" }] }`: the whole new list of public relays → desk result; 409 when refused (A or X). Browsers send the letter `relay.nodes` |
-| GET/PUT | `/local/settings` | `LocalSettings` (`road_open`: extra road ports, D-24; only this device can set them; a change restarts its road for a few seconds) |
+| POST | `/phones` | `PhoneAddParams` `{ "name" }` → `PhoneConfig` (`Cache-Control: no-store`); 409 when refused (A or X, D-27). Response holds the phone's pass card — never logged or audited |
+| POST | `/phones/{id}/renew` | → `PhoneConfig` (`Cache-Control: no-store`); issues a new pass card and voids the old one; 409 when refused (A or X) |
+| DELETE | `/phones/{id}` | → desk result (`Cache-Control: no-store`); removes the phone at once; 409 when refused (A or X) |
+| GET/PUT | `/local/settings` | `LocalSettings` (`road_open`: extra road ports, D-24/D-27; only this device can set them; a change restarts its road for a few seconds) |
 | POST | `/local/update/apply` | → 202 |
 | POST | `/local/road/stop`, `/local/road/start` | → 204 (owner's own machine only) |
 
 `PUT /local/settings` replaces the full settings object. Read it first and preserve unrelated
-fields. `road_open` is `{"tcp":[3389,8080],"udp":[3389]}`; empty lists (or an omitted
-`road_open`) clear all extras. The local agent sorts and deduplicates each list before
-returning it. At most 16 TCP/UDP entries combined, 1–65535; the local API and EasyTier RPC
-ports (`rpc_port` through `rpc_port + 2`) are reserved (422). The peer port stays open.
+fields. `road_open` is `{"tcp":[3389,8080],"udp":[3389],"own_tcp":["7444"],"own_udp":["49152-65535"]}`
+(empty `own_tcp` / `own_udp` are omitted when serialized); empty lists (or an omitted
+`road_open`) clear all extras. `own_tcp` and `own_udp` take port or port-range strings
+(`"7444"`, `"49152-65535"`): the local agent sorts, deduplicates, and joins overlapping
+ranges before returning them. They allow inbound traffic only from pass cards carrying the
+`hive-own` group (D-27) and have no effect in shared-password mode. At most 16 entries
+combined across `tcp`, `udp`, `own_tcp`, and `own_udp` (each range counts as one), ports
+1–65535; the local API and EasyTier RPC ports (`rpc_port` through `rpc_port + 2`) are
+reserved on TCP (422). The peer port stays open.
 
 Only the local bearer-token API can change these lists. A change is audited as `road_ports`
 and restarts only this device's main network; a deliberately stopped road stays stopped.

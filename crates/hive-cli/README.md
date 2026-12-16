@@ -110,7 +110,14 @@ hive held drop 1                        # 不放行（丢弃）编号 #1 的操�
 hive c add --name "工作机"               # 管理端创建专线，得到 HIVEC1 码
 hive c list
 hive c remove c07
+hive phone list                         # 查看通过官方 EasyTier App 入网的手机（总管或本人设备可用）
+hive phone add "我的 iPhone"             # 添加手机并保存配置文件到当前目录
+hive phone add "我的 iPhone" --out ./iphone.toml
+hive phone renew phone-1a2b             # 重新生成手机配置文件（旧卡立刻失效）
+hive phone remove phone-1a2b            # 移除手机，它马上连不上
 ```
+
+`phone` 命令仅在过路卡模式（安全模式）下可用；共享密码模式下需先执行 `hive rekey --admission cards`。`phone add` / `phone renew` 写出的配置文件包含手机的过路卡，等于一把钥匙，不会打印到屏幕或 `--json` 输出里，也不会覆盖已有文件（Unix 权限 0600）；导入手机后请删除该文件，不要发给别人。
 
 `invite` 的角色可选 `X`、`B`、`D`、`S`。有效期默认 24 小时，只能是整小时，最长 30 天。`web unban` 至少给 IP 或浏览器指纹中的一项。`revoke` 吊销设备工牌，和 `revoke-grant` 收回临时授权不是一回事。`update push` 仅总管 A 可用：必须指定 `--canary`（可多次），之后按“金丝雀 → 25% → 全部”分批，每批健康满 `--wait`（默认 `30m`）再推下一批，最后一批同时计划交给所有在用专线设备的上级转交（上级离线或还没报上专线时，等它报上来再转交）；有推送还没走完时要加 `--replace` 才能替换。新管家确认健康后，如果本机装过 `hive` 命令行且清单里带了对应平台的包，会自动把命令行同步到同一版本（包括用户设备 X；专线设备 C 暂不自动更新命令行）。全网操作不是演示，请勿随意试跑。
 
@@ -125,14 +132,17 @@ hive settings --public-shelf off        # 关闭免申请访问公共文件夹
 hive settings --public-shelf on
 hive settings --road-tcp 3389,8080 --road-udp 3389
 hive settings --road-tcp 3389           # 替换 TCP 清单，保留 UDP 清单
-hive settings --road-clear              # 关闭全部额外端口，保留管家端口
+hive settings --own-tcp 7444 --own-udp 49152-65535  # 只给自己设备开放的端口或端口段
+hive settings --tailremote on           # 一键开启 tailremote 所需端口（仅自己设备：TCP 7444、UDP 49152-65535）
+hive settings --tailremote off          # 去掉 tailremote 的这两段端口，保留其他设置
+hive settings --road-clear              # 关闭全部额外端口（含只给自己设备开的），保留管家端口
 hive road stop                          # 只停本机道路
 hive road start
 ```
 
 `meta` 可以只改一项。头像需要 PNG，转成可传输的文字后连同前缀不超过 96 KB。修改公共文件夹开关会保留其他设置。
 
-`hive settings` 显示当前额外开放的端口。只能在本机改，只影响主网，不影响专线和备用中继。改动会让本机主网短暂断开几秒，正在传的文件或远程会话可能中断。相同清单不重启。TCP 和 UDP 去重后合计最多 16 项，范围 1–65535，不能填本机接口或 EasyTier 管理端口。
+`hive settings` 显示当前额外开放的端口。只能在本机改，只影响主网，不影响专线和备用中继。改动会让本机主网短暂断开几秒，正在传的文件或远程会话可能中断。相同清单不重启。普通端口与仅自己设备的端口/端口段去重合并后合计最多 16 项（一个端口段算一项），范围 1–65535，TCP 不能填本机接口或 EasyTier 管理端口。`--own-tcp` / `--own-udp` 仅对带 `hive-own` 组的过路卡放行，共享密码模式下不起作用；`--tailremote on|off` 可与其他选项一起使用。
 
 **开放前请确认服务本身有访问保护。** 主网里的其他设备都能连接这些端口；没有虚拟网卡时，连只监听 `127.0.0.1` 的服务也会开放。变更会记入本机审计，并随心跳上报端口清单。
 
