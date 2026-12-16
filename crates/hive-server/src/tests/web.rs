@@ -5,7 +5,7 @@ use hive_crypto::{
     sha256_hex,
 };
 use hive_proto::{
-    SignatureBytes, Signed, SignedType,
+    Nonce, SignatureBytes, Signed, SignedType,
     envelope::{Envelope, Reply, WebInviteResult, WebUnbanParams},
     invite::WebInvite,
     signed::signing_input,
@@ -187,6 +187,7 @@ async fn browser_approval_bans_and_unban() {
     let me: Viewer = body(l.request("@me", None, cookie).await).await;
     assert!(me.can_sign);
     relay_files(&l, &mut ws, &sk, &key, cookie).await;
+    phone_from_the_browser(&l, &sk, &key, cookie).await;
     req.login_token = "wrong".into();
     for _ in 0..3 {
         assert_eq!(
@@ -230,6 +231,69 @@ async fn browser_approval_bans_and_unban() {
     assert_eq!(login(&l, &sk, &key, "1357").await.status(), 200);
 }
 
+/// A letter signed by the browser `id`.
+fn browser_letter(
+    (sk, key): (&SigningKey, &PublicKey),
+    chain: &BadgeChain,
+    id: &DeviceId,
+    to: Recipient,
+    action: Action,
+    params: Value,
+    body_sha256: Option<String>,
+) -> (Nonce, Letter) {
+    let env = Envelope {
+        v: 1,
+        id: new_nonce(),
+        from: id.clone(),
+        to,
+        action,
+        params,
+        issued_at: now(),
+        expires_at: now() + 60,
+        grant: None,
+        body_sha256,
+    };
+    let raw = serde_json::to_vec(&env).unwrap();
+    let sig: Signature = sk.sign(&signing_input(Envelope::DOMAIN, &raw));
+    let letter = Letter {
+        chain: chain.clone(),
+        envelope: Signed::from_parts(&raw, key.clone(), SignatureBytes(sig.to_bytes().to_vec())),
+    };
+    (env.id, letter)
+}
+
+/// The owner's phone browser can fetch the phone's own config file.
+async fn phone_from_the_browser(l: &Lab, sk: &SigningKey, key: &PublicKey, cookie: &str) {
+    let id: DeviceId = "browser".parse().unwrap();
+    let chain = l.device(&id).await.chain;
+    let (env_id, letter) = browser_letter(
+        (sk, key),
+        &chain,
+        &id,
+        Recipient::Server,
+        Action::PhoneAdd,
+        json!({"name":"iPhone"}),
+        None,
+    );
+    let submit = json!({"letter":letter,"wait_ms":3000});
+    let response = l.request("@letters", Some(submit.clone()), cookie).await;
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let reply: DeskReply = body(response).await;
+    assert!(reply.ok && reply.in_reply_to == env_id);
+    let made: hive_proto::envelope::PhoneConfig = serde_json::from_value(reply.result).unwrap();
+    assert!(made.config.contains("local_private_key"));
+    // Not twice, and not without a session.
+    assert_ne!(
+        l.request("@letters", Some(submit.clone()), cookie)
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(l.request("@letters", Some(submit), "").await.status(), 401);
+    let list: hive_proto::ui::PhoneList = body(l.request("@phones", None, cookie).await).await;
+    assert_eq!(list.phones.len(), 1);
+}
+
 async fn relay_files(l: &Lab, ws: &mut Socket, sk: &SigningKey, key: &PublicKey, cookie: &str) {
     let id: DeviceId = "browser".parse().unwrap();
     let chain = l.device(&id).await.chain;
@@ -237,28 +301,15 @@ async fn relay_files(l: &Lab, ws: &mut Socket, sk: &SigningKey, key: &PublicKey,
     let hash = sha256_hex(bytes);
     for action in [Action::FilesPut, Action::FilesGet] {
         let put = action == Action::FilesPut;
-        let env = Envelope {
-            v: 1,
-            id: new_nonce(),
-            from: id.clone(),
-            to: Recipient::Device(l.a.id().clone()),
+        let (env_id, letter) = browser_letter(
+            (sk, key),
+            &chain,
+            &id,
+            Recipient::Device(l.a.id().clone()),
             action,
-            params: json!({"folder":{"kind":"public"},"path":"test","size":bytes.len(),"sha256":hash}),
-            issued_at: now(),
-            expires_at: now() + 60,
-            grant: None,
-            body_sha256: put.then(|| hash.clone()),
-        };
-        let raw = serde_json::to_vec(&env).unwrap();
-        let sig: Signature = sk.sign(&signing_input(Envelope::DOMAIN, &raw));
-        let letter = Letter {
-            chain: chain.clone(),
-            envelope: Signed::from_parts(
-                &raw,
-                key.clone(),
-                SignatureBytes(sig.to_bytes().to_vec()),
-            ),
-        };
+            json!({"folder":{"kind":"public"},"path":"test","size":bytes.len(),"sha256":hash}),
+            put.then(|| hash.clone()),
+        );
         let submit = json!({"letter":letter,"wait_ms":3000});
         let request = async {
             if put {
@@ -286,7 +337,7 @@ async fn relay_files(l: &Lab, ws: &mut Socket, sk: &SigningKey, key: &PublicKey,
             assert_eq!(body_b64, put.then(|| STANDARD.encode(bytes)));
             let reply =
                 l.a.writer()
-                    .reply(&id, &env.id, Ok(json!({"size":bytes.len()})), now());
+                    .reply(&id, &env_id, Ok(json!({"size":bytes.len()})), now());
             send(
                 ws,
                 D::Reply {
@@ -302,7 +353,7 @@ async fn relay_files(l: &Lab, ws: &mut Socket, sk: &SigningKey, key: &PublicKey,
         if put {
             let reply: Signed<Reply> = body(response).await;
             assert!(
-                hive_crypto::verify_reply(&reply, &l.a.key.public(), &env.id)
+                hive_crypto::verify_reply(&reply, &l.a.key.public(), &env_id)
                     .unwrap()
                     .ok
             );

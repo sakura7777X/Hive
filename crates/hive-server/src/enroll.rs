@@ -251,6 +251,7 @@ pub async fn issue(
     let key = id.clone();
     let chain_check = chain.clone();
     app.provision(
+        false,
         move |ctx| {
             ctx.app.current(&a.device_id, &tx)?;
             let e = Entry::load(ctx, &key)?;

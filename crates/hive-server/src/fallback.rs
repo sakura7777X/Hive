@@ -8,7 +8,8 @@
 //! - **On**: two online devices of the main network cannot reach each other for
 //!   `FALLBACK_ON_AFTER_SECS`, or a B cannot reach its recently seen C for
 //!   `FALLBACK_LINE_ON_AFTER_SECS`. This covers "the public relays are all down" and the
-//!   messier "A reaches relay 1, B only reaches relay 2" alike.
+//!   messier "A reaches relay 1, B only reaches relay 2" alike. A connected phone (D-27) that
+//!   one of the owner's computers cannot reach counts like a device.
 //! - **Off**: after `wait` (10 min, doubled after each failed try, at most 4 h), and only
 //!   when nothing is unreachable and the reports say every pair would still be connected
 //!   without the standby relay ([`holds_without_relay`]). If anything becomes unreachable
@@ -180,6 +181,24 @@ fn reaches(a: &Device, b: &Device, net_id: &str) -> bool {
     peer(a, b, net_id).is_some_and(|p| p.path != PathKind::Unreachable)
 }
 
+/// The best way `a` reports to the phone `id`. It is only known by what others report.
+fn way_to_phone<'a>(a: &'a Device, id: &DeviceId) -> Option<&'a PathKind> {
+    net(a, "main")?
+        .peers
+        .iter()
+        .filter(|p| p.device.as_ref() == Some(id))
+        .map(|p| &p.path)
+        .min_by_key(|p| crate::network::rank(p))
+}
+
+/// Is this phone connected to the road? The VPS decides: every phone lists its main node
+/// first, and the others can keep a route to a phone that has left.
+pub fn phone_is_on(id: &DeviceId, online: &[&Device]) -> bool {
+    online
+        .iter()
+        .any(|d| d.badge.role == Role::S && way_to_phone(d, id) == Some(&PathKind::Direct))
+}
+
 /// One device as the connectivity check sees it.
 #[derive(Debug)]
 pub struct Node {
@@ -220,13 +239,42 @@ impl Node {
     }
 }
 
+impl Node {
+    /// A phone, pieced together from the ways the devices have to it. "Through device B" says
+    /// nothing about how B reaches it; B's own report does.
+    fn of_phone(id: &DeviceId, online: &[&Device]) -> Self {
+        let (mut relays, mut direct) = (vec![], vec![]);
+        for d in online {
+            match way_to_phone(d, id) {
+                Some(PathKind::Direct) => direct.push(d.id().to_string()),
+                Some(PathKind::PublicRelay { node, .. }) => relays.push(node.clone()),
+                _ => {}
+            }
+        }
+        Self {
+            id: id.to_string(),
+            bridge: false,
+            relays,
+            direct,
+        }
+    }
+}
+
 /// Would every pair of `nodes` still be connected if the standby relay went away?
-///
-/// Nodes are devices and the public relays they report; traffic may pass through a public
-/// relay or a bridging device, never through anything else (an X does not relay; the VPS's
-/// main node never carries data). It is an estimate from the reports — a public relay can
-/// accept us and still drop our data — which is why switching off is a probe.
 pub fn holds_without_relay(nodes: &[Node]) -> bool {
+    nodes.iter().all(|start| {
+        let seen = reached_from(nodes, &start.id);
+        nodes.iter().all(|n| seen.contains(&format!("d:{}", n.id)))
+    })
+}
+
+/// What `start` still reaches without the standby relay.
+///
+/// Nodes are devices (`d:`) and the public relays they report (`r:`); traffic may pass
+/// through a public relay or a bridging device, never through anything else (an X does not
+/// relay; the VPS's main node never carries data). It is an estimate from the reports — a
+/// public relay can accept us and still drop our data — which is why switching off is a probe.
+fn reached_from(nodes: &[Node], start: &str) -> HashSet<String> {
     let mut adj: HashMap<String, HashSet<String>> = HashMap::new();
     let mut link = |a: String, b: String| {
         adj.entry(a.clone()).or_default().insert(b.clone());
@@ -246,23 +294,21 @@ pub fn holds_without_relay(nodes: &[Node]) -> bool {
         .filter(|n| n.bridge)
         .map(|n| format!("d:{}", n.id))
         .collect();
-    nodes.iter().all(|start| {
-        let from = format!("d:{}", start.id);
-        let mut seen = HashSet::from([from.clone()]);
-        let mut queue = VecDeque::from([from.clone()]);
-        while let Some(at) = queue.pop_front() {
-            let passable = at == from || at.starts_with("r:") || bridges.contains(&at);
-            if !passable {
-                continue;
-            }
-            for next in adj.get(&at).into_iter().flatten() {
-                if seen.insert(next.clone()) {
-                    queue.push_back(next.clone());
-                }
+    let from = format!("d:{start}");
+    let mut seen = HashSet::from([from.clone()]);
+    let mut queue = VecDeque::from([from.clone()]);
+    while let Some(at) = queue.pop_front() {
+        let passable = at == from || at.starts_with("r:") || bridges.contains(&at);
+        if !passable {
+            continue;
+        }
+        for next in adj.get(&at).into_iter().flatten() {
+            if seen.insert(next.clone()) {
+                queue.push_back(next.clone());
             }
         }
-        nodes.iter().all(|n| seen.contains(&format!("d:{}", n.id)))
-    })
+    }
+    seen
 }
 
 pub(crate) fn observe(ctx: &Ctx, t: i64) -> Result<Observation> {
@@ -333,11 +379,35 @@ pub(crate) fn observe(ctx: &Ctx, t: i64) -> Result<Observation> {
         nc.bridge = false;
         lines_hold &= holds_without_relay(&[nb, nc]);
     }
-    let main: Vec<Node> = online.iter().map(|d| Node::of(d, "main")).collect();
+    let mut main: Vec<Node> = online.iter().map(|d| Node::of(d, "main")).collect();
+    let devices_hold = holds_without_relay(&main);
+    // Phones only matter to the owner's computers; they need not reach everybody.
+    let mut phones_hold = true;
+    let computers = || online.iter().filter(|d| d.badge.role == Role::X);
+    for p in crate::phone::list(ctx.db)? {
+        if !phone_is_on(&p.id, &online) {
+            continue;
+        }
+        for x in computers() {
+            if way_to_phone(x, &p.id).is_none_or(|w| *w == PathKind::Unreachable) {
+                obs.unreachable.insert(
+                    format!("{} ↔ {}", x.id(), p.id),
+                    (
+                        FALLBACK_ON_AFTER_SECS,
+                        format!("{} 和手机 {} 互相连不上", name(x), p.name),
+                    ),
+                );
+            }
+        }
+        main.push(Node::of_phone(&p.id, &online));
+        let seen = reached_from(&main, p.id.as_str());
+        phones_hold &= computers().all(|x| seen.contains(&format!("d:{}", x.id())));
+        main.pop();
+    }
     // Right after a desk restart nobody has reported yet: no reports is no evidence that
     // the network holds together (review F-08).
     let settled = t - ctx.app.started_at >= FALLBACK_RESTART_GRACE_SECS;
-    obs.holds_without_relay = settled && lines_hold && holds_without_relay(&main);
+    obs.holds_without_relay = settled && lines_hold && devices_hold && phones_hold;
     Ok(obs)
 }
 

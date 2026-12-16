@@ -719,7 +719,8 @@ mod tests {
         let id = agent.identity().unwrap().device_id;
         let host = id.as_str();
         let road = &agent.road;
-        let main = crate::lifecycle_tests::main_road(1);
+        let mut main = crate::lifecycle_tests::main_road(1);
+        main.secure_mode = true;
         let mut line = crate::lifecycle_tests::main_road(1);
         line.id = "cline:child".into();
         line.kind = NetKind::CLine {
@@ -735,9 +736,16 @@ mod tests {
         settings.road_open = OpenPorts {
             tcp: vec![8080, 3389, 3389],
             udp: vec![3389],
+            own_tcp: vec!["7444".parse().unwrap()],
+            own_udp: vec![
+                "60000-65535".parse().unwrap(),
+                "49152-60001".parse().unwrap(),
+            ],
         };
         let saved = agent.set_settings(settings.clone()).await.unwrap();
         assert_eq!(saved.road_open.tcp, [3389, 8080]);
+        assert_eq!(saved.road_open.own_tcp, ["7444".parse().unwrap()]);
+        assert_eq!(saved.road_open.own_udp, ["49152-65535".parse().unwrap()]);
         let changed = watch(Process::Own);
         assert!(!own.same_channel(&changed));
         assert!(lines.same_channel(&watch(Process::Lines)));
@@ -749,6 +757,9 @@ mod tests {
                 .contains(r#"tcp_whitelist = ["3389", "7443", "8080"]"#)
         );
         assert!(rendered.toml.contains(r#"udp_whitelist = ["9", "3389"]"#));
+        assert!(rendered.toml.contains(r#"name = "hive_own""#));
+        assert!(rendered.toml.contains(r#"ports = ["7444"]"#));
+        assert!(rendered.toml.contains(r#"ports = ["49152-65535"]"#));
         for p in [Process::Lines, Process::Relay] {
             assert!(road.config_for(p, host).options.open.is_empty());
         }
@@ -761,7 +772,10 @@ mod tests {
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].kind, AuditKind::RoadPorts);
         assert_eq!(audit[0].actor.as_ref(), Some(&id));
-        assert_eq!(audit[0].summary, "road ports: tcp 3389,8080 udp 3389");
+        assert_eq!(
+            audit[0].summary,
+            "road ports: tcp 3389,8080 udp 3389 own-tcp 7444 own-udp 49152-65535"
+        );
         // What the next start reads back, as `Agent::open` does (a second agent cannot
         // open the state while this one keeps it): the same ports, and none once the
         // local port moves onto one of them.

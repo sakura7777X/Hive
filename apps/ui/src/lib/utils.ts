@@ -1,5 +1,6 @@
 import { type ClassValue, clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
+import type { OpenPorts } from "../api/types";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -148,19 +149,44 @@ export function hueOf(id: string): number {
 }
 
 /** Extra ports a device opened on the road (D-24); by default only Hive's own port is open. */
-export function portsText(p?: { tcp: number[]; udp: number[] } | null): string {
-  const parts = [p?.tcp.length ? `TCP ${p.tcp.join("、")}` : "", p?.udp.length ? `UDP ${p.udp.join("、")}` : ""].filter(Boolean);
-  return parts.length ? parts.join(" · ") : "只开放 Hive";
+export function portsText(p?: OpenPorts | null): string {
+  const list = (tcp: unknown[] = [], udp: unknown[] = []) => [tcp.length ? `TCP ${tcp.join("、")}` : "", udp.length ? `UDP ${udp.join("、")}` : ""].filter(Boolean).join(" · ");
+  const all = list(p?.tcp, p?.udp);
+  const own = list(p?.own_tcp, p?.own_udp);
+  return [all, own && `只给自己的设备：${own}`].filter(Boolean).join("；") || "只开放 Hive";
 }
+
+const words = (text: string) => text.split(/[\s,，、;；]+/).filter(Boolean);
+const short = (s: string) => (s.length > 12 ? `${s.slice(0, 12)}…` : s);
+const isPort = (s: string) => /^\d+$/.test(s) && Number(s) >= 1 && Number(s) <= 65535;
 
 /** "3389, 5900 8080" → sorted unique ports, or an error in plain words. */
 export function parsePorts(text: string): { ports: number[] } | { error: string } {
-  const parts = text.split(/[\s,，、;；]+/).filter(Boolean);
-  const out = new Set<number>();
-  for (const p of parts) {
-    const n = Number(p);
-    if (!/^\d+$/.test(p) || n < 1 || n > 65535) return { error: `“${p.length > 12 ? `${p.slice(0, 12)}…` : p}”不是 1 到 65535 之间的端口号` };
-    out.add(n);
+  const bad = words(text).find((p) => !isPort(p));
+  if (bad) return { error: `“${short(bad)}”不是 1 到 65535 之间的端口号` };
+  return { ports: [...new Set(words(text).map(Number))].sort((a, b) => a - b) };
+}
+
+/** "7444, 49152-65535" → ports and ranges as the agent takes them, or an error in plain words. */
+export function parseRanges(text: string): { ranges: string[] } | { error: string } {
+  const out = new Set<string>();
+  // "49152 - 65535" and the other dashes people type are ranges too.
+  for (const part of words(text.replace(/\s*[-–—~～]\s*/g, "-"))) {
+    const ends = part.split("-");
+    if (ends.length > 2 || !ends.every(isPort) || Number(ends[0]) > Number(ends[ends.length - 1])) {
+      return { error: `“${short(part)}”看不懂，要写成 7444 或 49152-65535` };
+    }
+    out.add([...new Set(ends.map(Number))].join("-"));
   }
-  return { ports: [...out].sort((a, b) => a - b) };
+  return { ranges: [...out] };
+}
+
+/** Hand a file to the browser's own download. */
+export function saveBlob(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }

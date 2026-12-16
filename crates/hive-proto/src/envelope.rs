@@ -91,6 +91,14 @@ pub enum Action {
     /// The owner releases a high-risk operation the desk held back (rate limit, plan §5.6).
     #[serde(rename = "held.release")]
     HeldRelease,
+    /// A phone with the official EasyTier app joins the road with its own pass card (A or X,
+    /// decision D-27). `phone.renew` gives it a new card and voids the old one.
+    #[serde(rename = "phone.add")]
+    PhoneAdd,
+    #[serde(rename = "phone.renew")]
+    PhoneRenew,
+    #[serde(rename = "phone.remove")]
+    PhoneRemove,
 }
 
 impl Action {
@@ -123,7 +131,10 @@ impl Action {
             | Action::RelayFallback
             | Action::RelayNodes
             | Action::RoadRekey
-            | Action::HeldRelease => return None,
+            | Action::HeldRelease
+            | Action::PhoneAdd
+            | Action::PhoneRenew
+            | Action::PhoneRemove => return None,
         })
     }
 
@@ -147,6 +158,9 @@ impl Action {
                 | Action::RelayNodes
                 | Action::RoadRekey
                 | Action::HeldRelease
+                | Action::PhoneAdd
+                | Action::PhoneRenew
+                | Action::PhoneRemove
         )
     }
 }
@@ -322,6 +336,38 @@ pub struct RelayFallbackParams {
 pub struct RoadRekeyParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<crate::net::RoadAdmission>,
+}
+
+/// `phone.add` (A or X → desk): let a phone join the road. Answered with [`PhoneConfig`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneAddParams {
+    /// Shown in the list, 1–32 characters.
+    pub name: String,
+}
+
+/// `phone.renew` (answered with a new [`PhoneConfig`]; the old card stops working at once) and
+/// `phone.remove` (no result).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneParams {
+    pub phone: DeviceId,
+}
+
+/// The file to import into the EasyTier app. It holds the phone's pass card, so it is a key:
+/// never logged, never stored by the desk (a lost file means `phone.renew`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneConfig {
+    pub phone: crate::ui::PhoneView,
+    /// Suggested file name, e.g. `hive-phone-1a2b.toml`.
+    pub file_name: String,
+    pub config: String,
+}
+
+impl std::fmt::Debug for PhoneConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhoneConfig")
+            .field("phone", &self.phone)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `invite.register` (A → desk): park an invite so the new device can enroll.

@@ -5,6 +5,7 @@
 import { ApiError, type Backend, type Decision, type GrantInput, type LocalApi, type MetaPatch, type RekeyAnswer } from "../api/backend";
 import { demoFallback, demoNetwork } from "./demo-network";
 import { COMPACT_VIEWER, demoCompactLocal, demoEnrollLocal } from "./demo-entry";
+import { DemoPhones } from "./demo-phones";
 import type {
   ActivityPage,
   AuditEvent,
@@ -172,7 +173,7 @@ function makeWorstDevices(): DeviceView[] {
     ),
     at(5, {
       // Every extra port a device may open (16), TCP and UDP.
-      open_ports: { tcp: [22, 80, 443, 3000, 3389, 5432, 5900, 6379, 8000, 8080, 8443, 9000], udp: [53, 3389, 51820, 65535] },
+      open_ports: { tcp: [22, 80, 443, 3000, 3389, 5432, 5900, 6379, 8000, 8080, 8443, 9000], udp: [53, 3389, 51820, 65535], own_tcp: ["7444"], own_udp: ["49152-65535"] },
       metrics: {
         ...base[5].metrics!,
         cpu_pct: 100,
@@ -517,6 +518,7 @@ export class DemoBackend implements Backend {
   private road: RoadOverview;
   private heldItems: HeldItem[];
   private activityEvents: AuditEvent[];
+  private phoneBook: DemoPhones;
 
   /** `enrolling`: this computer has not joined yet (the desktop enroll screen). `compact`: the
    * three-page app of a computer on a private line. */
@@ -526,7 +528,8 @@ export class DemoBackend implements Backend {
     this.road = makeRoad(data);
     this.heldItems = makeHolds(data);
     this.activityEvents = makeActivity(data);
-    if (data === "worst") this.settingsValue = { ...this.settingsValue, road_open: { tcp: [3389, 5900], udp: [3389] } };
+    this.phoneBook = new DemoPhones(data, () => this.road.admission === "credential");
+    if (data === "worst") this.settingsValue = { ...this.settingsValue, road_open: { tcp: [3389, 5900], udp: [3389], own_tcp: ["7444"], own_udp: ["49152-65535"] } };
     if (opts.enrolling) this.local = demoEnrollLocal(this.local, data);
     if (opts.compact) this.local = demoCompactLocal(this.local, data);
   }
@@ -606,6 +609,10 @@ export class DemoBackend implements Backend {
   setRelays = async (nodes: RelayConfig[]) => {
     this.relays = nodes;
   };
+  phones = () => this.delay(this.phoneBook.all());
+  addPhone = (name: string) => this.delay(this.phoneBook.add(name), 600);
+  renewPhone = (id: string) => this.delay(this.phoneBook.renew(id), 600);
+  removePhone = async (id: string) => this.phoneBook.remove(id);
   devices = () => this.delay(this.devs);
   device = (id: string) => {
     const d = this.devs.find((x) => x.device_id === id);

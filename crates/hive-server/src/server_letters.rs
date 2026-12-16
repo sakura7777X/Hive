@@ -3,7 +3,7 @@ use crate::{
     fallback,
     holds::{self, Outcome},
     http::Fault,
-    rekey, relay_nodes, rollout,
+    phone, rekey, relay_nodes, rollout,
     roster::{self, Device},
     state::Ctx,
     web_auth,
@@ -171,6 +171,9 @@ pub fn execute(ctx: &mut Ctx, opened: OpenedLetter) -> Result<DeskReply> {
         }
         (Action::RoadRekey, Role::A | Role::X) => {
             outcome = rekey::request(ctx, id, from_value(opened.envelope.params)?, Some(&env_id))?;
+        }
+        (Action::PhoneRemove, Role::A | Role::X) => {
+            phone::remove(ctx, id, from_value(opened.envelope.params)?)?
         }
         (Action::HeldRelease, Role::X) => {
             outcome = holds::release(ctx, id, from_value(opened.envelope.params)?)?

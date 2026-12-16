@@ -34,6 +34,12 @@ pub const CREDENTIAL_RENEW_BEFORE_SECS: i64 = 15 * 86_400;
 /// Default road credential lifetime.
 pub const CREDENTIAL_TTL_SECS: i64 = 30 * 86_400;
 
+/// A phone's card: long, because changing it means importing a file by hand (D-27).
+pub const PHONE_CARD_TTL_SECS: i64 = 180 * 86_400;
+/// The owner is reminded this long before a phone's card runs out.
+pub const PHONE_WARN_BEFORE_SECS: i64 = 14 * 86_400;
+pub const PHONES_MAX: usize = 10;
+
 /// Plaintext file bytes. Browser multipart transfers use this raw limit directly.
 pub const RELAY_FILE_MAX: u64 = 50 * 1024 * 1024;
 /// Compact SealedFile JSON: field syntax, canonical X25519 key, nonce, hex hash,

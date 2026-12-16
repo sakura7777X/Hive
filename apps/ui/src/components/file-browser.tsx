@@ -8,17 +8,8 @@ import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { useAction, useBackend } from "../api/hooks";
 import type { DeviceView, FileEntry, FolderRef } from "../api/types";
-import { cn, formatBytes, timeAgo } from "../lib/utils";
+import { cn, formatBytes, saveBlob, timeAgo } from "../lib/utils";
 import { Button, Card, Empty, Skeleton, Tip } from "./ui/primitives";
-
-function saveBlob(blob: Blob, name: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
-}
 
 const FOLDER_NAME: Record<FolderRef["kind"], string> = {
   public: "公共文件夹",

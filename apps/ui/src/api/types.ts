@@ -108,6 +108,33 @@ export type RoadAdmission = "credential" | "shared";
 export interface OpenPorts {
   tcp: number[];
   udp: number[];
+  /** Ports or ranges ("49152-65535") only the owner's own devices may reach (D-27). */
+  own_tcp?: string[];
+  own_udp?: string[];
+}
+
+/** D-27: a phone joins with the official EasyTier app and a pass card of its own. */
+export interface PhoneView {
+  id: string;
+  name: string;
+  ipv4: string;
+  added_at: UnixTime;
+  expires_at: UnixTime;
+  state: "ready" | "reimport" | "expired";
+  online: boolean;
+}
+
+export interface PhoneList {
+  /** False with the shared password: phones only join with a pass card. */
+  available: boolean;
+  phones: PhoneView[];
+}
+
+/** `config` holds the pass card: whoever has the file can join. */
+export interface PhoneConfig {
+  phone: PhoneView;
+  file_name: string;
+  config: string;
 }
 
 export interface RoadJoin {

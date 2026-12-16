@@ -14,7 +14,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use hive_proto::net::{NetKind, NetworkAssignment, OpenPorts, RelayData, RoadAuth};
+use hive_proto::net::{NetKind, NetworkAssignment, OWN_GROUP, OpenPorts, RelayData, RoadAuth};
 use zeroize::Zeroizing;
 
 use crate::EtError;
@@ -192,7 +192,7 @@ fn env_key(prefix: &str, instance: &str) -> String {
 }
 
 /// TOML basic string with escaping.
-fn q(s: &str) -> String {
+pub(crate) fn q(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -212,7 +212,7 @@ fn q(s: &str) -> String {
     out
 }
 
-fn q_list<I: IntoIterator<Item = String>>(items: I) -> String {
+pub(crate) fn q_list<I: IntoIterator<Item = String>>(items: I) -> String {
     let v: Vec<String> = items.into_iter().map(|s| q(&s)).collect();
     format!("[{}]", v.join(", "))
 }
@@ -230,7 +230,7 @@ pub fn credential_file_name(instance: &str, generation: u64) -> String {
 }
 
 /// `10.88.0.5/24` → `10.88.0.0/24`.
-fn subnet_of(ipv4: &str) -> Option<String> {
+pub(crate) fn subnet_of(ipv4: &str) -> Option<String> {
     let (ip, len) = ipv4.split_once('/')?;
     let ip: std::net::Ipv4Addr = ip.parse().ok()?;
     let len: u32 = len.parse().ok().filter(|l| *l <= 32)?;
@@ -249,18 +249,20 @@ fn ports(base: &[u16], extra: &[u16]) -> Vec<u16> {
     v
 }
 
+pub(crate) fn is_network_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 fn is_placeholder_safe(secret: &str) -> bool {
     !secret.is_empty() && secret.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 /// Render one assignment.
 pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork, EtError> {
-    if a.network_name.is_empty()
-        || !a
-            .network_name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+    if !is_network_name(&a.network_name) {
         return Err(EtError::InvalidAssignment(
             "network name must be [A-Za-z0-9_-]".into(),
         ));
@@ -427,6 +429,44 @@ pub fn render(a: &NetworkAssignment, o: &NodeOptions) -> Result<RenderedNetwork,
     }
     if o.disable_p2p {
         let _ = writeln!(t, "disable_p2p = true");
+    }
+
+    // ---- owner-only ports (D-27): EasyTier places user chains before its whitelist chain
+    if main && a.secure_mode && (!open.own_tcp.is_empty() || !open.own_udp.is_empty()) {
+        let _ = writeln!(t, "\n[[acl.acl_v1.chains]]");
+        let _ = writeln!(t, "name = \"hive_own\"");
+        let _ = writeln!(t, "chain_type = 1");
+        let _ = writeln!(t, "enabled = true");
+        let _ = writeln!(t, "default_action = 1");
+        if !open.own_tcp.is_empty() {
+            let _ = writeln!(t, "\n[[acl.acl_v1.chains.rules]]");
+            let _ = writeln!(t, "name = \"own_tcp\"");
+            let _ = writeln!(t, "priority = 2000");
+            let _ = writeln!(t, "enabled = true");
+            let _ = writeln!(t, "protocol = 1");
+            let _ = writeln!(
+                t,
+                "ports = {}",
+                q_list(open.own_tcp.iter().map(ToString::to_string))
+            );
+            let _ = writeln!(t, "source_groups = {}", q_list([OWN_GROUP.to_string()]));
+            let _ = writeln!(t, "action = 1");
+            let _ = writeln!(t, "stateful = true");
+        }
+        if !open.own_udp.is_empty() {
+            let _ = writeln!(t, "\n[[acl.acl_v1.chains.rules]]");
+            let _ = writeln!(t, "name = \"own_udp\"");
+            let _ = writeln!(t, "priority = 2000");
+            let _ = writeln!(t, "enabled = true");
+            let _ = writeln!(t, "protocol = 2");
+            let _ = writeln!(
+                t,
+                "ports = {}",
+                q_list(open.own_udp.iter().map(ToString::to_string))
+            );
+            let _ = writeln!(t, "source_groups = {}", q_list([OWN_GROUP.to_string()]));
+            let _ = writeln!(t, "action = 1");
+        }
     }
 
     Ok(RenderedNetwork {
@@ -617,6 +657,7 @@ mod tests {
         o.open = OpenPorts {
             tcp: vec![3389, 7443],
             udp: vec![3389],
+            ..Default::default()
         };
         let r = render(&main_member(), &o).unwrap();
         assert!(r.toml.contains("tcp_whitelist = [\"3389\", \"7443\"]"));
@@ -828,5 +869,133 @@ mod tests {
     fn toml_escaping() {
         assert_eq!(q("a\"b\\c"), "\"a\\\"b\\\\c\"");
         assert_eq!(q("line\nnext"), "\"line\\nnext\"");
+    }
+
+    #[test]
+    fn owner_only_ports_render_acl_chain_only_on_secure_main_network() {
+        let base_opts = NodeOptions::new("x1-0001", false, 7443);
+        let base_rendered = render(&main_member(), &base_opts).unwrap();
+        assert!(!base_rendered.toml.contains("acl"));
+
+        // Main network + secure mode + both TCP and UDP own ports
+        let mut both = base_opts.clone();
+        both.open = OpenPorts {
+            tcp: vec![3389],
+            udp: vec![],
+            own_tcp: vec!["7444".parse().unwrap()],
+            own_udp: vec!["49152-65535".parse().unwrap()],
+        };
+        let r = render(&main_member(), &both).unwrap();
+        // Own ports never enter the whitelists.
+        assert!(r.toml.contains("tcp_whitelist = [\"3389\", \"7443\"]"));
+        assert!(r.toml.contains("udp_whitelist = [\"9\"]"));
+        assert!(
+            !r.toml
+                .contains("tcp_whitelist = [\"3389\", \"7443\", \"7444\"]")
+        );
+
+        let parsed: toml::Table = r.toml.parse().expect("valid toml");
+        let chains = parsed["acl"]["acl_v1"]["chains"].as_array().unwrap();
+        assert_eq!(chains.len(), 1);
+        let chain = chains[0].as_table().unwrap();
+        assert_eq!(chain["name"].as_str(), Some("hive_own"));
+        assert_eq!(chain["chain_type"].as_integer(), Some(1));
+        assert_eq!(chain["enabled"].as_bool(), Some(true));
+        assert_eq!(chain["default_action"].as_integer(), Some(1));
+
+        let rules = chain["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+
+        let tcp_rule = rules[0].as_table().unwrap();
+        assert_eq!(tcp_rule["name"].as_str(), Some("own_tcp"));
+        assert_eq!(tcp_rule["priority"].as_integer(), Some(2000));
+        assert_eq!(tcp_rule["enabled"].as_bool(), Some(true));
+        assert_eq!(tcp_rule["protocol"].as_integer(), Some(1));
+        assert_eq!(
+            tcp_rule["ports"].as_array().unwrap(),
+            &[toml::Value::String("7444".into())]
+        );
+        assert_eq!(
+            tcp_rule["source_groups"].as_array().unwrap(),
+            &[toml::Value::String(OWN_GROUP.into())]
+        );
+        assert_eq!(tcp_rule["action"].as_integer(), Some(1));
+        assert_eq!(tcp_rule["stateful"].as_bool(), Some(true));
+
+        let udp_rule = rules[1].as_table().unwrap();
+        assert_eq!(udp_rule["name"].as_str(), Some("own_udp"));
+        assert_eq!(udp_rule["priority"].as_integer(), Some(2000));
+        assert_eq!(udp_rule["enabled"].as_bool(), Some(true));
+        assert_eq!(udp_rule["protocol"].as_integer(), Some(2));
+        assert_eq!(
+            udp_rule["ports"].as_array().unwrap(),
+            &[toml::Value::String("49152-65535".into())]
+        );
+        assert_eq!(
+            udp_rule["source_groups"].as_array().unwrap(),
+            &[toml::Value::String(OWN_GROUP.into())]
+        );
+        assert_eq!(udp_rule["action"].as_integer(), Some(1));
+        assert!(udp_rule.get("stateful").is_none());
+
+        // Only TCP: no UDP rule.
+        let mut tcp_only = base_opts.clone();
+        tcp_only.open.own_tcp = vec!["7444".parse().unwrap()];
+        let r = render(&main_member(), &tcp_only).unwrap();
+        let parsed: toml::Table = r.toml.parse().expect("valid toml");
+        let rules = parsed["acl"]["acl_v1"]["chains"][0]["rules"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["name"].as_str(), Some("own_tcp"));
+
+        // Only UDP: no TCP rule.
+        let mut udp_only = base_opts.clone();
+        udp_only.open.own_udp = vec!["49152-65535".parse().unwrap()];
+        let r = render(&main_member(), &udp_only).unwrap();
+        let parsed: toml::Table = r.toml.parse().expect("valid toml");
+        let rules = parsed["acl"]["acl_v1"]["chains"][0]["rules"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["name"].as_str(), Some("own_udp"));
+
+        // Empty own ports: identical to rendering without own ports.
+        let mut empty_own = base_opts.clone();
+        empty_own.open = OpenPorts::default();
+        assert_eq!(render(&main_member(), &empty_own).unwrap(), base_rendered);
+
+        // Shared-password mode (secure_mode = false): no ACL chain.
+        let mut shared = main_member();
+        shared.secure_mode = false;
+        shared.auth = RoadAuth::Secret {
+            network_secret: "AbC123xyz".into(),
+        };
+        let r = render(&shared, &both).unwrap();
+        assert!(!r.toml.contains("acl"));
+
+        // Private C-line: no ACL chain.
+        let mut line = main_member();
+        line.id = "cline:c7-ab12".into();
+        line.kind = NetKind::CLine {
+            b: hive_proto::DeviceId::parse("x1-0001").unwrap(),
+            c: hive_proto::DeviceId::parse("c7-ab12").unwrap(),
+        };
+        line.ipv4 = "10.89.3.1/29".into();
+        let r = render(&line, &both).unwrap();
+        assert!(!r.toml.contains("acl"));
+
+        // Standby relay: no ACL chain.
+        let mut relay = main_member();
+        relay.id = "relay".into();
+        relay.kind = NetKind::Relay;
+        relay.auth = RoadAuth::Secret {
+            network_secret: "AbC123xyz".into(),
+        };
+        relay.ipv4 = String::new();
+        let mut relay_opts = keyed(NodeOptions::relay());
+        relay_opts.open = both.open.clone();
+        let r = render(&relay, &relay_opts).unwrap();
+        assert!(!r.toml.contains("acl"));
     }
 }

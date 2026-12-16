@@ -14,6 +14,8 @@ import type {
   LocalStatus,
   MetricsPoint,
   NetworkView,
+  PhoneConfig,
+  PhoneList,
   ProcessInfo,
   PutResult,
   RelayConfig,
@@ -84,6 +86,10 @@ export class AgentBackend implements Backend {
   rekey = (admission?: RoadAdmission) => this.send<RekeyAnswer>("POST", "/road/rekey", admission ? { admission } : {});
   setFallback = (mode: FallbackMode) => this.send<void>("POST", "/road/fallback", { mode });
   setRelays = (nodes: RelayConfig[]) => this.send<void>("POST", "/road/relays", { nodes });
+  phones = () => this.get<PhoneList>("/phones");
+  addPhone = (name: string) => this.send<PhoneConfig>("POST", "/phones", { name });
+  renewPhone = (id: string) => this.send<PhoneConfig>("POST", `/phones/${encodeURIComponent(id)}/renew`);
+  removePhone = (id: string) => this.send<void>("DELETE", `/phones/${encodeURIComponent(id)}`);
   ps = (device: string, limit = 60) => this.send<ProcessInfo[]>("POST", `/devices/${encodeURIComponent(device)}/ps`, { limit });
   listFiles = (device: string, folder: FolderRef, path = "") =>
     this.get<FileListing>(`/devices/${encodeURIComponent(device)}/files?${folderQuery(folder)}&path=${encodeURIComponent(path)}`);

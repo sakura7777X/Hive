@@ -1,10 +1,10 @@
 use crate::{
     enroll, heartbeat,
     http::Fault,
-    mailbox, now, revocation, rollout,
+    mailbox, now, phone, revocation, rollout,
     roster::{self, Device},
     sse,
-    state::{App, Channel},
+    state::{App, Channel, Ctx},
     ui_api::{self, Reader},
 };
 use anyhow::{Result, bail, ensure};
@@ -40,10 +40,15 @@ pub async fn upgrade(State(app): State<App>, headers: HeaderMap, ws: WebSocketUp
             let _ = run(app, socket, peer_ip).await;
         })
 }
+/// A relayed file travels in one frame of up to 90 MB. Agents hang up after hearing nothing
+/// for 70 s, and they hear nothing until the whole frame is there.
+fn patience(bytes: usize) -> Duration {
+    Duration::from_secs(if bytes > 256 * 1024 { 60 } else { 10 })
+}
 async fn write(socket: &mut WebSocket, frame: S) -> Result<()> {
     let text = serde_json::to_string(&frame)?;
     timeout(
-        Duration::from_secs(10),
+        patience(text.len()),
         socket.send(Message::Text(text.into())),
     )
     .await??;
@@ -92,6 +97,7 @@ async fn handshake(
     let proof = chain.clone();
     let b = app
         .provision(
+            false,
             move |ctx| {
                 let v = ctx.app.verify(&proof)?;
                 ensure!(
@@ -203,9 +209,24 @@ async fn run(app: App, mut socket: WebSocket, peer_ip: IpAddr) -> Result<()> {
             Ok(false) => continue,
             Err(_) => break,
         }
+        let file = match &packet {
+            S::Deliver {
+                relay_id,
+                body_b64: Some(_),
+                ..
+            } => Some(*relay_id),
+            _ => None,
+        };
         if write(&mut socket, packet).await.is_err() {
+            if let Some(relay_id) = file {
+                mailbox::undelivered(&app, relay_id).await?;
+            }
             break;
         }
+        // While we were busy sending, we were not listening either.
+        silence
+            .as_mut()
+            .reset(Instant::now() + Duration::from_secs(60));
     }
     let Some(tx) = weak.upgrade() else {
         return Ok(());
@@ -225,6 +246,14 @@ async fn run(app: App, mut socket: WebSocket, peer_ip: IpAddr) -> Result<()> {
         Ok(())
     })
     .await
+}
+/// The sender of a frame, if this is still its connection and its badge still counts.
+fn connected(ctx: &Ctx, b: &BadgeBody, tx: &Channel) -> Result<Device> {
+    ctx.app.current(&b.device_id, tx)?;
+    let d = Device::load(ctx.db, &b.device_id)?;
+    d.matches(b)?;
+    ctx.app.verify(&d.chain)?;
+    Ok(d)
 }
 async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()> {
     let id = b.device_id.clone();
@@ -256,12 +285,22 @@ async fn dispatch(app: &App, b: &BadgeBody, tx: &Channel, frame: D) -> Result<()
         D::IssueWebBadge { invite_id, chain } => {
             enroll::issue(app, sender, tx, invite_id, chain, true).await
         }
+        D::Send {
+            letter,
+            client_ref,
+            body_b64: None,
+        } if phone::needs_card(&letter) => {
+            let answer = phone::answer(app, move |ctx| {
+                connected(ctx, &sender, &tx)?;
+                mailbox::open(ctx, &sender, &letter)
+            });
+            answer.await.map(|reply| {
+                app.send(&b.device_id, S::DeskReply { client_ref, reply });
+            })
+        }
         _ => {
             app.tx(move |ctx| {
-                ctx.app.current(&id, &tx)?;
-                let d = Device::load(ctx.db, &id)?;
-                d.matches(&sender)?;
-                ctx.app.verify(&d.chain)?;
+                let d = connected(ctx, &sender, &tx)?;
                 match frame {
                     D::Heartbeat { hb } => heartbeat::store(ctx, d, hb),
                     D::RelayHeartbeat { hb, chain } => heartbeat::relay(ctx, &sender, chain, hb),

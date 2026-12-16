@@ -1,5 +1,5 @@
 use crate::{
-    backup, enroll, fallback, heartbeat, now, rollout,
+    backup, enroll, fallback, heartbeat, now, phone, rollout,
     roster::Device,
     state::{App, Ctx},
 };
@@ -32,6 +32,7 @@ async fn hourly(app: &App) -> Result<()> {
     let ids = app
         .tx(|ctx| {
             heartbeat::rollup(ctx.db, now())?;
+            phone::remind(ctx)?;
             let cards = crate::road::admission(ctx.db)? == RoadAdmission::Credential;
             let mut ids = vec![];
             for d in Device::all(ctx.db)? {
@@ -43,7 +44,7 @@ async fn hourly(app: &App) -> Result<()> {
                 }
                 if cards
                     && d.credential.is_some()
-                    && d.expires < now() + CREDENTIAL_RENEW_BEFORE_SECS
+                    && (d.expires < now() + CREDENTIAL_RENEW_BEFORE_SECS || d.lacks_own_group())
                 {
                     ids.push(d.badge.device_id);
                 }

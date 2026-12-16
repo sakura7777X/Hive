@@ -1,36 +1,32 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Download, KeyRound, LogOut, Monitor, Network } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { useAction, useBackend, useSummary, useViewer } from "../api/hooks";
 import type { LocalSettings, OpenPorts, RoadAdmission } from "../api/types";
 import { EclipseToggle } from "../components/eclipse-toggle";
+import { PhonesCard } from "../components/phones-card";
+import { Row } from "../components/settings-row";
 import { PageHeader } from "../components/shell";
 import { StatusDot } from "../components/status";
 import { Button, Card, CardHeader, Dialog, DialogClose, DialogContent, Input, Label, Switch } from "../components/ui/primitives";
-import { cn, parsePorts, portsText } from "../lib/utils";
+import { cn, parsePorts, parseRanges, portsText } from "../lib/utils";
 
 /** At most this many extra road ports per device (hive-proto `ROAD_OPEN_PORTS_MAX`). */
 const ROAD_OPEN_PORTS_MAX = 16;
-
-function Row({ title, hint, children }: { title: ReactNode; hint?: ReactNode; children: ReactNode }) {
-  return (
-    <div className="flex items-center justify-between gap-6 border-t border-line px-5 py-4 first:border-0">
-      <div className="min-w-0">
-        <p className="text-[13px] font-medium text-fg-1">{title}</p>
-        {hint ? <p className="mt-1 text-xs leading-relaxed text-fg-3">{hint}</p> : null}
-      </div>
-      <div className="shrink-0">{children}</div>
-    </div>
-  );
-}
+/** What tailremote needs on the computer it controls: its page, and the picture on whatever UDP
+ * port Windows or macOS hands out. */
+const TAILREMOTE = { tcp: "7444", udp: "49152-65535" };
 
 /** Extra ports this computer opens on the road (D-24). Only this computer can change them. */
-function RoadPortsRow({ s, save }: { s: LocalSettings; save: (next: LocalSettings) => Promise<boolean> }) {
+function RoadPortsRow({ s, save }: { s: LocalSettings; save: (next: LocalSettings) => Promise<LocalSettings | null> }) {
   const open = s.road_open ?? { tcp: [], udp: [] };
+  const { data: summary } = useSummary();
   const [editing, setEditing] = useState(false);
   const [tcp, setTcp] = useState("");
   const [udp, setUdp] = useState("");
+  const [ownTcp, setOwnTcp] = useState("");
+  const [ownUdp, setOwnUdp] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const start = (v: boolean) => {
@@ -38,6 +34,8 @@ function RoadPortsRow({ s, save }: { s: LocalSettings; save: (next: LocalSetting
     if (v) {
       setTcp(open.tcp.join(", "));
       setUdp(open.udp.join(", "));
+      setOwnTcp(open.own_tcp?.join(", ") ?? "");
+      setOwnUdp(open.own_udp?.join(", ") ?? "");
       setError(null);
     }
   };
@@ -46,12 +44,19 @@ function RoadPortsRow({ s, save }: { s: LocalSettings; save: (next: LocalSetting
     const u = parsePorts(udp);
     if ("error" in t) return setError(`TCP：${t.error}`);
     if ("error" in u) return setError(`UDP：${u.error}`);
-    if (t.ports.length + u.ports.length > ROAD_OPEN_PORTS_MAX) return setError(`最多 ${ROAD_OPEN_PORTS_MAX} 个端口`);
-    const next: OpenPorts = { tcp: t.ports, udp: u.ports };
+    const ot = parseRanges(ownTcp);
+    const ou = parseRanges(ownUdp);
+    if ("error" in ot) return setError(`自己的设备 TCP：${ot.error}`);
+    if ("error" in ou) return setError(`自己的设备 UDP：${ou.error}`);
+    const own = ot.ranges.length + ou.ranges.length;
+    if (t.ports.length + u.ports.length + own > ROAD_OPEN_PORTS_MAX) return setError(`合计最多 ${ROAD_OPEN_PORTS_MAX} 项，一段算一项`);
+    const next: OpenPorts = { tcp: t.ports, udp: u.ports, own_tcp: ot.ranges, own_udp: ou.ranges };
     setBusy(true);
-    const ok = await save({ ...s, road_open: next });
+    const saved = await save({ ...s, road_open: next });
     setBusy(false);
-    if (ok) {
+    // Agents before 0.1.8 drop what they do not know without a word.
+    if (saved && own && !saved.road_open?.own_tcp?.length && !saved.road_open?.own_udp?.length) return setError("这台电脑的管家版本太旧，还不支持“只给自己的设备”。更新后再试。");
+    if (saved) {
       setEditing(false);
       toast.success("已保存", { description: "这台电脑的道路会断开几秒，然后按新设置连回去" });
     }
@@ -70,7 +75,7 @@ function RoadPortsRow({ s, save }: { s: LocalSettings; save: (next: LocalSetting
         <Button size="sm" onClick={() => start(true)}>
           修改
         </Button>
-        <DialogContent title="道路上额外开放的端口" description="网里的其他设备可以经道路连到这些端口，所以只加你确实要用的。保存后这台电脑的道路会断开几秒。">
+        <DialogContent title="道路上额外开放的端口" description="只加你确实要用的。保存后这台电脑的道路会断开几秒。">
           <form
             className="space-y-4"
             onSubmit={(e) => {
@@ -78,15 +83,51 @@ function RoadPortsRow({ s, save }: { s: LocalSettings; save: (next: LocalSetting
               void submit();
             }}
           >
-            <div className="space-y-1.5">
-              <Label htmlFor="road-tcp">TCP 端口</Label>
-              <Input id="road-tcp" value={tcp} onChange={(e) => setTcp(e.target.value)} placeholder="例如 3389（远程桌面）" inputMode="numeric" autoComplete="off" />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="road-udp">UDP 端口</Label>
-              <Input id="road-udp" value={udp} onChange={(e) => setUdp(e.target.value)} placeholder="一般留空" inputMode="numeric" autoComplete="off" />
-            </div>
-            <p className="text-xs text-fg-3">多个端口用逗号或空格隔开；两项都留空 = 只开放 Hive 自己的端口。</p>
+            <fieldset className="space-y-3">
+              <legend className="text-[13px] font-medium text-fg-1">给网里所有设备</legend>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="road-tcp">TCP 端口</Label>
+                  <Input id="road-tcp" value={tcp} onChange={(e) => setTcp(e.target.value)} placeholder="例如 3389" autoComplete="off" />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="road-udp">UDP 端口</Label>
+                  <Input id="road-udp" value={udp} onChange={(e) => setUdp(e.target.value)} placeholder="一般留空" autoComplete="off" />
+                </div>
+              </div>
+            </fieldset>
+            <fieldset className="space-y-3 border-t border-line pt-4">
+              <legend className="contents text-[13px] font-medium text-fg-1">只给我自己的电脑和手机</legend>
+              <p className="!mt-1 text-xs leading-relaxed text-fg-3">
+                agent 的电脑连不上这些端口，可以填一整段。
+                {summary?.road?.admission === "shared" ? <span className="text-warn-ink">现在用的是共享密码，分不出哪台是你自己的，所以填了也不开；换成过路卡后才生效。</span> : null}
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="own-tcp">TCP 端口</Label>
+                  <Input id="own-tcp" value={ownTcp} onChange={(e) => setOwnTcp(e.target.value)} placeholder={`例如 ${TAILREMOTE.tcp}`} autoComplete="off" />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="own-udp">UDP 端口</Label>
+                  <Input id="own-udp" value={ownUdp} onChange={(e) => setOwnUdp(e.target.value)} placeholder={`例如 ${TAILREMOTE.udp}`} autoComplete="off" />
+                </div>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  const add = (text: string, range: string) => {
+                    const have = parseRanges(text);
+                    return "ranges" in have && have.ranges.includes(range) ? text : [text.trim(), range].filter(Boolean).join(", ");
+                  };
+                  setOwnTcp(add(ownTcp, TAILREMOTE.tcp));
+                  setOwnUdp(add(ownUdp, TAILREMOTE.udp));
+                }}
+              >
+                填入 tailremote 要用的端口
+              </Button>
+            </fieldset>
+            <p className="text-xs text-fg-3">多个端口用逗号或空格隔开；全部留空 = 只开放 Hive 自己的端口。</p>
             {error ? <p className="text-xs text-bad-ink" role="alert">{error}</p> : null}
             <div className="flex justify-end gap-2 pt-1">
               <DialogClose asChild>
@@ -220,11 +261,12 @@ function LocalSettingsCard() {
   const { data: status } = useQuery({ queryKey: ["local-status"], queryFn: () => local.status(), refetchInterval: 10_000 });
   const save = async (next: LocalSettings) => {
     try {
-      qc.setQueryData(["local-settings"], await local.setSettings(next));
-      return true;
+      const saved = await local.setSettings(next);
+      qc.setQueryData(["local-settings"], saved);
+      return saved;
     } catch (e) {
       toast.error("没有保存", { description: e instanceof Error ? e.message : String(e) });
-      return false;
+      return null;
     }
   };
   if (!s) return null;
@@ -278,7 +320,12 @@ export function SettingsPage({ onLogout }: { onLogout?: () => void }) {
           </Row>
         </Card>
         {backend.local ? <LocalSettingsCard /> : null}
-        {me?.can_sign && me.features.includes("security") ? <RoadCard /> : null}
+        {me?.can_sign && me.features.includes("security") ? (
+          <>
+            <PhonesCard />
+            <RoadCard />
+          </>
+        ) : null}
         {me?.features.includes("security") ? (
           <Card>
             <CardHeader title="安全" hint="房产证（根钥匙）平时完全不用，只在任命或撤换主 agent、找回被吊销的设备时用。" action={<KeyRound className="size-4 text-fg-4" />} />

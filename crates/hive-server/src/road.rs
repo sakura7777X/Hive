@@ -12,7 +12,7 @@ use hive_proto::{
     DeviceId, Role,
     badge::{BadgeBody, HolderKind},
     limits::{CREDENTIAL_RENEW_BEFORE_SECS, CREDENTIAL_TTL_SECS},
-    net::RoadAdmission,
+    net::{OWN_GROUP, RoadAdmission},
 };
 use rusqlite::{Connection, params};
 use std::sync::Arc;
@@ -27,7 +27,8 @@ pub fn generation(db: &Connection) -> Result<u64> {
 }
 
 pub trait RoadAdmin: Send + Sync {
-    fn issue(&self, id: String, ttl: u64, allow_relay: bool) -> BoxFuture<'_, Result<String>>;
+    /// Returns the new card's secret.
+    fn issue(&self, card: CredentialRequest) -> BoxFuture<'_, Result<String>>;
     fn revoke(&self, id: String) -> BoxFuture<'_, Result<()>>;
     fn list(&self) -> BoxFuture<'_, Result<Vec<String>>>;
 }
@@ -38,15 +39,8 @@ impl EtRoadAdmin {
     }
 }
 impl RoadAdmin for EtRoadAdmin {
-    fn issue(&self, id: String, ttl: u64, allow_relay: bool) -> BoxFuture<'_, Result<String>> {
+    fn issue(&self, req: CredentialRequest) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            let req = CredentialRequest {
-                credential_id: id,
-                ttl_secs: ttl,
-                allow_relay,
-                groups: vec![],
-                reusable: false,
-            };
             let c = self.0.credential_generate(&req).await?;
             ensure!(c.credential_id == req.credential_id && !c.credential_secret.is_empty());
             Ok(c.credential_secret)
@@ -74,8 +68,13 @@ pub struct Card {
 impl AppState {
     // Validate twice across the asynchronous RPC. A rejected or interrupted operation
     // leaves a durable cleanup job rather than an untracked live credential.
+    //
+    // `regroup`: also replace a working card of the owner's computer that does not carry the
+    // owner's group yet (D-27). Never at the door: a device with a working card must get in
+    // even while EasyTier cannot make cards.
     pub async fn provision<T: Send + 'static>(
         self: &App,
+        regroup: bool,
         check: impl Fn(&Ctx) -> Result<BadgeBody> + Send + Sync + 'static,
         finish: impl FnOnce(&mut Ctx, BadgeBody, Option<Card>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
@@ -99,7 +98,9 @@ impl AppState {
                     && mode == RoadAdmission::Credential
                     && !rekey::waiting(ctx.db)?
                     && old.is_none_or(|d| {
-                        d.credential.is_none() || d.expires < now() + CREDENTIAL_RENEW_BEFORE_SECS
+                        d.credential.is_none()
+                            || d.expires < now() + CREDENTIAL_RENEW_BEFORE_SECS
+                            || (regroup && d.lacks_own_group())
                     })
                 {
                     let id = Uuid::new_v4().to_string();
@@ -115,11 +116,17 @@ impl AppState {
         let card = if let Some(id) = reserved {
             let secret = self
                 .road
-                .issue(
-                    id.clone(),
-                    CREDENTIAL_TTL_SECS as u64,
-                    matches!(badge.role, Role::B | Role::D),
-                )
+                .issue(CredentialRequest {
+                    credential_id: id.clone(),
+                    ttl_secs: CREDENTIAL_TTL_SECS as u64,
+                    allow_relay: matches!(badge.role, Role::B | Role::D),
+                    groups: if badge.role == Role::X {
+                        vec![OWN_GROUP.into()]
+                    } else {
+                        vec![]
+                    },
+                    reusable: false,
+                })
                 .await?;
             Some(Card { id, secret })
         } else {
@@ -168,6 +175,7 @@ impl AppState {
     }
     pub async fn renew(self: &App, id: DeviceId) -> Result<()> {
         self.provision(
+            true,
             move |ctx| {
                 let d = Device::load(ctx.db, &id)?;
                 ensure!(d.valid_main());
