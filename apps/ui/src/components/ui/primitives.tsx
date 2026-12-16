@@ -307,6 +307,8 @@ export function Segmented<T extends string>({ value, onChange, items, label, dis
         return (
           <button
             key={it.value}
+            // Not "submit", the default: inside a form a click would send it.
+            type="button"
             role="radio"
             aria-checked={active}
             disabled={disabled}
